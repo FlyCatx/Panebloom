@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "org.test.badmajor",
+  "name": "Bad major test",
+  "version": "1.0.0",
+  "kind": "native",
+  "abi": { "major": 1, "min_host_minor": 0 },
+  "entry": { "windows-x64": "bad_major.dll" },
+  "widget_types": ["rectangle"],
+  "settings_schema": "settings.schema.json",
+  "capabilities": [],
+  "description": "Test fixture plugin; not installed with releases."
+}

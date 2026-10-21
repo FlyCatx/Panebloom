@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "org.example.rect",
+  "name": "Rectangle sample",
+  "version": "1.0.0",
+  "kind": "native",
+  "abi": { "major": 1, "min_host_minor": 0 },
+  "entry": { "windows-x64": "sample_rect.dll" },
+  "widget_types": ["rectangle"],
+  "settings_schema": "settings.schema.json",
+  "capabilities": [],
+  "description": "C sample plugin. Draws a rounded rectangle and its size."
+}

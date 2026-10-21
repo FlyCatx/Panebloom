@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "org.example.cpp",
+  "name": "C++ sample",
+  "version": "1.0.0",
+  "kind": "native",
+  "abi": { "major": 1, "min_host_minor": 0 },
+  "entry": { "windows-x64": "sample_cpp.dll" },
+  "widget_types": ["rectangle"],
+  "settings_schema": "settings.schema.json",
+  "capabilities": [],
+  "description": "C++ sample plugin. Exercises the C ABI from C++ with RAII."
+}

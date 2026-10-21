@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://desktop-widget.local/schemas/theme.schema.json",
+  "title": "Desktop Widget theme",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "id"],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "id": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "colors": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "surface": { "type": "string", "pattern": "^#[0-9A-Fa-f]{8}$" },
+        "text": { "type": "string", "pattern": "^#[0-9A-Fa-f]{8}$" },
+        "accent": { "type": "string", "pattern": "^#[0-9A-Fa-f]{8}$" },
+        "muted": { "type": "string", "pattern": "^#[0-9A-Fa-f]{8}$" }
+      }
+    },
+    "typography": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "family": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "size": { "type": "number", "minimum": 6, "maximum": 256 },
+        "weight": { "type": "integer", "minimum": 100, "maximum": 900 }
+      }
+    },
+    "spacing": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "padding": { "type": "number", "minimum": 0, "maximum": 128 },
+        "gap": { "type": "number", "minimum": 0, "maximum": 128 }
+      }
+    },
+    "shape": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "corner_radius": { "type": "number", "minimum": 0, "maximum": 128 }
+      }
+    }
+  }
+}

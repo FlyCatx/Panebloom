@@ -1,0 +1,123 @@
+{
+  "schema_version": 1,
+  "theme": "theme.json",
+  "widgets": [
+    {
+"id":"note-welcome",
+      "type":"note",
+      "monitor":"primary",
+      "anchor":"top-left",
+      "offset":{"x": 24.0, "y": 24.0},
+      "size":{"width": 300.0, "height": 220.0},
+      "layer":"overlay",
+      "topmost":false,
+      "no_activate":true,
+      "input":"interactive",
+      "draggable":true,
+      "click_through":false,
+      "content_readonly":false,
+      "enabled":true,
+      "panel":true,
+      "max_fps":2.0,
+      "settings": {
+        "note_id": "",
+        "font_size": 13.0
+      }
+    },
+    {
+"id":"todo-main",
+      "type":"todo",
+      "monitor":"primary",
+      "anchor":"top-left",
+      "offset":{"x": 24.0, "y": 264.0},
+      "size":{"width": 300.0, "height": 250.0},
+      "layer":"overlay",
+      "topmost":false,
+      "no_activate":true,
+      "input":"interactive",
+      "draggable":true,
+      "click_through":false,
+      "content_readonly":false,
+      "enabled":true,
+      "panel":true,
+      "max_fps":2.0,
+      "settings": {
+        "list_id": "",
+        "hide_done": false,
+        "font_size": 13.0
+      }
+    },
+    {
+"id":"calendar-main",
+      "type":"calendar",
+      "monitor":"primary",
+      "anchor":"top-left",
+      "offset":{"x": 348.0, "y": 24.0},
+      "size":{"width": 360.0, "height": 340.0},
+      "layer":"overlay",
+      "topmost":false,
+      "no_activate":true,
+      "input":"interactive",
+      "draggable":true,
+      "click_through":false,
+      "content_readonly":false,
+      "enabled":true,
+      "panel":true,
+      "max_fps":2.0,
+      "settings": {
+        "font_size": 12.0
+      }
+    },
+    {
+"id":"clock",
+      "type":"clock",
+      "monitor":"primary",
+      "anchor":"top-right",
+      "offset":{"x": -24.0, "y": 24.0},
+      "size":{"width": 280.0, "height": 120.0},
+      "layer":"overlay",
+      "topmost":false,
+      "no_activate":true,
+      "input":"interactive",
+      "draggable":true,
+      "click_through":false,
+      "content_readonly":false,
+      "enabled":true,
+      "panel":true,
+      "max_fps":10.0,
+      "settings": {
+        "format": "%H:%M:%S",
+        "show_date": true,
+        "show_weekday": true,
+        "hour24": true,
+        "show_seconds": true,
+        "font_size": 34.0,
+        "align": "center"
+      }
+    },
+    {
+"id":"sysmon",
+      "type":"data",
+      "monitor":"primary",
+      "anchor":"top-right",
+      "offset":{"x": -24.0, "y": 164.0},
+      "size":{"width": 280.0, "height": 210.0},
+      "layer":"overlay",
+      "topmost":false,
+      "no_activate":true,
+      "input":"interactive",
+      "draggable":true,
+      "click_through":false,
+      "content_readonly":false,
+      "enabled":true,
+      "panel":true,
+      "max_fps":4.0,
+      "settings": {
+        "layout": "detailed",
+        "font_size": 13.0,
+        "rows": ["cpu.usage", "memory.usage", "net.rx", "net.tx", "battery.percent"]
+      }
+    }
+  ]
+}
+

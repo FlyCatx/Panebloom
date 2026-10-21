@@ -1,0 +1,75 @@
+# Testing and evidence
+
+## Running
+
+```powershell
+.\scripts\test.ps1 -Configuration Debug
+.\scripts\test.ps1 -Configuration Release
+```
+
+The script resolves the repository from its own location, builds unless
+`-SkipBuild` is given, creates a unique `test-runs/<run-id>` and
+`runtime/acceptance/<run-id>`, runs CTest, copies every `*-results.json`, and
+writes `test-summary.json` with the exact command, toolchain, git status before
+and after, and the exit code. A test run that changes tracked repository files
+fails the run and keeps the evidence. Failed test directories are not deleted.
+
+Raw logs remain under `Desktop-widget-local/test-runs/<run-id>/test.log`; CTest
+also keeps `build/<preset>/test-work/<Config>/`.
+
+## Suites
+
+| CTest name | Binary | Covers |
+|---|---|---|
+| `unit` | `dw_unit_tests` | strict JSON, schema subset, config serialization/round-trip/new types, calendar (leap years, grids, week start, cross-year, injected dates), content store (CRUD, revision conflict, trash restore, limits, write-failure draft, corrupt/backup/unsupported version), localization table/format/switch, settings and shortcut parsing, scene, ABI layout, path safety, runtime-state CAS, IPC codec, pipe limits, data rates |
+| `supervisor` | `dw_supervisor_tests` | C/C++ sample plugins, module isolation, wrong ABI/struct size, DllMain crash/hang, render crash, bad scene, flood/backpressure, restart/circuit, worker cleanup |
+| `gfx` | `dw_gfx_tests` | transparent corner, premultiplied alpha, resize/zero size, layered alpha, image alpha, text pixels, controlled device rebuild, 100-cycle surface stress |
+| `input` | `dw_input_tests` | cross-process click/wheel click-through, local hit-region isolation, drag movement |
+| `app` | `dw_app_tests` | static widget presents once, hot reload accepted/rejected transactionally, controlled GPU rebuild, desktop WorkerW binding, `--validate` exit codes |
+
+The tests use unique data directories. Input and GUI tests launch real windows
+and a separate `input_probe.exe` process; they require an interactive desktop
+session. They do not read or write the real user configuration.
+
+## Interpreting results
+
+The only valid statuses are:
+
+- **PASS**: executed on this machine and met the stated condition.
+- **FAIL**: executed and did not meet it.
+- **BLOCKED**: required environment/hardware is unavailable.
+- **NOT_IMPLEMENTED**: no implementation exists.
+
+Compilation success is not a PASS for runtime behavior. A resolved test result
+does not make an untested platform PASS. The acceptance report maps every
+matrix item to its evidence path.
+
+## Manual checks
+
+Useful manual runs:
+
+```powershell
+.\Desktop-widget-local\build\dev-debug\bin\Debug\desktop_widget.exe `
+  --config .\config --schemas .\schemas `
+  --plugins .\Desktop-widget-local\build\dev-debug\bin\Debug\plugins `
+  --worker .\Desktop-widget-local\build\dev-debug\bin\Debug\plugin_worker.exe `
+  --data-dir .\Desktop-widget-local\runtime\manual --diagnostics .\Desktop-widget-local\runtime\manual\diag.json
+
+.\Desktop-widget-local\build\dev-debug\bin\Debug\desktop_widget.exe --validate `
+  --config .\config --schemas .\schemas
+```
+
+`--diagnostics` writes window backends, rectangles, visible state, present counts,
+plugin worker state, data values, content revision and the device generation.
+
+For the 0.0.1 UI acceptance, use a copied configuration and an isolated data
+directory (never the repository `config/`), then exercise the management center
+with `--open-manager`. The final evidence is stored under the unique
+`test-runs/<run-id>/` together with the raw logs:
+
+- management center (Chinese and English)
+- note editing with an IME-capable native edit control and save status
+- todo completion and calendar marker update
+- high-DPI property page, calendar, and long note
+- `content/content.json` before/after language switch to prove user content and
+  IDs are unchanged
