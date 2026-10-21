@@ -1,0 +1,64 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": { "major": 3, "minor": 25, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "dev-debug",
+      "displayName": "Development Debug",
+      "generator": "Visual Studio 18 2026",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/../Desktop-widget-local/build/dev-debug",
+      "cacheVariables": {
+        "CMAKE_CONFIGURATION_TYPES": "Debug",
+        "DW_BUILD_TESTS": "ON",
+        "DW_BUILD_TEST_PLUGINS": "ON",
+        "DW_STRICT_WARNINGS": "ON"
+      }
+    },
+    {
+      "name": "dev-release",
+      "displayName": "Development Release",
+      "generator": "Visual Studio 18 2026",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/../Desktop-widget-local/build/dev-release",
+      "cacheVariables": {
+        "CMAKE_CONFIGURATION_TYPES": "Release",
+        "DW_BUILD_TESTS": "ON",
+        "DW_BUILD_TEST_PLUGINS": "ON",
+        "DW_STRICT_WARNINGS": "ON"
+      }
+    },
+    {
+      "name": "release-candidate",
+      "displayName": "Release candidate",
+      "generator": "Visual Studio 18 2026",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/../Desktop-widget-local/build/release-candidate",
+      "cacheVariables": {
+        "CMAKE_CONFIGURATION_TYPES": "Release",
+        "DW_BUILD_TESTS": "ON",
+        "DW_BUILD_TEST_PLUGINS": "OFF",
+        "DW_STRICT_WARNINGS": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "dev-debug", "configurePreset": "dev-debug", "configuration": "Debug" },
+    { "name": "dev-release", "configurePreset": "dev-release", "configuration": "Release" },
+    { "name": "release-candidate", "configurePreset": "release-candidate", "configuration": "Release" }
+  ],
+  "testPresets": [
+    {
+      "name": "dev-debug",
+      "configurePreset": "dev-debug",
+      "configuration": "Debug",
+      "output": { "outputOnFailure": true, "verbosity": "default" }
+    },
+    {
+      "name": "dev-release",
+      "configurePreset": "dev-release",
+      "configuration": "Release",
+      "output": { "outputOnFailure": true, "verbosity": "default" }
+    }
+  ]
+}

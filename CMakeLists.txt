@@ -1,0 +1,435 @@
+cmake_minimum_required(VERSION 3.25)
+
+project(DesktopWidget VERSION 0.0.1 LANGUAGES C CXX)
+
+enable_testing()
+
+set(CMAKE_C_STANDARD 17)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+option(DW_BUILD_TESTS "Build automated tests" ON)
+option(DW_BUILD_TEST_PLUGINS "Build deliberately failing/hanging test plugins" ON)
+option(DW_STRICT_WARNINGS "Treat warnings in first-party code as errors" ON)
+
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
+add_compile_definitions(
+  UNICODE
+  _UNICODE
+  WIN32_LEAN_AND_MEAN
+  NOMINMAX
+  _CRT_SECURE_NO_WARNINGS
+  _WINSOCK_DEPRECATED_NO_WARNINGS
+  WINVER=0x0A00
+  _WIN32_WINNT=0x0A00
+  NTDDI_VERSION=0x0A000000
+)
+
+function(dw_set_first_party_warnings target)
+  if(MSVC)
+    target_compile_options(${target} PRIVATE /W4 /permissive- /utf-8 /Zc:__cplusplus /EHsc)
+    if(DW_STRICT_WARNINGS)
+      target_compile_options(${target} PRIVATE /WX)
+    endif()
+  endif()
+endfunction()
+
+# ---------------------------------------------------------------------------
+# Vendored cJSON 1.7.19 (MIT). Treated as third-party: warnings are not errors.
+add_library(cjson STATIC third_party/cjson/cJSON.c)
+target_include_directories(cjson PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/third_party/cjson)
+if(MSVC)
+  target_compile_options(cjson PRIVATE /w)
+endif()
+
+# ---------------------------------------------------------------------------
+set(DW_COMMON_SOURCES
+  src/common/strings.cpp
+  src/common/log.cpp
+  src/common/path.cpp
+  src/common/json.cpp
+  src/common/schema.cpp
+)
+
+add_library(dw_common STATIC ${DW_COMMON_SOURCES})
+target_include_directories(dw_common PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/src
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(dw_common PUBLIC cjson bcrypt)
+dw_set_first_party_warnings(dw_common)
+
+# ---------------------------------------------------------------------------
+add_library(dw_i18n STATIC src/i18n/localization.cpp)
+target_include_directories(dw_i18n PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+dw_set_first_party_warnings(dw_i18n)
+
+add_library(dw_calendar STATIC src/calendar/calendar_model.cpp)
+target_include_directories(dw_calendar PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+dw_set_first_party_warnings(dw_calendar)
+
+add_library(dw_content STATIC src/content/content_store.cpp)
+target_include_directories(dw_content PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(dw_content PUBLIC dw_common dw_calendar)
+dw_set_first_party_warnings(dw_content)
+
+add_library(dw_config STATIC src/config/config.cpp src/config/settings.cpp)
+target_include_directories(dw_config PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(dw_config PUBLIC dw_common dw_i18n dw_calendar)
+dw_set_first_party_warnings(dw_config)
+
+add_library(dw_scene STATIC src/scene/scene.cpp)
+target_include_directories(dw_scene PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(dw_scene PUBLIC dw_common)
+dw_set_first_party_warnings(dw_scene)
+
+add_library(dw_ipc STATIC
+  src/ipc/frame.cpp
+  src/ipc/pipe.cpp
+)
+target_include_directories(dw_ipc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(dw_ipc PUBLIC dw_common)
+dw_set_first_party_warnings(dw_ipc)
+
+add_library(dw_data STATIC src/data/data.cpp)
+target_include_directories(dw_data PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(dw_data PUBLIC dw_common pdh psapi iphlpapi ws2_32)
+dw_set_first_party_warnings(dw_data)
+
+add_library(dw_gfx STATIC
+  src/gfx/render_device.cpp
+  src/gfx/surface.cpp
+  src/gfx/scene_painter.cpp
+)
+target_include_directories(dw_gfx PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(dw_gfx PUBLIC
+  dw_common
+  dw_scene
+  d3d11
+  dxgi
+  d2d1
+  dcomp
+  dwrite
+  windowscodecs
+  ole32
+)
+dw_set_first_party_warnings(dw_gfx)
+
+add_library(dw_plugin_protocol STATIC src/plugin/messages.cpp)
+target_include_directories(dw_plugin_protocol PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(dw_plugin_protocol PUBLIC dw_common)
+dw_set_first_party_warnings(dw_plugin_protocol)
+
+add_library(dw_plugin_host STATIC
+  src/plugin/catalog.cpp
+  src/plugin/supervisor.cpp
+)
+target_include_directories(dw_plugin_host PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(dw_plugin_host PUBLIC
+  dw_common
+  dw_scene
+  dw_ipc
+  dw_plugin_protocol
+  advapi32
+)
+dw_set_first_party_warnings(dw_plugin_host)
+
+add_executable(plugin_worker src/plugin/worker_main.cpp)
+target_include_directories(plugin_worker PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/src
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(plugin_worker PRIVATE
+  dw_common
+  dw_scene
+  dw_ipc
+  dw_plugin_protocol
+)
+dw_set_first_party_warnings(plugin_worker)
+
+set(DW_RUNTIME_DIR "${CMAKE_BINARY_DIR}/bin/$<CONFIG>")
+set(DW_PLUGIN_DIR "${CMAKE_BINARY_DIR}/bin/$<CONFIG>/plugins")
+set_target_properties(plugin_worker PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${DW_RUNTIME_DIR}")
+
+function(dw_add_plugin target source language)
+  add_library(${target} SHARED ${source})
+  target_compile_definitions(${target} PRIVATE WIDGET_PLUGIN_BUILD)
+  target_include_directories(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  set_target_properties(${target} PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${DW_PLUGIN_DIR}/${target}"
+    PREFIX ""
+  )
+  get_filename_component(plugin_source_dir "${CMAKE_CURRENT_SOURCE_DIR}/${source}" DIRECTORY)
+  add_custom_command(TARGET ${target} POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+      "${plugin_source_dir}/plugin.json" "$<TARGET_FILE_DIR:${target}>/plugin.json"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+      "${plugin_source_dir}/settings.schema.json" "$<TARGET_FILE_DIR:${target}>/settings.schema.json"
+  )
+  target_compile_options(${target} PRIVATE /W4 /permissive- /utf-8)
+  if(DW_STRICT_WARNINGS)
+    target_compile_options(${target} PRIVATE /WX)
+  endif()
+  if(language STREQUAL "CXX")
+    target_compile_options(${target} PRIVATE /EHsc /Zc:__cplusplus)
+  endif()
+endfunction()
+
+dw_add_plugin(sample_rect plugins/sample_rect/sample_rect.c C)
+dw_add_plugin(sample_cpp plugins/sample_cpp/sample_cpp.cpp CXX)
+
+if(DW_BUILD_TEST_PLUGINS)
+  dw_add_plugin(bad_major plugins/bad_major/bad_major.c C)
+  dw_add_plugin(bad_size plugins/bad_size/bad_size.c C)
+  dw_add_plugin(crash_dllmain plugins/crash_dllmain/crash_dllmain.c C)
+  dw_add_plugin(hang_dllmain plugins/hang_dllmain/hang_dllmain.c C)
+  dw_add_plugin(crash_render plugins/crash_render/crash_render.c C)
+  dw_add_plugin(bad_scene plugins/bad_scene/bad_scene.c C)
+  dw_add_plugin(flood plugins/flood/flood.c C)
+endif()
+
+execute_process(
+  COMMAND git -C "${CMAKE_CURRENT_SOURCE_DIR}" rev-parse --short HEAD
+  OUTPUT_VARIABLE DW_GIT_COMMIT
+  OUTPUT_STRIP_TRAILING_WHITESPACE
+  ERROR_QUIET
+)
+if(NOT DW_GIT_COMMIT)
+  set(DW_GIT_COMMIT "unknown")
+endif()
+
+add_library(dw_app STATIC
+  src/app/app.cpp
+  src/app/scene_builder.cpp
+  src/app/management_window.cpp
+  src/app/note_editor.cpp
+  src/app/input_dialog.cpp
+  src/app/tray.cpp
+  src/window/widget_window.cpp
+  src/window/monitor.cpp
+  src/desktop/desktop_layer.cpp
+)
+target_include_directories(dw_app PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_definitions(dw_app PRIVATE
+  DW_VERSION="${PROJECT_VERSION}"
+  DW_GIT_COMMIT="${DW_GIT_COMMIT}"
+  DW_BUILD_TYPE="$<CONFIG>"
+)
+target_link_libraries(dw_app PUBLIC
+  dw_common
+  dw_config
+  dw_content
+  dw_calendar
+  dw_i18n
+  dw_data
+  dw_gfx
+  dw_ipc
+  dw_plugin_host
+  dw_scene
+  d3d11
+  dxgi
+  d2d1
+  dcomp
+  dwrite
+  windowscodecs
+  shcore
+  shell32
+  shlwapi
+  user32
+  gdi32
+  advapi32
+  dbghelp
+  ole32
+  oleaut32
+  comctl32
+  imm32
+)
+dw_set_first_party_warnings(dw_app)
+
+add_executable(desktop_widget WIN32
+  src/app/main.cpp
+  resources/app.rc
+)
+target_include_directories(desktop_widget PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/src
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(desktop_widget PRIVATE dw_app)
+set_target_properties(desktop_widget PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${DW_RUNTIME_DIR}")
+if(MSVC)
+  # The RT_MANIFEST resource in resources/app.rc is authoritative; suppress the
+  # linker-generated manifest to avoid a duplicate resource.
+  target_link_options(desktop_widget PRIVATE /MANIFEST:NO)
+endif()
+dw_set_first_party_warnings(desktop_widget)
+
+if(DW_BUILD_TESTS)
+  add_library(dw_test_support STATIC tests/support/test_harness.cpp)
+  target_include_directories(dw_test_support PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+  target_link_libraries(dw_test_support PUBLIC dw_common)
+  dw_set_first_party_warnings(dw_test_support)
+
+  add_executable(dw_unit_tests
+    tests/unit/main.cpp
+    tests/unit/test_json.cpp
+    tests/unit/test_schema.cpp
+    tests/unit/test_config.cpp
+    tests/unit/test_scene.cpp
+    tests/unit/test_ipc.cpp
+    tests/unit/test_path.cpp
+    tests/unit/test_data.cpp
+    tests/unit/test_abi.cpp
+    tests/unit/test_calendar.cpp
+    tests/unit/test_content.cpp
+    tests/unit/test_i18n.cpp
+    tests/unit/test_settings.cpp
+  )
+  target_link_libraries(dw_unit_tests PRIVATE
+    dw_test_support
+    dw_config
+    dw_calendar
+    dw_content
+    dw_i18n
+    dw_data
+    dw_ipc
+    dw_scene
+  )
+  target_include_directories(dw_unit_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+  set_target_properties(dw_unit_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${DW_RUNTIME_DIR}")
+  dw_set_first_party_warnings(dw_unit_tests)
+  add_test(NAME unit COMMAND dw_unit_tests
+    --repo "${CMAKE_CURRENT_SOURCE_DIR}"
+    --build "${CMAKE_BINARY_DIR}"
+    --bin "${CMAKE_BINARY_DIR}/bin/$<CONFIG>"
+    --work "${CMAKE_BINARY_DIR}/test-work/$<CONFIG>/unit"
+    --json "${CMAKE_BINARY_DIR}/test-work/$<CONFIG>/unit-results.json")
+
+  add_executable(dw_supervisor_tests
+    tests/integration/main.cpp
+    tests/integration/supervisor_tests.cpp
+  )
+  target_include_directories(dw_supervisor_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+  target_link_libraries(dw_supervisor_tests PRIVATE
+    dw_test_support
+    dw_plugin_host
+    dw_ipc
+    dw_scene
+    advapi32
+  )
+  set_target_properties(dw_supervisor_tests PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${DW_RUNTIME_DIR}")
+  dw_set_first_party_warnings(dw_supervisor_tests)
+  add_test(NAME supervisor COMMAND dw_supervisor_tests
+    --repo "${CMAKE_CURRENT_SOURCE_DIR}"
+    --build "${CMAKE_BINARY_DIR}"
+    --bin "${CMAKE_BINARY_DIR}/bin/$<CONFIG>"
+    --work "${CMAKE_BINARY_DIR}/test-work/$<CONFIG>/supervisor"
+    --json "${CMAKE_BINARY_DIR}/test-work/$<CONFIG>/supervisor-results.json")
+  set_tests_properties(supervisor PROPERTIES TIMEOUT 180)
+
+  add_executable(dw_gfx_tests
+    tests/gfx/main.cpp
+    tests/gfx/gfx_tests.cpp
+  )
+  target_include_directories(dw_gfx_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+  target_link_libraries(dw_gfx_tests PRIVATE
+    dw_test_support
+    dw_gfx
+    dw_scene
+    d3d11
+    dxgi
+    d2d1
+    dcomp
+    dwrite
+    windowscodecs
+    ole32
+  )
+  set_target_properties(dw_gfx_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${DW_RUNTIME_DIR}")
+  dw_set_first_party_warnings(dw_gfx_tests)
+  add_test(NAME gfx COMMAND dw_gfx_tests
+    --repo "${CMAKE_CURRENT_SOURCE_DIR}"
+    --build "${CMAKE_BINARY_DIR}"
+    --bin "${CMAKE_BINARY_DIR}/bin/$<CONFIG>"
+    --work "${CMAKE_BINARY_DIR}/test-work/$<CONFIG>/gfx"
+    --json "${CMAKE_BINARY_DIR}/test-work/$<CONFIG>/gfx-results.json")
+  set_tests_properties(gfx PROPERTIES TIMEOUT 120)
+
+  add_executable(input_probe tests/input/input_probe.cpp)
+  target_link_libraries(input_probe PRIVATE user32 gdi32)
+  set_target_properties(input_probe PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${DW_RUNTIME_DIR}")
+  dw_set_first_party_warnings(input_probe)
+
+  add_executable(dw_input_tests
+    tests/input/main.cpp
+    tests/input/input_tests.cpp
+  )
+  target_include_directories(dw_input_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+  target_link_libraries(dw_input_tests PRIVATE
+    dw_test_support
+    user32
+    gdi32
+  )
+  set_target_properties(dw_input_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${DW_RUNTIME_DIR}")
+  dw_set_first_party_warnings(dw_input_tests)
+  add_test(NAME input COMMAND dw_input_tests
+    --repo "${CMAKE_CURRENT_SOURCE_DIR}"
+    --build "${CMAKE_BINARY_DIR}"
+    --bin "${CMAKE_BINARY_DIR}/bin/$<CONFIG>"
+    --work "${CMAKE_BINARY_DIR}/test-work/$<CONFIG>/input"
+    --json "${CMAKE_BINARY_DIR}/test-work/$<CONFIG>/input-results.json")
+  set_tests_properties(input PROPERTIES TIMEOUT 90)
+
+  add_executable(dw_app_tests
+    tests/gui/main.cpp
+    tests/gui/app_tests.cpp
+  )
+  target_include_directories(dw_app_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+  target_link_libraries(dw_app_tests PRIVATE
+    dw_test_support
+    user32
+  )
+  set_target_properties(dw_app_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${DW_RUNTIME_DIR}")
+  dw_set_first_party_warnings(dw_app_tests)
+  add_test(NAME app COMMAND dw_app_tests
+    --repo "${CMAKE_CURRENT_SOURCE_DIR}"
+    --build "${CMAKE_BINARY_DIR}"
+    --bin "${CMAKE_BINARY_DIR}/bin/$<CONFIG>"
+    --work "${CMAKE_BINARY_DIR}/test-work/$<CONFIG>/app"
+    --json "${CMAKE_BINARY_DIR}/test-work/$<CONFIG>/app-results.json")
+  set_tests_properties(app PROPERTIES TIMEOUT 180)
+endif()
+
+# ---------------------------------------------------------------------------
+# Install / staging whitelist. Never zip a build directory directly.
+install(TARGETS desktop_widget plugin_worker RUNTIME DESTINATION .)
+install(TARGETS sample_rect RUNTIME DESTINATION plugins/sample_rect)
+install(TARGETS sample_cpp RUNTIME DESTINATION plugins/sample_cpp)
+install(FILES
+  plugins/sample_rect/plugin.json
+  plugins/sample_rect/settings.schema.json
+  DESTINATION plugins/sample_rect
+)
+install(FILES
+  plugins/sample_cpp/plugin.json
+  plugins/sample_cpp/settings.schema.json
+  DESTINATION plugins/sample_cpp
+)
+install(DIRECTORY config/ DESTINATION config FILES_MATCHING PATTERN "*.json")
+install(DIRECTORY schemas/ DESTINATION schemas)
+install(FILES
+  README.md
+  LICENSE
+  THIRD_PARTY_NOTICES.md
+  VERSION
+  DESTINATION .
+)
+install(DIRECTORY docs/ DESTINATION docs)
+install(DIRECTORY editor/ DESTINATION editor)
+install(FILES include/desktop_widget/plugin/widget_plugin.h
+  DESTINATION sdk/include/desktop_widget/plugin
+)
+install(FILES third_party/cjson/LICENSE DESTINATION licenses/cjson)
+
