@@ -52,28 +52,6 @@ Direct2D、DirectWrite、WIC 与 DirectComposition 实现的原生 Windows 桌�
 
 详见 [docs/LIMITATIONS.md](docs/LIMITATIONS.md)。
 
-## 构建
-
-要求 Visual Studio 2026（Desktop C++、MSVC x64）、Windows SDK 10.0.26100、
-CMake 3.25+（VS 自带即可）、PowerShell 5.1+。脚本从自身位置推导仓库，支持空格和
-非 ASCII 路径，不依赖当前工作目录。
-
-```powershell
-.\scripts\build.ps1 -Configuration Debug
-.\scripts\build.ps1 -Configuration Release
-```
-
-默认产物在相邻的 `Desktop-widget-local`：
-
-```text
-Desktop-widget-local/
-  build/dev-debug/       build/dev-release/       build/release-candidate/
-  test-runs/<run-id>/    runtime/acceptance/<run-id>/
-  releases/<name>/       dist/
-```
-
-可用 `-ArtifactsRoot <绝对路径>` 覆盖。禁止源码内构建。
-
 ## 运行
 
 ```powershell
@@ -118,42 +96,6 @@ Desktop-widget-local/
 - **开机启动**：设置 → 开机自动启动，默认关闭；开启后只写当前用户 Run 项，
   可再次关闭删除，不需要管理员权限。
 - **编辑模式快捷键**：默认 `Ctrl+Alt+Shift+W`。被占用时设置页会提示冲突并允许更换。
-
-## 数据目录与恢复
-
-`--data-dir` 下的实际布局：
-
-```text
-settings.json          语言、周起始日、快捷键、启动偏好、首次运行标记
-content/content.json   便签、清单、任务、回收站（schema_version + revision）
-backups/               内容与配置的有限轮转备份（各保留最近 8–10 份）
-runtime-state.json     窗口位置与 revision
-config/                首次运行复制的用户配置（widget.json、theme.json）
-logs/                  稳定事件码日志，不含用户正文
-diagnostics/           诊断 JSON
-```
-
-- 写入使用同目录临时文件、flush、原子替换；失败不覆盖旧文件，内存草稿保留。
-- 内容文件损坏时保留为 `content/corrupt-<timestamp>.json`，优先尝试 `backups/`
-  最新有效备份；更高 `schema_version` 只读拒绝写回。
-- 删除便签/待办/清单进入回收站；默认不自动永久清空。
-- 内容正文上限 64 KiB、标题 200 字节、任务标题 512 字节；超限明确拒绝，不静默截断。
-
-## 测试与打包
-
-```powershell
-.\scripts\test.ps1 -Configuration Debug
-.\scripts\test.ps1 -Configuration Release
-.\scripts\package.ps1 -Version 0.0.1
-```
-
-`test.ps1` 在唯一 `test-runs/<run-id>` 中保存原始 CTest 日志和 `*-results.json`。
-自动化测试覆盖 strict JSON、schema、配置序列化/迁移、日历、内容存储/冲突/故障注入、
-本地化、IPC、插件隔离、图形与输入。
-
-打包从干净提交构建 Release、运行 CTest、按安装白名单 staging、从独立工作目录
-验证 staging、解压 ZIP 再冒烟测试，然后写入 `releases/<name>` 和 SHA-256。
-`-AllowDirty` 只能生成明确标记的 `-dirty` 开发候选。本批不授权远程上传、发布或推送标签。
 
 ## 目录
 
