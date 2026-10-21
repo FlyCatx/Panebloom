@@ -1,0 +1,1577 @@
+#include "config/config.h"
+
+#include <windows.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <set>
+#include <sstream>
+
+#include "common/json.h"
+#include "common/log.h"
+#include "common/path.h"
+#include "common/schema.h"
+#include "common/strings.h"
+#include "cJSON.h"
+
+namespace dw::config {
+namespace {
+
+const cJSON* Opt(const cJSON* object, const char* key) {
+  return cJSON_GetObjectItemCaseSensitive(object, key);
+}
+
+LoadError MakeError(const std::string& file, const std::string& path,
+                    const std::string& expected, const std::string& actual,
+                    const std::string& message) {
+  LoadError error;
+  error.file = file;
+  error.path = path;
+  error.expected = expected;
+  error.actual = actual;
+  error.message = message;
+  return error;
+}
+
+bool ReadOptionalString(const cJSON* object, const char* key, const std::string& path,
+                        std::string* value, std::string* error) {
+  const cJSON* item = Opt(object, key);
+  if (!item) return true;
+  if (!cJSON_IsString(item) || !item->valuestring) {
+    if (error) *error = json::ChildPath(path, key) + ": expected string, got " + json::TypeName(item);
+    return false;
+  }
+  if (!IsValidUtf8(item->valuestring, std::strlen(item->valuestring))) {
+    if (error) *error = json::ChildPath(path, key) + ": invalid UTF-8";
+    return false;
+  }
+  *value = item->valuestring;
+  return true;
+}
+
+bool ReadOptionalBool(const cJSON* object, const char* key, const std::string& path,
+                      bool* value, std::string* error) {
+  const cJSON* item = Opt(object, key);
+  if (!item) return true;
+  if (!cJSON_IsBool(item)) {
+    if (error) *error = json::ChildPath(path, key) + ": expected boolean, got " + json::TypeName(item);
+    return false;
+  }
+  *value = cJSON_IsTrue(item) != 0;
+  return true;
+}
+
+bool ReadOptionalNumber(const cJSON* object, const char* key, const std::string& path,
+                        double* value, std::string* error) {
+  const cJSON* item = Opt(object, key);
+  if (!item) return true;
+  if (!cJSON_IsNumber(item) || !std::isfinite(item->valuedouble)) {
+    if (error) *error = json::ChildPath(path, key) + ": expected finite number, got " + json::TypeName(item);
+    return false;
+  }
+  *value = item->valuedouble;
+  return true;
+}
+
+bool ReadOptionalInt(const cJSON* object, const char* key, const std::string& path,
+                     int* value, std::string* error) {
+  double number = 0;
+  const bool present = Opt(object, key) != nullptr;
+  if (!ReadOptionalNumber(object, key, path, &number, error)) return false;
+  if (!present) return true;
+  if (std::floor(number) != number || number < -2147483648.0 || number > 2147483647.0) {
+    if (error) *error = json::ChildPath(path, key) + ": expected a 32-bit integer";
+    return false;
+  }
+  *value = static_cast<int>(number);
+  return true;
+}
+
+bool CheckId(const std::string& id) {
+  if (id.empty() || id.size() > 64) return false;
+  for (char c : id) {
+    const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                    (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+    if (!ok) return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+bool ParseWidgetType(const std::string& name, WidgetType* type) {
+  if (!type) return false;
+  if (name == "rect") {
+    *type = WidgetType::kRect;
+  } else if (name == "text") {
+    *type = WidgetType::kText;
+  } else if (name == "clock") {
+    *type = WidgetType::kClock;
+  } else if (name == "image") {
+    *type = WidgetType::kImage;
+  } else if (name == "data") {
+    *type = WidgetType::kData;
+  } else if (name == "plugin") {
+    *type = WidgetType::kPlugin;
+  } else if (name == "note") {
+    *type = WidgetType::kNote;
+  } else if (name == "todo") {
+    *type = WidgetType::kTodo;
+  } else if (name == "calendar") {
+    *type = WidgetType::kCalendar;
+  } else {
+    return false;
+  }
+  return true;
+}
+
+const char* WidgetTypeName(WidgetType type) {
+  switch (type) {
+    case WidgetType::kRect: return "rect";
+    case WidgetType::kText: return "text";
+    case WidgetType::kClock: return "clock";
+    case WidgetType::kImage: return "image";
+    case WidgetType::kData: return "data";
+    case WidgetType::kPlugin: return "plugin";
+    case WidgetType::kNote: return "note";
+    case WidgetType::kTodo: return "todo";
+    case WidgetType::kCalendar: return "calendar";
+  }
+  return "text";
+}
+
+namespace {
+
+bool IsAllowedDataKey(const std::string& key) {
+  static const std::set<std::string> kKeys = {
+      "cpu.usage",          "memory.usage",        "memory.used",
+      "memory.total",       "process.count",       "process.working_set",
+      "process.private_bytes", "process.io_read",  "process.io_write",
+      "net.rx",             "net.tx",              "battery.percent",
+      "battery.charging",   "uptime",              "system.commit",
+  };
+  return kKeys.count(key) != 0;
+}
+
+bool IsAllowedColorName(const std::string& name) {
+  return name.empty() || name == "surface" || name == "text" || name == "accent" ||
+         name == "muted";
+}
+
+bool ValidateClockFormat(const std::string& format, std::string* error) {
+  if (format.empty() || format.size() > 64) {
+    if (error) *error = "clock format must be 1..64 characters";
+    return false;
+  }
+  const std::string allowed = "aAbBdHIjmMpSuyY%";
+  for (size_t i = 0; i < format.size(); ++i) {
+    if (format[i] != '%') continue;
+    if (i + 1 >= format.size()) {
+      if (error) *error = "clock format ends with a lone '%'";
+      return false;
+    }
+    const char code = format[++i];
+    if (allowed.find(code) == std::string::npos) {
+      if (error) *error = std::string("unsupported clock format code %") + code;
+      return false;
+    }
+  }
+  return true;
+}
+
+bool ReadThemeFile(const std::filesystem::path& config_dir,
+                   const std::filesystem::path& schema_dir, AppConfig* candidate,
+                   const std::string& relative, std::vector<LoadError>* errors) {
+  std::filesystem::path relative_path;
+  std::string path_error;
+  if (!path::SafeRelativePath(relative, &relative_path, &path_error)) {
+    errors->push_back(MakeError("widget.json", "$.theme", "safe relative path", relative,
+                                path_error));
+    return false;
+  }
+  const std::filesystem::path theme_path = config_dir / relative_path;
+  schema::Validator theme_schema;
+  std::string error;
+  if (!theme_schema.LoadFile(schema_dir / "theme.schema.json", &error)) {
+    errors->push_back(MakeError("theme.schema.json", "$", "valid schema", "", error));
+    return false;
+  }
+  json::Document document;
+  json::Limits limits;
+  limits.max_bytes = 256 * 1024;
+  if (!json::Document::ParseFile(theme_path, limits, &document, &error)) {
+    errors->push_back(MakeError(relative, "$", "valid strict JSON", "", error));
+    return false;
+  }
+  std::vector<std::string> schema_errors;
+  if (!theme_schema.Validate(document.root(), &schema_errors)) {
+    for (const auto& message : schema_errors) {
+      errors->push_back(MakeError(relative, "$", "schema-valid theme", "", message));
+    }
+    return false;
+  }
+
+  const cJSON* root = document.root();
+  Theme theme;
+  const cJSON* id = Opt(root, "id");
+  if (id) theme.id = id->valuestring;
+
+  const cJSON* colors = Opt(root, "colors");
+  if (colors) {
+    struct ColorEntry {
+      const char* key;
+      Color* target;
+    } entries[] = {{"surface", &theme.surface},
+                   {"text", &theme.text},
+                   {"accent", &theme.accent},
+                   {"muted", &theme.muted}};
+    for (const auto& entry : entries) {
+      const cJSON* value = Opt(colors, entry.key);
+      if (!value) continue;
+      if (!ParseColorHex(value->valuestring, entry.target)) {
+        errors->push_back(MakeError(relative, json::ChildPath("$.colors", entry.key),
+                                    "#RRGGBBAA", value->valuestring,
+                                    "invalid theme color"));
+      }
+    }
+  }
+  const cJSON* typography = Opt(root, "typography");
+  if (typography) {
+    std::string family;
+    if (ReadOptionalString(typography, "family", "$.typography", &family, &error)) {
+      if (!family.empty()) theme.font_family = family;
+    } else {
+      errors->push_back(MakeError(relative, "$.typography", "valid typography", "", error));
+    }
+    double size = theme.font_size;
+    if (ReadOptionalNumber(typography, "size", "$.typography", &size, &error)) {
+      if (size < 6 || size > 256) {
+        errors->push_back(MakeError(relative, "$.typography.size", "6..256",
+                                    FormatDouble(size), "font size out of range"));
+      } else {
+        theme.font_size = size;
+      }
+    } else {
+      errors->push_back(MakeError(relative, "$.typography", "valid typography", "", error));
+    }
+    int weight = theme.font_weight;
+    if (ReadOptionalInt(typography, "weight", "$.typography", &weight, &error)) {
+      if (weight < 100 || weight > 900 || weight % 100 != 0) {
+        errors->push_back(MakeError(relative, "$.typography.weight", "100..900 step 100",
+                                    std::to_string(weight), "font weight out of range"));
+      } else {
+        theme.font_weight = weight;
+      }
+    }
+  }
+  const cJSON* spacing = Opt(root, "spacing");
+  if (spacing) {
+    double padding = theme.padding;
+    double gap = theme.gap;
+    if (ReadOptionalNumber(spacing, "padding", "$.spacing", &padding, &error) && padding >= 0 &&
+        padding <= 128) {
+      theme.padding = padding;
+    } else if (error.empty()) {
+      errors->push_back(MakeError(relative, "$.spacing.padding", "0..128",
+                                  FormatDouble(padding), "padding out of range"));
+    } else {
+      errors->push_back(MakeError(relative, "$.spacing", "valid spacing", "", error));
+    }
+    error.clear();
+    if (ReadOptionalNumber(spacing, "gap", "$.spacing", &gap, &error) && gap >= 0 && gap <= 128) {
+      theme.gap = gap;
+    } else if (error.empty()) {
+      errors->push_back(MakeError(relative, "$.spacing.gap", "0..128", FormatDouble(gap),
+                                  "gap out of range"));
+    } else {
+      errors->push_back(MakeError(relative, "$.spacing", "valid spacing", "", error));
+    }
+  }
+  const cJSON* shape = Opt(root, "shape");
+  if (shape) {
+    double radius = theme.corner_radius;
+    if (ReadOptionalNumber(shape, "corner_radius", "$.shape", &radius, &error) &&
+        radius >= 0 && radius <= 128) {
+      theme.corner_radius = radius;
+    } else if (error.empty()) {
+      errors->push_back(MakeError(relative, "$.shape.corner_radius", "0..128",
+                                  FormatDouble(radius), "corner radius out of range"));
+    } else {
+      errors->push_back(MakeError(relative, "$.shape", "valid shape", "", error));
+    }
+  }
+  candidate->theme = theme;
+  return true;
+}
+
+bool ReadSettings(const cJSON* widget, const cJSON* settings, Widget* out,
+                  const std::string& path, std::vector<LoadError>* errors) {
+  (void)widget;
+  if (!settings) {
+    settings = nullptr;
+  }
+  std::string error;
+  const std::string settings_path = path + ".settings";
+  std::set<std::string> seen;
+  if (settings) {
+    if (!cJSON_IsObject(settings)) {
+      errors->push_back(MakeError("widget.json", settings_path, "object",
+                                  json::TypeName(settings), "settings must be an object"));
+      return false;
+    }
+    for (const cJSON* item = settings->child; item; item = item->next) {
+      if (!item->string) continue;
+      seen.insert(item->string);
+    }
+  }
+  auto reject_unknown = [&](const std::vector<const char*>& allowed) {
+    std::set<std::string> allowed_set;
+    for (const char* key : allowed) allowed_set.insert(key);
+    for (const std::string& key : seen) {
+      if (!allowed_set.count(key)) {
+        errors->push_back(MakeError("widget.json", settings_path + "." + key, "supported setting",
+                                    key, "unknown setting for widget type"));
+      }
+    }
+  };
+
+  auto get_string = [&](const char* key, std::string* value) {
+    if (!settings) return true;
+    const bool present = Opt(settings, key) != nullptr;
+    if (!ReadOptionalString(settings, key, settings_path, value, &error)) {
+      errors->push_back(MakeError("widget.json", settings_path, "valid settings", "", error));
+      return false;
+    }
+    return present;
+  };
+  auto get_number = [&](const char* key, double* value) {
+    if (!settings) return false;
+    const bool present = Opt(settings, key) != nullptr;
+    if (!ReadOptionalNumber(settings, key, settings_path, value, &error)) {
+      errors->push_back(MakeError("widget.json", settings_path, "valid settings", "", error));
+      return false;
+    }
+    return present;
+  };
+  auto get_bool = [&](const char* key, bool* value) {
+    if (!settings) return false;
+    if (!ReadOptionalBool(settings, key, settings_path, value, &error)) {
+      errors->push_back(MakeError("widget.json", settings_path, "valid settings", "", error));
+      return false;
+    }
+    return Opt(settings, key) != nullptr;
+  };
+
+  if (out->type == WidgetType::kRect) {
+    reject_unknown({"radius", "color", "opacity", "padding", "panel"});
+    double radius = out->panel_radius;
+    if (get_number("radius", &radius)) {
+      if (radius < 0 || radius > 128) {
+        errors->push_back(MakeError("widget.json", settings_path + ".radius", "0..128",
+                                    FormatDouble(radius), "radius out of range"));
+      } else {
+        out->panel_radius = radius;
+      }
+    }
+    double opacity = 1;
+    if (get_number("opacity", &opacity)) {
+      if (opacity < 0 || opacity > 1) {
+        errors->push_back(MakeError("widget.json", settings_path + ".opacity", "0..1",
+                                    FormatDouble(opacity), "opacity out of range"));
+      } else {
+        out->text_opacity = opacity;
+      }
+    }
+    std::string color;
+    get_string("color", &color);
+    if (!color.empty()) out->color = color;
+  } else if (out->type == WidgetType::kText) {
+    reject_unknown({"text", "font_family", "font_size", "font_weight", "align", "color",
+                    "opacity", "radius", "panel", "padding"});
+    get_string("text", &out->text);
+    get_string("font_family", &out->font_family);
+    double font_size = out->font_size;
+    if (get_number("font_size", &font_size)) {
+      if (font_size < 6 || font_size > 256) {
+        errors->push_back(MakeError("widget.json", settings_path + ".font_size", "6..256",
+                                    FormatDouble(font_size), "font size out of range"));
+      } else {
+        out->font_size = font_size;
+      }
+    }
+    int weight = out->font_weight;
+    if (ReadOptionalInt(settings, "font_weight", settings_path, &weight, &error)) {
+      if (weight < 100 || weight > 900 || weight % 100 != 0) {
+        errors->push_back(MakeError("widget.json", settings_path + ".font_weight",
+                                    "100..900 step 100", std::to_string(weight),
+                                    "font weight out of range"));
+      } else {
+        out->font_weight = weight;
+      }
+    } else if (Opt(settings, "font_weight")) {
+      errors->push_back(MakeError("widget.json", settings_path, "valid settings", "", error));
+    }
+    std::string align;
+    if (get_string("align", &align) && !align.empty()) {
+      if (!ParseTextAlign(align, &out->align)) {
+        errors->push_back(MakeError("widget.json", settings_path + ".align",
+                                    "left|center|right", align, "invalid alignment"));
+      }
+    }
+    std::string color;
+    if (get_string("color", &color) && !color.empty()) out->color = color;
+    double opacity = 1;
+    if (get_number("opacity", &opacity) && opacity >= 0 && opacity <= 1) out->text_opacity = opacity;
+    double radius = out->panel_radius;
+    if (get_number("radius", &radius) && radius >= 0 && radius <= 128) out->panel_radius = radius;
+    bool panel = out->panel;
+    if (get_bool("panel", &panel)) out->panel = panel;
+    if (out->text.empty()) {
+      errors->push_back(MakeError("widget.json", settings_path + ".text", "non-empty string", "",
+                                  "text widget requires text"));
+    }
+    if (out->text.size() > 4096) {
+      errors->push_back(MakeError("widget.json", settings_path + ".text", "at most 4096 bytes",
+                                  std::to_string(out->text.size()), "text is too long"));
+    }
+  } else if (out->type == WidgetType::kClock) {
+    reject_unknown({"format", "show_date", "show_weekday", "hour24", "show_seconds",
+                    "font_family", "font_size", "font_weight", "align", "color",
+                    "opacity", "radius", "panel", "padding"});
+    get_string("format", &out->clock_format);
+    get_bool("show_date", &out->clock_show_date);
+    get_bool("show_weekday", &out->clock_show_weekday);
+    get_bool("hour24", &out->clock_24h);
+    get_bool("show_seconds", &out->clock_show_seconds);
+    if (!ValidateClockFormat(out->clock_format, &error)) {
+      errors->push_back(MakeError("widget.json", settings_path + ".format", "strftime subset",
+                                  out->clock_format, error));
+    }
+    get_string("font_family", &out->font_family);
+    double font_size = out->font_size;
+    if (get_number("font_size", &font_size) && font_size >= 6 && font_size <= 256) {
+      out->font_size = font_size;
+    } else if (Opt(settings, "font_size")) {
+      errors->push_back(MakeError("widget.json", settings_path + ".font_size", "6..256",
+                                  FormatDouble(font_size), "font size out of range"));
+    }
+    int weight = out->font_weight;
+    if (ReadOptionalInt(settings, "font_weight", settings_path, &weight, &error) &&
+        weight >= 100 && weight <= 900 && weight % 100 == 0) {
+      out->font_weight = weight;
+    }
+    std::string align;
+    if (get_string("align", &align) && !align.empty() && ParseTextAlign(align, &out->align)) {
+      // parsed
+    } else if (!align.empty()) {
+      errors->push_back(MakeError("widget.json", settings_path + ".align", "left|center|right",
+                                  align, "invalid alignment"));
+    }
+    std::string color;
+    if (get_string("color", &color) && !color.empty()) out->color = color;
+    bool panel = out->panel;
+    if (get_bool("panel", &panel)) out->panel = panel;
+    double radius = out->panel_radius;
+    if (get_number("radius", &radius) && radius >= 0 && radius <= 128) out->panel_radius = radius;
+  } else if (out->type == WidgetType::kImage) {
+    reject_unknown({"image", "fit", "opacity", "radius", "panel", "padding", "color"});
+    get_string("image", &out->image);
+    get_string("fit", &out->image_fit);
+    if (out->image.empty()) {
+      errors->push_back(MakeError("widget.json", settings_path + ".image", "safe relative path",
+                                  "", "image widget requires an image"));
+    } else {
+      std::filesystem::path ignored;
+      std::string image_error;
+      if (!path::SafeRelativePath(out->image, &ignored, &image_error)) {
+        errors->push_back(MakeError("widget.json", settings_path + ".image", "safe relative path",
+                                    out->image, image_error));
+      }
+    }
+    if (out->image_fit != "contain" && out->image_fit != "stretch" &&
+        out->image_fit != "none") {
+      errors->push_back(MakeError("widget.json", settings_path + ".fit",
+                                  "contain|stretch|none", out->image_fit, "invalid fit"));
+    }
+    double opacity = 1;
+    if (get_number("opacity", &opacity) && opacity >= 0 && opacity <= 1) out->image_opacity = opacity;
+    bool panel = out->panel;
+    if (get_bool("panel", &panel)) out->panel = panel;
+    double radius = out->panel_radius;
+    if (get_number("radius", &radius) && radius >= 0 && radius <= 128) out->panel_radius = radius;
+  } else if (out->type == WidgetType::kData) {
+    reject_unknown({"rows", "font_size", "font_family", "font_weight", "color", "radius",
+                    "panel", "padding", "title", "layout"});
+    const cJSON* rows = settings ? Opt(settings, "rows") : nullptr;
+    if (!rows || !cJSON_IsArray(rows)) {
+      errors->push_back(MakeError("widget.json", settings_path + ".rows", "array of data keys",
+                                  json::TypeName(rows), "data widget requires rows"));
+    } else {
+      const int count = cJSON_GetArraySize(rows);
+      if (count < 1 || count > 12) {
+        errors->push_back(MakeError("widget.json", settings_path + ".rows", "1..12 rows",
+                                    std::to_string(count), "row count out of range"));
+      }
+      for (const cJSON* row = rows->child; row; row = row->next) {
+        if (!cJSON_IsString(row) || !row->valuestring) {
+          errors->push_back(MakeError("widget.json", settings_path + ".rows", "string data key",
+                                      json::TypeName(row), "invalid row"));
+          continue;
+        }
+        if (!IsAllowedDataKey(row->valuestring)) {
+          errors->push_back(MakeError("widget.json", settings_path + ".rows", "known data key",
+                                      row->valuestring, "unknown data key"));
+        }
+        out->rows.push_back(row->valuestring);
+      }
+    }
+    double font_size = out->font_size;
+    if (get_number("font_size", &font_size) && font_size >= 6 && font_size <= 256) {
+      out->font_size = font_size;
+    }
+    std::string color;
+    if (get_string("color", &color) && !color.empty()) out->color = color;
+    bool panel = out->panel;
+    if (get_bool("panel", &panel)) out->panel = panel;
+    double radius = out->panel_radius;
+    if (get_number("radius", &radius) && radius >= 0 && radius <= 128) out->panel_radius = radius;
+    std::string title;
+    if (get_string("title", &title)) {
+      if (title.size() <= 128) {
+        out->text = title;
+      } else {
+        errors->push_back(MakeError("widget.json", settings_path + ".title", "at most 128 bytes",
+                                    std::to_string(title.size()), "title too long"));
+      }
+    }
+    std::string layout;
+    if (get_string("layout", &layout) && !layout.empty()) {
+      if (layout != "compact" && layout != "detailed") {
+        errors->push_back(MakeError("widget.json", settings_path + ".layout",
+                                    "compact|detailed", layout, "invalid data layout"));
+      } else {
+        out->data_layout = layout;
+      }
+    }
+  } else if (out->type == WidgetType::kNote || out->type == WidgetType::kTodo) {
+    reject_unknown({"note_id", "list_id", "hide_done", "font_family", "font_size",
+                    "font_weight", "align", "color", "opacity", "radius", "panel",
+                    "padding"});
+    if (out->type == WidgetType::kNote) {
+      get_string("note_id", &out->note_id);
+      if (!out->note_id.empty() && !CheckId(out->note_id)) {
+        errors->push_back(MakeError("widget.json", settings_path + ".note_id",
+                                    "stable content id", out->note_id,
+                                    "invalid note_id"));
+      }
+    } else {
+      get_string("list_id", &out->list_id);
+      if (!out->list_id.empty() && !CheckId(out->list_id)) {
+        errors->push_back(MakeError("widget.json", settings_path + ".list_id",
+                                    "stable content id", out->list_id,
+                                    "invalid list_id"));
+      }
+      get_bool("hide_done", &out->hide_done);
+    }
+    get_string("font_family", &out->font_family);
+    double font_size = out->font_size;
+    if (get_number("font_size", &font_size) && font_size >= 6 && font_size <= 256) {
+      out->font_size = font_size;
+    } else if (Opt(settings, "font_size")) {
+      errors->push_back(MakeError("widget.json", settings_path + ".font_size", "6..256",
+                                  FormatDouble(font_size), "font size out of range"));
+    }
+    std::string color;
+    if (get_string("color", &color) && !color.empty()) out->color = color;
+    bool panel = out->panel;
+    if (get_bool("panel", &panel)) out->panel = panel;
+    double radius = out->panel_radius;
+    if (get_number("radius", &radius) && radius >= 0 && radius <= 128) out->panel_radius = radius;
+  } else if (out->type == WidgetType::kCalendar) {
+    reject_unknown({"font_family", "font_size", "font_weight", "color", "opacity",
+                    "radius", "panel", "padding"});
+    get_string("font_family", &out->font_family);
+    double font_size = out->font_size;
+    if (get_number("font_size", &font_size) && font_size >= 6 && font_size <= 256) {
+      out->font_size = font_size;
+    } else if (Opt(settings, "font_size")) {
+      errors->push_back(MakeError("widget.json", settings_path + ".font_size", "6..256",
+                                  FormatDouble(font_size), "font size out of range"));
+    }
+    std::string color;
+    if (get_string("color", &color) && !color.empty()) out->color = color;
+    bool panel = out->panel;
+    if (get_bool("panel", &panel)) out->panel = panel;
+    double radius = out->panel_radius;
+    if (get_number("radius", &radius) && radius >= 0 && radius <= 128) out->panel_radius = radius;
+  } else if (out->type == WidgetType::kPlugin) {
+    // Plugin settings are opaque and validated by the plugin's own schema.
+    reject_unknown({"plugin_id", "settings"});
+    get_string("plugin_id", &out->plugin_id);
+    if (out->plugin_id.empty()) {
+      errors->push_back(MakeError("widget.json", settings_path + ".plugin_id", "plugin id", "",
+                                  "plugin widget requires plugin_id"));
+    }
+    const cJSON* plugin_settings = settings ? Opt(settings, "settings") : nullptr;
+    if (plugin_settings) {
+      out->plugin_settings_json = json::PrintUnformatted(plugin_settings);
+      if (out->plugin_settings_json.size() > 64 * 1024) {
+        errors->push_back(MakeError("widget.json", settings_path + ".settings",
+                                    "at most 64 KiB", std::to_string(out->plugin_settings_json.size()),
+                                    "plugin settings are too large"));
+      }
+    }
+  }
+  if (!out->font_family.empty() && out->font_family.size() > 128) {
+    errors->push_back(MakeError("widget.json", settings_path + ".font_family",
+                                "at most 128 bytes", std::to_string(out->font_family.size()),
+                                "font family is too long"));
+  }
+  if (!IsAllowedColorName(out->color)) {
+    errors->push_back(MakeError("widget.json", settings_path + ".color", "theme color name",
+                                out->color, "unknown theme color"));
+  }
+  if (!error.empty()) {
+    // Type conversion helper errors are reported once above; avoid losing context.
+  }
+  return true;
+}
+
+bool ReadWidget(const cJSON* root, const std::string& path, const std::string& file,
+                Widget* out, std::vector<LoadError>* errors) {
+  std::string error;
+  if (!json::GetString(root, "type", path, &out->type_name, &error)) {
+    errors->push_back(MakeError(file, path, "string type", "", error));
+    return false;
+  }
+  if (!ParseWidgetType(out->type_name, &out->type)) {
+    errors->push_back(MakeError(file, path + ".type",
+                                "rect|text|clock|image|data|plugin", out->type_name,
+                                "unknown widget type"));
+    return false;
+  }
+  if (!json::GetString(root, "id", path, &out->id, &error)) {
+    errors->push_back(MakeError(file, path, "string id", "", error));
+    return false;
+  }
+  if (!CheckId(out->id)) {
+    errors->push_back(MakeError(file, path + ".id", "[A-Za-z0-9._-]{1,64}", out->id,
+                                "invalid widget id"));
+  }
+  std::string display_name;
+  if (!ReadOptionalString(root, "display_name", path, &display_name, &error)) {
+    errors->push_back(MakeError(file, path + ".display_name", "string", "", error));
+  } else if (!display_name.empty()) {
+    if (!IsValidUtf8(display_name)) {
+      errors->push_back(MakeError(file, path + ".display_name", "UTF-8", "",
+                                  "display name is not valid UTF-8"));
+    } else if (display_name.size() > 128) {
+      errors->push_back(MakeError(file, path + ".display_name", "at most 128 bytes",
+                                  std::to_string(display_name.size()),
+                                  "display name is too long"));
+    } else {
+      out->display_name = display_name;
+    }
+  }
+  if (!ReadOptionalBool(root, "click_through", path, &out->click_through, &error)) {
+    errors->push_back(MakeError(file, path + ".click_through", "boolean", "", error));
+  }
+  if (!ReadOptionalBool(root, "content_readonly", path, &out->content_readonly, &error)) {
+    errors->push_back(MakeError(file, path + ".content_readonly", "boolean", "", error));
+  }
+  if (!ReadOptionalBool(root, "enabled", path, &out->enabled, &error)) {
+    errors->push_back(MakeError(file, path + ".enabled", "boolean", "", error));
+  }
+  std::string background_color;
+  if (!ReadOptionalString(root, "background_color", path, &background_color, &error)) {
+    errors->push_back(MakeError(file, path + ".background_color", "string", "", error));
+  } else if (!background_color.empty()) {
+    Color ignored;
+    if (!ParseColorHex(background_color, &ignored)) {
+      errors->push_back(MakeError(file, path + ".background_color", "#RRGGBBAA",
+                                  background_color, "invalid background color"));
+    } else {
+      out->background_color = background_color;
+    }
+  }
+  double background_opacity = out->background_opacity;
+  if (!ReadOptionalNumber(root, "background_opacity", path, &background_opacity, &error)) {
+    errors->push_back(MakeError(file, path + ".background_opacity", "number", "", error));
+  } else if (background_opacity >= 0) {
+    if (background_opacity > 1) {
+      errors->push_back(MakeError(file, path + ".background_opacity", "0..1",
+                                  FormatDouble(background_opacity),
+                                  "background opacity out of range"));
+    } else {
+      out->background_opacity = background_opacity;
+    }
+  }
+  std::string text_color;
+  if (!ReadOptionalString(root, "text_color", path, &text_color, &error)) {
+    errors->push_back(MakeError(file, path + ".text_color", "string", "", error));
+  } else if (!text_color.empty()) {
+    Color ignored;
+    if (!ParseColorHex(text_color, &ignored)) {
+      errors->push_back(MakeError(file, path + ".text_color", "#RRGGBBAA", text_color,
+                                  "invalid text color"));
+    } else {
+      out->text_color = text_color;
+    }
+  }
+
+  const cJSON* size = Opt(root, "size");
+  if (!size || !cJSON_IsObject(size)) {
+    errors->push_back(MakeError(file, path + ".size", "object",
+                                json::TypeName(size), "widget requires size"));
+    return false;
+  }
+  double width = 0;
+  double height = 0;
+  if (!json::GetNumber(size, "width", path + ".size", &width, &error) ||
+      !json::GetNumber(size, "height", path + ".size", &height, &error)) {
+    errors->push_back(MakeError(file, path + ".size", "width/height numbers", "", error));
+  } else if (width < 16 || width > 4096 || height < 16 || height > 4096) {
+    errors->push_back(MakeError(file, path + ".size", "16..4096 DIP",
+                                Format("%sx%s", FormatDouble(width).c_str(),
+                                       FormatDouble(height).c_str()),
+                                "widget size out of range"));
+  } else {
+    out->width = width;
+    out->height = height;
+  }
+
+  const cJSON* offset = Opt(root, "offset");
+  if (offset) {
+    if (!cJSON_IsObject(offset)) {
+      errors->push_back(MakeError(file, path + ".offset", "object", json::TypeName(offset),
+                                  "offset must be an object"));
+    } else {
+      if (!json::GetNumber(offset, "x", path + ".offset", &out->offset_x, &error) ||
+          !json::GetNumber(offset, "y", path + ".offset", &out->offset_y, &error)) {
+        errors->push_back(MakeError(file, path + ".offset", "x/y numbers", "", error));
+      }
+      if (std::fabs(out->offset_x) > 100000 || std::fabs(out->offset_y) > 100000) {
+        errors->push_back(MakeError(file, path + ".offset", "-100000..100000", "", "offset too large"));
+      }
+    }
+  }
+
+  std::string anchor = "top-right";
+  if (!ReadOptionalString(root, "anchor", path, &anchor, &error)) {
+    errors->push_back(MakeError(file, path + ".anchor", "anchor string", "", error));
+  } else if (!ParseAnchor(anchor, &out->anchor)) {
+    errors->push_back(MakeError(file, path + ".anchor", "valid anchor", anchor, "invalid anchor"));
+  }
+  std::string monitor = "primary";
+  if (!ReadOptionalString(root, "monitor", path, &monitor, &error)) {
+    errors->push_back(MakeError(file, path + ".monitor", "string", "", error));
+  } else if (monitor.size() > 128) {
+    errors->push_back(MakeError(file, path + ".monitor", "at most 128 bytes", "", "monitor too long"));
+  } else {
+    out->monitor = monitor;
+  }
+  std::string layer = "overlay";
+  if (!ReadOptionalString(root, "layer", path, &layer, &error) || !ParseLayerMode(layer, &out->layer)) {
+    errors->push_back(MakeError(file, path + ".layer", "overlay|desktop", layer,
+                                "invalid layer"));
+  }
+  std::string input = "interactive";
+  if (!ReadOptionalString(root, "input", path, &input, &error) || !ParseInputMode(input, &out->input)) {
+    errors->push_back(MakeError(file, path + ".input", "none|drag|interactive|local", input,
+                                "invalid input mode"));
+  }
+  if (!ReadOptionalBool(root, "topmost", path, &out->topmost, &error)) {
+    errors->push_back(MakeError(file, path + ".topmost", "boolean", "", error));
+  }
+  if (!ReadOptionalBool(root, "no_activate", path, &out->no_activate, &error)) {
+    errors->push_back(MakeError(file, path + ".no_activate", "boolean", "", error));
+  }
+  if (!ReadOptionalBool(root, "draggable", path, &out->draggable, &error)) {
+    errors->push_back(MakeError(file, path + ".draggable", "boolean", "", error));
+  }
+  if (!ReadOptionalBool(root, "panel", path, &out->panel, &error)) {
+    errors->push_back(MakeError(file, path + ".panel", "boolean", "", error));
+  }
+  double max_fps = out->max_fps;
+  if (ReadOptionalNumber(root, "max_fps", path, &max_fps, &error)) {
+    if (max_fps < 0.1 || max_fps > 120) {
+      errors->push_back(MakeError(file, path + ".max_fps", "0.1..120", FormatDouble(max_fps),
+                                  "max_fps out of range"));
+    } else {
+      out->max_fps = max_fps;
+    }
+  } else {
+    errors->push_back(MakeError(file, path + ".max_fps", "number", "", error));
+  }
+  std::string color = out->color;
+  if (!ReadOptionalString(root, "color", path, &color, &error)) {
+    errors->push_back(MakeError(file, path + ".color", "theme color", "", error));
+  } else {
+    out->color = color;
+  }
+
+  if (out->input == InputMode::kLocal) {
+    const cJSON* regions = Opt(root, "hit_regions");
+    if (!regions || !cJSON_IsArray(regions)) {
+      errors->push_back(MakeError(file, path + ".hit_regions",
+                                  "array (required for local input)",
+                                  json::TypeName(regions), "local input needs hit regions"));
+    } else {
+      const int count = cJSON_GetArraySize(regions);
+      if (count < 1 || count > 16) {
+        errors->push_back(MakeError(file, path + ".hit_regions", "1..16 regions",
+                                    std::to_string(count), "hit region count out of range"));
+      }
+      int index = 0;
+      for (const cJSON* region = regions->child; region; region = region->next, ++index) {
+        if (!cJSON_IsObject(region)) {
+          errors->push_back(MakeError(file, path + ".hit_regions", "object",
+                                      json::TypeName(region), "invalid hit region"));
+          continue;
+        }
+        const std::string region_path = json::IndexPath(path + ".hit_regions",
+                                                        static_cast<size_t>(index));
+        HitRegion parsed;
+        if (!json::GetNumber(region, "x", region_path, &parsed.x, &error) ||
+            !json::GetNumber(region, "y", region_path, &parsed.y, &error) ||
+            !json::GetNumber(region, "width", region_path, &parsed.width, &error) ||
+            !json::GetNumber(region, "height", region_path, &parsed.height, &error) ||
+            !json::GetString(region, "action", region_path, &parsed.action, &error)) {
+          errors->push_back(MakeError(file, region_path, "x/y/width/height/action", "", error));
+          continue;
+        }
+        if (parsed.x < 0 || parsed.y < 0 || parsed.width < 1 || parsed.height < 1 ||
+            parsed.x + parsed.width > out->width + 0.5 ||
+            parsed.y + parsed.height > out->height + 0.5) {
+          errors->push_back(MakeError(file, region_path, "region inside widget bounds", "",
+                                      "hit region outside widget"));
+        }
+        if (parsed.action != "toggle" && parsed.action != "menu" && parsed.action != "none") {
+          errors->push_back(MakeError(file, region_path + ".action",
+                                      "toggle|menu|none", parsed.action, "unknown action"));
+        }
+        out->hit_regions.push_back(parsed);
+      }
+    }
+  }
+  const cJSON* settings = Opt(root, "settings");
+  ReadSettings(root, settings, out, path, errors);
+  return true;
+}
+
+}  // namespace
+
+std::string LoadError::ToString() const {
+  std::string result = file;
+  if (!path.empty()) result += " " + path;
+  result += ": " + message;
+  if (!expected.empty()) result += " (expected: " + expected + ")";
+  if (!actual.empty()) result += " (actual: " + actual + ")";
+  return result;
+}
+
+const Widget* AppConfig::FindWidget(const std::string& id) const {
+  for (const auto& widget : widgets) {
+    if (widget.id == id) return &widget;
+  }
+  return nullptr;
+}
+
+bool ParseAnchor(const std::string& text, Anchor* anchor) {
+  static const std::pair<const char*, Anchor> kValues[] = {
+      {"top-left", Anchor::kTopLeft},       {"top", Anchor::kTopCenter},
+      {"top-center", Anchor::kTopCenter},   {"top-right", Anchor::kTopRight},
+      {"left", Anchor::kCenterLeft},        {"center-left", Anchor::kCenterLeft},
+      {"center", Anchor::kCenter},          {"center-right", Anchor::kCenterRight},
+      {"right", Anchor::kCenterRight},      {"bottom-left", Anchor::kBottomLeft},
+      {"bottom", Anchor::kBottomCenter},    {"bottom-center", Anchor::kBottomCenter},
+      {"bottom-right", Anchor::kBottomRight},
+  };
+  for (const auto& value : kValues) {
+    if (text == value.first) {
+      *anchor = value.second;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool ParseInputMode(const std::string& text, InputMode* mode) {
+  if (text == "none") {
+    *mode = InputMode::kNone;
+  } else if (text == "drag") {
+    *mode = InputMode::kDrag;
+  } else if (text == "interactive") {
+    *mode = InputMode::kInteractive;
+  } else if (text == "local") {
+    *mode = InputMode::kLocal;
+  } else {
+    return false;
+  }
+  return true;
+}
+
+bool ParseLayerMode(const std::string& text, LayerMode* mode) {
+  if (text == "overlay") {
+    *mode = LayerMode::kOverlay;
+  } else if (text == "desktop") {
+    *mode = LayerMode::kDesktop;
+  } else {
+    return false;
+  }
+  return true;
+}
+
+bool ParseTextAlign(const std::string& text, TextAlign* align) {
+  if (text == "left") {
+    *align = TextAlign::kLeft;
+  } else if (text == "center") {
+    *align = TextAlign::kCenter;
+  } else if (text == "right") {
+    *align = TextAlign::kRight;
+  } else {
+    return false;
+  }
+  return true;
+}
+
+bool ParseColorHex(const std::string& text, Color* color) {
+  if (!color || text.size() != 9 || text[0] != '#') return false;
+  auto nibble = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+  };
+  int values[8];
+  for (int i = 0; i < 8; ++i) {
+    values[i] = nibble(text[static_cast<size_t>(i + 1)]);
+    if (values[i] < 0) return false;
+  }
+  color->r = static_cast<float>((values[0] << 4 | values[1]) / 255.0);
+  color->g = static_cast<float>((values[2] << 4 | values[3]) / 255.0);
+  color->b = static_cast<float>((values[4] << 4 | values[5]) / 255.0);
+  color->a = static_cast<float>((values[6] << 4 | values[7]) / 255.0);
+  return true;
+}
+
+const char* AnchorName(Anchor anchor) {
+  switch (anchor) {
+    case Anchor::kTopLeft: return "top-left";
+    case Anchor::kTopCenter: return "top";
+    case Anchor::kTopRight: return "top-right";
+    case Anchor::kCenterLeft: return "left";
+    case Anchor::kCenter: return "center";
+    case Anchor::kCenterRight: return "right";
+    case Anchor::kBottomLeft: return "bottom-left";
+    case Anchor::kBottomCenter: return "bottom";
+    case Anchor::kBottomRight: return "bottom-right";
+  }
+  return "top-right";
+}
+
+const char* InputModeName(InputMode mode) {
+  switch (mode) {
+    case InputMode::kNone: return "none";
+    case InputMode::kDrag: return "drag";
+    case InputMode::kInteractive: return "interactive";
+    case InputMode::kLocal: return "local";
+  }
+  return "none";
+}
+
+const char* LayerModeName(LayerMode mode) {
+  return mode == LayerMode::kDesktop ? "desktop" : "overlay";
+}
+
+LoadResult Load(const std::filesystem::path& config_dir,
+                const std::filesystem::path& schema_dir, AppConfig* output) {
+  LoadResult result;
+  if (!output) {
+    result.errors.push_back(MakeError("", "$", "valid output", "", "null config output"));
+    return result;
+  }
+  const std::string widget_file = "widget.json";
+  schema::Validator widget_schema;
+  std::string error;
+  if (!widget_schema.LoadFile(schema_dir / "widget.schema.json", &error)) {
+    result.errors.push_back(MakeError("widget.schema.json", "$", "valid schema", "", error));
+    return result;
+  }
+  json::Document document;
+  json::Limits limits;
+  limits.max_bytes = 2 * 1024 * 1024;
+  if (!json::Document::ParseFile(config_dir / widget_file, limits, &document, &error)) {
+    result.errors.push_back(MakeError(widget_file, "$", "valid strict JSON", "", error));
+    return result;
+  }
+  std::vector<std::string> schema_errors;
+  if (!widget_schema.Validate(document.root(), &schema_errors)) {
+    for (const auto& message : schema_errors) {
+      result.errors.push_back(MakeError(widget_file, "$", "schema-valid widget.json", "", message));
+    }
+    return result;
+  }
+
+  AppConfig candidate;
+  candidate.config_dir = config_dir;
+  candidate.schema_dir = schema_dir;
+  const cJSON* root = document.root();
+  if (!json::GetInt(root, "schema_version", "$", &candidate.schema_version, &error)) {
+    result.errors.push_back(MakeError(widget_file, "$.schema_version", "integer 1", "", error));
+    return result;
+  }
+  if (candidate.schema_version != 1) {
+    result.errors.push_back(MakeError(widget_file, "$.schema_version", "1",
+                                      std::to_string(candidate.schema_version),
+                                      "unsupported configuration schema version (no migration available)"));
+    return result;
+  }
+  if (!json::GetString(root, "theme", "$", &candidate.theme_file, &error)) {
+    result.errors.push_back(MakeError(widget_file, "$.theme", "theme file name", "", error));
+    return result;
+  }
+  ReadThemeFile(config_dir, schema_dir, &candidate, candidate.theme_file, &result.errors);
+
+  const cJSON* widgets = Opt(root, "widgets");
+  if (!widgets || !cJSON_IsArray(widgets)) {
+    result.errors.push_back(MakeError(widget_file, "$.widgets", "array", json::TypeName(widgets),
+                                      "widgets must be an array"));
+  } else {
+    const int count = cJSON_GetArraySize(widgets);
+    if (count > 20) {
+      result.errors.push_back(MakeError(widget_file, "$.widgets", "at most 20 widgets",
+                                        std::to_string(count), "too many widgets"));
+    }
+    int index = 0;
+    std::set<std::string> ids;
+    for (const cJSON* widget = widgets->child; widget; widget = widget->next, ++index) {
+      const std::string path = json::IndexPath("$.widgets", static_cast<size_t>(index));
+      if (!cJSON_IsObject(widget)) {
+        result.errors.push_back(MakeError(widget_file, path, "object", json::TypeName(widget),
+                                          "widget must be an object"));
+        continue;
+      }
+      Widget parsed;
+      ReadWidget(widget, path, widget_file, &parsed, &result.errors);
+      if (!parsed.id.empty()) {
+        if (!ids.insert(parsed.id).second) {
+          result.errors.push_back(MakeError(widget_file, path + ".id", "unique id", parsed.id,
+                                            "duplicate widget id"));
+        }
+      }
+      candidate.widgets.push_back(std::move(parsed));
+    }
+  }
+
+  if (!result.errors.empty()) {
+    result.ok = false;
+    return result;
+  }
+  *output = std::move(candidate);
+  result.ok = true;
+  return result;
+}
+
+namespace {
+
+std::string BoolText(bool value) { return value ? "true" : "false"; }
+
+void AppendKey(std::string* out, const char* key) {
+  *out += "\"";
+  *out += key;
+  *out += "\":";
+}
+
+void AppendStringSetting(std::string* settings, const char* key, const std::string& value,
+                         bool* first) {
+  if (!*first) *settings += ",";
+  *first = false;
+  settings->append("\n        \"");
+  settings->append(key);
+  settings->append("\": \"");
+  settings->append(JsonEscape(value));
+  settings->append("\"");
+}
+
+void AppendNumberSetting(std::string* settings, const char* key, double value, bool* first) {
+  if (!*first) *settings += ",";
+  *first = false;
+  settings->append("\n        \"");
+  settings->append(key);
+  settings->append("\": ");
+  settings->append(FormatDouble(value));
+}
+
+void AppendBoolSetting(std::string* settings, const char* key, bool value, bool* first) {
+  if (!*first) *settings += ",";
+  *first = false;
+  settings->append("\n        \"");
+  settings->append(key);
+  settings->append("\": ");
+  settings->append(BoolText(value));
+}
+
+std::string SerializeWidget(const Widget& widget, std::string* error) {
+  std::string out = "    {\n";
+  AppendKey(&out, "id");
+  out += "\"" + JsonEscape(widget.id) + "\",\n      ";
+  AppendKey(&out, "type");
+  out += "\"" + std::string(WidgetTypeName(widget.type)) + "\",\n      ";
+  if (!widget.display_name.empty()) {
+    AppendKey(&out, "display_name");
+    out += "\"" + JsonEscape(widget.display_name) + "\",\n      ";
+  }
+  AppendKey(&out, "monitor");
+  out += "\"" + JsonEscape(widget.monitor) + "\",\n      ";
+  AppendKey(&out, "anchor");
+  out += "\"" + std::string(AnchorName(widget.anchor)) + "\",\n      ";
+  AppendKey(&out, "offset");
+  out += "{\"x\": " + FormatDouble(widget.offset_x) + ", \"y\": " +
+         FormatDouble(widget.offset_y) + "},\n      ";
+  AppendKey(&out, "size");
+  out += "{\"width\": " + FormatDouble(widget.width) + ", \"height\": " +
+         FormatDouble(widget.height) + "},\n      ";
+  AppendKey(&out, "layer");
+  out += "\"" + std::string(LayerModeName(widget.layer)) + "\",\n      ";
+  AppendKey(&out, "topmost");
+  out += BoolText(widget.topmost) + ",\n      ";
+  AppendKey(&out, "no_activate");
+  out += BoolText(widget.no_activate) + ",\n      ";
+  AppendKey(&out, "input");
+  out += "\"" + std::string(InputModeName(widget.input)) + "\",\n      ";
+  AppendKey(&out, "draggable");
+  out += BoolText(widget.draggable) + ",\n      ";
+  AppendKey(&out, "click_through");
+  out += BoolText(widget.click_through) + ",\n      ";
+  AppendKey(&out, "content_readonly");
+  out += BoolText(widget.content_readonly) + ",\n      ";
+  AppendKey(&out, "enabled");
+  out += BoolText(widget.enabled) + ",\n      ";
+  AppendKey(&out, "panel");
+  out += BoolText(widget.panel) + ",\n      ";
+  AppendKey(&out, "max_fps");
+  out += FormatDouble(widget.max_fps) + ",\n      ";
+  if (!widget.background_color.empty()) {
+    AppendKey(&out, "background_color");
+    out += "\"" + JsonEscape(widget.background_color) + "\",\n      ";
+  }
+  if (widget.background_opacity >= 0) {
+    AppendKey(&out, "background_opacity");
+    out += FormatDouble(widget.background_opacity) + ",\n      ";
+  }
+  if (!widget.text_color.empty()) {
+    AppendKey(&out, "text_color");
+    out += "\"" + JsonEscape(widget.text_color) + "\",\n      ";
+  }
+  out += "\"settings\": {";
+  bool first = true;
+
+  auto add_font = [&] {
+    if (!widget.font_family.empty()) {
+      AppendStringSetting(&out, "font_family", widget.font_family, &first);
+    }
+    if (widget.font_size > 0) {
+      AppendNumberSetting(&out, "font_size", widget.font_size, &first);
+    }
+    if (widget.font_weight != 400) {
+      AppendNumberSetting(&out, "font_weight", widget.font_weight, &first);
+    }
+  };
+  auto add_color = [&] {
+    if (!widget.color.empty()) AppendStringSetting(&out, "color", widget.color, &first);
+    if (widget.text_opacity != 1.0) {
+      AppendNumberSetting(&out, "opacity", widget.text_opacity, &first);
+    }
+    if (widget.panel_radius >= 0) {
+      AppendNumberSetting(&out, "radius", widget.panel_radius, &first);
+    }
+    if (widget.padding >= 0) {
+      AppendNumberSetting(&out, "padding", widget.padding, &first);
+    }
+  };
+
+  switch (widget.type) {
+    case WidgetType::kRect:
+      add_color();
+      break;
+    case WidgetType::kText:
+      AppendStringSetting(&out, "text", widget.text, &first);
+      add_font();
+      AppendStringSetting(&out, "align", widget.align == TextAlign::kCenter
+                                               ? "center"
+                                               : (widget.align == TextAlign::kRight ? "right"
+                                                                                    : "left"),
+                          &first);
+      add_color();
+      break;
+    case WidgetType::kClock:
+      AppendStringSetting(&out, "format", widget.clock_format, &first);
+      AppendBoolSetting(&out, "show_date", widget.clock_show_date, &first);
+      AppendBoolSetting(&out, "show_weekday", widget.clock_show_weekday, &first);
+      AppendBoolSetting(&out, "hour24", widget.clock_24h, &first);
+      AppendBoolSetting(&out, "show_seconds", widget.clock_show_seconds, &first);
+      add_font();
+      AppendStringSetting(&out, "align", widget.align == TextAlign::kCenter
+                                               ? "center"
+                                               : (widget.align == TextAlign::kRight ? "right"
+                                                                                    : "left"),
+                          &first);
+      add_color();
+      break;
+    case WidgetType::kImage:
+      AppendStringSetting(&out, "image", widget.image, &first);
+      AppendStringSetting(&out, "fit", widget.image_fit, &first);
+      AppendNumberSetting(&out, "opacity", widget.image_opacity, &first);
+      add_color();
+      break;
+    case WidgetType::kData:
+      if (!widget.text.empty()) AppendStringSetting(&out, "title", widget.text, &first);
+      AppendStringSetting(&out, "layout", widget.data_layout, &first);
+      add_font();
+      add_color();
+      if (!widget.rows.empty()) {
+        if (!first) out += ",";
+        first = false;
+        out += "\n        \"rows\": [";
+        for (size_t i = 0; i < widget.rows.size(); ++i) {
+          if (i) out += ", ";
+          out += "\"" + JsonEscape(widget.rows[i]) + "\"";
+        }
+        out += "]";
+      }
+      break;
+    case WidgetType::kPlugin: {
+      AppendStringSetting(&out, "plugin_id", widget.plugin_id, &first);
+      if (!first) out += ",";
+      first = false;
+      const std::string& plugin_settings =
+          widget.plugin_settings_json.empty() ? "{}" : widget.plugin_settings_json;
+      json::Document plugin_document;
+      std::string plugin_error;
+      if (!json::Document::Parse(plugin_settings, json::Limits{}, &plugin_document,
+                                 &plugin_error)) {
+        if (error) *error = "plugin settings are not valid JSON: " + plugin_error;
+        return out;
+      }
+      out += "\n        \"settings\": ";
+      out += plugin_settings;
+      break;
+    }
+    case WidgetType::kNote:
+      if (!widget.note_id.empty()) {
+        AppendStringSetting(&out, "note_id", widget.note_id, &first);
+      }
+      add_font();
+      add_color();
+      break;
+    case WidgetType::kTodo:
+      if (!widget.list_id.empty()) {
+        AppendStringSetting(&out, "list_id", widget.list_id, &first);
+      }
+      AppendBoolSetting(&out, "hide_done", widget.hide_done, &first);
+      add_font();
+      add_color();
+      break;
+    case WidgetType::kCalendar:
+      add_font();
+      add_color();
+      break;
+  }
+  if (first) {
+    out += "}\n    }";
+  } else {
+    out += "\n      }\n    }";
+  }
+  if (error && !IsValidUtf8(out)) {
+    *error = "serialized widget is not valid UTF-8";
+  }
+  return out;
+}
+
+}  // namespace
+
+std::string Serialize(const AppConfig& config, std::string* error) {
+  if (error) error->clear();
+  std::string out = "{\n  \"schema_version\": 1,\n  \"theme\": \"";
+  out += JsonEscape(config.theme_file);
+  out += "\",\n  \"widgets\": [";
+  for (size_t i = 0; i < config.widgets.size(); ++i) {
+    if (i) out += ",";
+    out += "\n";
+    out += SerializeWidget(config.widgets[i], error);
+  }
+  out += "\n  ]\n}\n";
+  return out;
+}
+
+bool Save(const AppConfig& config, std::string* error) {
+  std::string serialize_error;
+  const std::string text = Serialize(config, &serialize_error);
+  if (!serialize_error.empty()) {
+    if (error) *error = serialize_error;
+    return false;
+  }
+  json::Document document;
+  json::Limits limits;
+  limits.max_bytes = 2 * 1024 * 1024;
+  std::string parse_error;
+  if (!json::Document::Parse(text, limits, &document, &parse_error)) {
+    if (error) *error = "internal: serialized configuration is invalid JSON: " + parse_error;
+    return false;
+  }
+  schema::Validator validator;
+  std::string schema_error;
+  if (!validator.LoadFile(config.schema_dir / "widget.schema.json", &schema_error)) {
+    if (error) *error = "cannot load widget schema: " + schema_error;
+    return false;
+  }
+  std::vector<std::string> schema_errors;
+  if (!validator.Validate(document.root(), &schema_errors)) {
+    if (error) {
+      *error = "serialized configuration failed schema validation";
+      for (const auto& message : schema_errors) *error += "; " + message;
+    }
+    return false;
+  }
+  std::string write_error;
+  if (!path::WriteFileAtomic(config.config_dir / L"widget.json", text, &write_error)) {
+    if (error) *error = "cannot write widget.json: " + write_error;
+    return false;
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Watcher
+
+Watcher::~Watcher() { Stop(); }
+
+bool Watcher::Start(const std::filesystem::path& config_dir,
+                    std::function<void()> on_change, std::string* error) {
+  if (thread_.joinable()) {
+    if (error) *error = "watcher is already running";
+    return false;
+  }
+  config_dir_ = config_dir;
+  on_change_ = std::move(on_change);
+  stop_.store(false);
+  widget_stamp_ = path::FileModifiedTime(config_dir / "widget.json") ^
+                  (path::FileSize(config_dir / "widget.json") << 1);
+  theme_stamp_ = path::FileModifiedTime(config_dir / "theme.json") ^
+                 (path::FileSize(config_dir / "theme.json") << 1);
+  thread_ = std::thread([this] { Run(); });
+  return true;
+}
+
+void Watcher::Stop() {
+  stop_.store(true);
+  if (thread_.joinable()) thread_.join();
+}
+
+void Watcher::Run() {
+  int stable = 0;
+  bool dirty = false;
+  while (!stop_.load()) {
+    for (int i = 0; i < 10 && !stop_.load(); ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    if (stop_.load()) break;
+    const uint64_t widget = path::FileModifiedTime(config_dir_ / "widget.json") ^
+                            (path::FileSize(config_dir_ / "widget.json") << 1);
+    const uint64_t theme = path::FileModifiedTime(config_dir_ / "theme.json") ^
+                           (path::FileSize(config_dir_ / "theme.json") << 1);
+    if (widget != widget_stamp_ || theme != theme_stamp_) {
+      widget_stamp_ = widget;
+      theme_stamp_ = theme;
+      stable = 0;
+      dirty = true;
+      continue;
+    }
+    if (!dirty) continue;
+    ++stable;
+    if (stable >= 2) {
+      dirty = false;
+      stable = 0;
+      if (on_change_) on_change_();
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Runtime state
+
+namespace {
+
+class NamedMutex {
+ public:
+  explicit NamedMutex(const std::filesystem::path& path) {
+    const std::wstring name =
+        L"Local\\DesktopWidget.RuntimeState." +
+        std::to_wstring(std::hash<std::wstring>()(path.wstring()));
+    handle_ = CreateMutexW(nullptr, FALSE, name.c_str());
+  }
+  ~NamedMutex() {
+    if (handle_) {
+      ReleaseMutex(handle_);
+      CloseHandle(handle_);
+    }
+  }
+  bool valid() const { return handle_ != nullptr; }
+  bool Acquire(DWORD timeout_ms) {
+    if (!handle_) return false;
+    return WaitForSingleObject(handle_, timeout_ms) == WAIT_OBJECT_0;
+  }
+
+ private:
+  HANDLE handle_ = nullptr;
+};
+
+}  // namespace
+
+bool RuntimeState::Load(const std::filesystem::path& path, std::string* error) {
+  path_ = path;
+  NamedMutex mutex(path_);
+  if (!mutex.Acquire(2000)) {
+    if (error) *error = "timed out acquiring runtime-state lock";
+    return false;
+  }
+  return LoadLocked(error);
+}
+
+bool RuntimeState::LoadLocked(std::string* error) {
+  positions_.clear();
+  revision_ = 0;
+  if (!path::PathExists(path_)) return true;
+  json::Document document;
+  json::Limits limits;
+  limits.max_bytes = 1024 * 1024;
+  std::string local_error;
+  if (!json::Document::ParseFile(path_, limits, &document, &local_error)) {
+    if (error) *error = "runtime-state.json: " + local_error;
+    return false;
+  }
+  const cJSON* root = document.root();
+  const cJSON* revision = cJSON_GetObjectItemCaseSensitive(root, "revision");
+  if (revision && cJSON_IsNumber(revision) && revision->valuedouble >= 0) {
+    revision_ = static_cast<uint64_t>(revision->valuedouble);
+  }
+  const cJSON* positions = cJSON_GetObjectItemCaseSensitive(root, "positions");
+  if (positions && cJSON_IsObject(positions)) {
+    for (const cJSON* entry = positions->child; entry; entry = entry->next) {
+      if (!entry->string || !cJSON_IsObject(entry)) continue;
+      RuntimePosition position;
+      const cJSON* x = cJSON_GetObjectItemCaseSensitive(entry, "x");
+      const cJSON* y = cJSON_GetObjectItemCaseSensitive(entry, "y");
+      const cJSON* rev = cJSON_GetObjectItemCaseSensitive(entry, "revision");
+      if (!cJSON_IsNumber(x) || !cJSON_IsNumber(y) || !std::isfinite(x->valuedouble) ||
+          !std::isfinite(y->valuedouble) || std::fabs(x->valuedouble) > 1000000 ||
+          std::fabs(y->valuedouble) > 1000000) {
+        continue;
+      }
+      position.x = x->valuedouble;
+      position.y = y->valuedouble;
+      position.revision = cJSON_IsNumber(rev) && rev->valuedouble >= 0
+                              ? static_cast<uint64_t>(rev->valuedouble)
+                              : 0;
+      position.present = true;
+      positions_[entry->string] = position;
+    }
+  }
+  return true;
+}
+
+bool RuntimeState::Save(std::string* error) const {
+  if (path_.empty()) {
+    if (error) *error = "runtime state has no path";
+    return false;
+  }
+  NamedMutex mutex(path_);
+  if (!mutex.Acquire(2000)) {
+    if (error) *error = "timed out acquiring runtime-state lock";
+    return false;
+  }
+  const std::string content = SerializeRuntimeState(revision_, positions_);
+  return path::WriteFileAtomic(path_, content, error);
+}
+
+bool RuntimeState::SetPosition(const std::string& id, double x, double y,
+                               uint64_t expected_revision, std::string* error) {
+  if (id.empty() || !std::isfinite(x) || !std::isfinite(y) || std::fabs(x) > 1000000 ||
+      std::fabs(y) > 1000000) {
+    if (error) *error = "invalid runtime position";
+    return false;
+  }
+  NamedMutex mutex(path_);
+  if (!mutex.Acquire(2000)) {
+    if (error) *error = "timed out acquiring runtime-state lock";
+    return false;
+  }
+  if (!LoadLocked(error)) return false;
+  auto it = positions_.find(id);
+  const uint64_t current = it == positions_.end() ? 0 : it->second.revision;
+  if (current != expected_revision) {
+    if (error) {
+      *error = "runtime-state revision conflict for widget \"" + id + "\" (expected " +
+               std::to_string(expected_revision) + ", found " + std::to_string(current) + ")";
+    }
+    return false;
+  }
+  RuntimePosition& position = positions_[id];
+  position.x = x;
+  position.y = y;
+  position.revision = current + 1;
+  position.present = true;
+  ++revision_;
+  const std::string content = SerializeRuntimeState(revision_, positions_);
+  if (!path::WriteFileAtomic(path_, content, error)) return false;
+  return true;
+}
+
+bool RuntimeState::ClearPosition(const std::string& id, std::string* error) {
+  NamedMutex mutex(path_);
+  if (!mutex.Acquire(2000)) {
+    if (error) *error = "timed out acquiring runtime-state lock";
+    return false;
+  }
+  if (!LoadLocked(error)) return false;
+  const auto it = positions_.find(id);
+  if (it == positions_.end()) return true;
+  positions_.erase(it);
+  ++revision_;
+  return path::WriteFileAtomic(path_, SerializeRuntimeState(revision_, positions_), error);
+}
+
+const RuntimePosition* RuntimeState::Find(const std::string& id) const {
+  const auto it = positions_.find(id);
+  return it == positions_.end() ? nullptr : &it->second;
+}
+
+std::string SerializeRuntimeState(
+    uint64_t revision, const std::map<std::string, RuntimePosition>& positions) {
+  std::string output = "{\n  \"schema_version\": 1,\n  \"revision\": ";
+  output += std::to_string(revision);
+  output += ",\n  \"positions\": {";
+  bool first = true;
+  for (const auto& entry : positions) {
+    if (!entry.second.present) continue;
+    if (!first) output += ",";
+    first = false;
+    output += "\n    \"";
+    output += JsonEscape(entry.first);
+    output += "\": {\"x\": ";
+    output += FormatDouble(entry.second.x);
+    output += ", \"y\": ";
+    output += FormatDouble(entry.second.y);
+    output += ", \"revision\": ";
+    output += std::to_string(entry.second.revision);
+    output += "}";
+  }
+  if (!first) output += "\n  ";
+  output += "}\n}\n";
+  return output;
+}
+
+}  // namespace dw::config

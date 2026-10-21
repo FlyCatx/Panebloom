@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "dark",
+  "colors": {
+    "surface": "#171B22D9",
+    "text": "#F2F5FAFF",
+    "accent": "#4DA3FFFF",
+    "muted": "#8B96A8FF"
+  },
+  "typography": { "family": "Segoe UI", "size": 14, "weight": 400 },
+  "spacing": { "padding": 12, "gap": 8 },
+  "shape": { "corner_radius": 10 }
+}

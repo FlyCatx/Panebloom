@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "theme": "theme.json",
+  "widgets": [
+    {
+      "id": "drag-target",
+      "type": "text",
+      "monitor": "primary",
+      "anchor": "top-left",
+      "offset": { "x": 120, "y": 120 },
+      "size": { "width": 320, "height": 160 },
+      "layer": "overlay",
+      "topmost": true,
+      "input": "interactive",
+      "draggable": true,
+      "max_fps": 1,
+      "settings": {
+        "text": "drag me",
+        "font_size": 18,
+        "align": "center"
+      }
+    }
+  ]
+}

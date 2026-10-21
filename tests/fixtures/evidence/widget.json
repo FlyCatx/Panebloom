@@ -1,0 +1,74 @@
+{
+  "schema_version": 1,
+  "theme": "theme.json",
+  "widgets": [
+    {
+      "id": "clock",
+      "type": "clock",
+      "monitor": "primary",
+      "anchor": "top-left",
+      "offset": { "x": 40, "y": 40 },
+      "size": { "width": 280, "height": 104 },
+      "layer": "overlay",
+      "topmost": true,
+      "input": "interactive",
+      "draggable": true,
+      "max_fps": 10,
+      "settings": { "format": "%H:%M:%S", "font_size": 34, "align": "center" }
+    },
+    {
+      "id": "sysmon",
+      "type": "data",
+      "monitor": "primary",
+      "anchor": "top-left",
+      "offset": { "x": 40, "y": 164 },
+      "size": { "width": 280, "height": 176 },
+      "layer": "overlay",
+      "topmost": true,
+      "input": "drag",
+      "draggable": true,
+      "max_fps": 4,
+      "settings": {
+        "title": "SYSTEM",
+        "rows": ["cpu.usage", "memory.usage", "net.rx", "net.tx", "battery.percent"],
+        "font_size": 14
+      }
+    },
+    {
+      "id": "hello",
+      "type": "text",
+      "monitor": "primary",
+      "anchor": "top-left",
+      "offset": { "x": 340, "y": 40 },
+      "size": { "width": 260, "height": 96 },
+      "layer": "overlay",
+      "topmost": true,
+      "input": "local",
+      "draggable": false,
+      "max_fps": 1,
+      "hit_regions": [
+        { "x": 12, "y": 12, "width": 236, "height": 72, "action": "menu" }
+      ],
+      "settings": {
+        "text": "Desktop Widget 0.0.0\nLocal menu region",
+        "font_size": 15,
+        "align": "center"
+      }
+    },
+    {
+      "id": "plugin-rect",
+      "type": "plugin",
+      "monitor": "primary",
+      "anchor": "top-left",
+      "offset": { "x": 340, "y": 164 },
+      "size": { "width": 240, "height": 120 },
+      "layer": "overlay",
+      "topmost": true,
+      "input": "interactive",
+      "draggable": true,
+      "max_fps": 2,
+      "panel": false,
+      "settings": { "plugin_id": "org.example.rect", "settings": {} }
+    }
+  ]
+}

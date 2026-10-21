@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "theme": "theme.json",
+  "widgets": [
+    {
+      "id": "probe-target",
+      "type": "text",
+      "monitor": "primary",
+      "anchor": "top-left",
+      "offset": { "x": 120, "y": 120 },
+      "size": { "width": 360, "height": 180 },
+      "layer": "overlay",
+      "topmost": true,
+      "input": "local",
+      "draggable": false,
+      "max_fps": 1,
+      "hit_regions": [
+        { "x": 260, "y": 120, "width": 80, "height": 40, "action": "none" }
+      ],
+      "settings": {
+        "text": "input probe target",
+        "font_size": 18,
+        "align": "center"
+      }
+    }
+  ]
+}

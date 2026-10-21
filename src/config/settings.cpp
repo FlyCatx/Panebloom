@@ -1,0 +1,273 @@
+#include "config/settings.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <set>
+#include <vector>
+
+#include "common/json.h"
+#include "common/path.h"
+#include "common/strings.h"
+#include "cJSON.h"
+
+namespace dw::config {
+namespace {
+
+const cJSON* Opt(const cJSON* object, const char* key) {
+  return cJSON_GetObjectItemCaseSensitive(object, key);
+}
+
+bool ReadString(const cJSON* object, const char* key, std::string* value) {
+  const cJSON* item = Opt(object, key);
+  if (!item) return false;
+  if (!cJSON_IsString(item) || !item->valuestring) return false;
+  const size_t length = std::strlen(item->valuestring);
+  if (!IsValidUtf8(item->valuestring, length)) return false;
+  *value = std::string(item->valuestring, length);
+  return true;
+}
+
+bool ReadBool(const cJSON* object, const char* key, bool* value) {
+  const cJSON* item = Opt(object, key);
+  if (!item || !cJSON_IsBool(item)) return false;
+  *value = cJSON_IsTrue(item) != 0;
+  return true;
+}
+
+bool ReadRevision(const cJSON* object, uint64_t* value) {
+  const cJSON* item = Opt(object, "revision");
+  if (!item || !cJSON_IsNumber(item) || !std::isfinite(item->valuedouble) ||
+      item->valuedouble < 0 || std::floor(item->valuedouble) != item->valuedouble ||
+      item->valuedouble > 9007199254740991.0) {
+    return false;
+  }
+  *value = static_cast<uint64_t>(item->valuedouble);
+  return true;
+}
+
+std::string Serialize(const UserSettings& settings) {
+  std::string out = "{\n  \"schema_version\": 1,\n  \"revision\": ";
+  out += std::to_string(settings.revision);
+  out += ",\n  \"locale\": \"";
+  out += i18n::LocaleCode(settings.locale);
+  out += "\",\n  \"week_start\": \"";
+  out += settings.week_start == calendar::WeekStart::kSunday ? "sunday" : "monday";
+  out += "\",\n  \"open_manager_on_start\": ";
+  out += settings.open_manager_on_start ? "true" : "false";
+  out += ",\n  \"autostart\": ";
+  out += settings.autostart ? "true" : "false";
+  out += ",\n  \"edit_shortcut\": \"";
+  out += JsonEscape(settings.edit_shortcut);
+  out += "\",\n  \"welcome_note_created\": ";
+  out += settings.welcome_note_created ? "true" : "false";
+  out += ",\n  \"default_layout_seeded\": ";
+  out += settings.default_layout_seeded ? "true" : "false";
+  out += "\n}\n";
+  return out;
+}
+
+}  // namespace
+
+bool UserSettings::Load(const std::filesystem::path& data_dir, std::string* error) {
+  path = data_dir / L"settings.json";
+  load_warning.clear();
+  read_only = false;
+  if (!path::PathExists(path)) return true;
+  json::Document document;
+  json::Limits limits;
+  limits.max_bytes = 256 * 1024;
+  std::string parse_error;
+  if (!json::Document::ParseFile(path, limits, &document, &parse_error)) {
+    load_warning = "settings.json is unreadable: " + parse_error;
+    if (error) *error = load_warning;
+    return true;
+  }
+  const cJSON* root = document.root();
+  if (!cJSON_IsObject(root)) {
+    load_warning = "settings.json root is not an object";
+    if (error) *error = load_warning;
+    return true;
+  }
+  const cJSON* version = Opt(root, "schema_version");
+  if (cJSON_IsNumber(version) && version->valuedouble > 1) {
+    read_only = true;
+    load_warning = "settings.json uses a newer schema version; preferences are read-only";
+    if (error) *error = load_warning;
+    return true;
+  }
+  if (!ReadRevision(root, &revision)) revision = 0;
+  std::string text;
+  if (ReadString(root, "locale", &text)) {
+    i18n::Locale parsed_locale = i18n::Locale::kZhCN;
+    if (i18n::ParseLocale(text, &parsed_locale)) {
+      this->locale = parsed_locale;
+    } else {
+      load_warning = "settings.json has an unknown locale; using zh-CN";
+    }
+  }
+  if (ReadString(root, "week_start", &text)) {
+    if (text == "sunday") {
+      week_start = calendar::WeekStart::kSunday;
+    } else if (text == "monday") {
+      week_start = calendar::WeekStart::kMonday;
+    } else {
+      load_warning = "settings.json has an unknown week_start; using Monday";
+    }
+  }
+  ReadBool(root, "open_manager_on_start", &open_manager_on_start);
+  ReadBool(root, "autostart", &autostart);
+  ReadBool(root, "welcome_note_created", &welcome_note_created);
+  ReadBool(root, "default_layout_seeded", &default_layout_seeded);
+  if (ReadString(root, "edit_shortcut", &text)) {
+    UINT modifiers = 0;
+    UINT virtual_key = 0;
+    if (ParseShortcut(text, &modifiers, &virtual_key)) {
+      edit_shortcut = FormatShortcut(modifiers, virtual_key);
+    } else {
+      load_warning = "settings.json has an invalid edit shortcut; using Ctrl+Alt+Shift+W";
+      edit_shortcut = "Ctrl+Alt+Shift+W";
+    }
+  }
+  return true;
+}
+
+bool UserSettings::Save(std::string* error) {
+  if (read_only) {
+    if (error) *error = "settings.json uses a newer schema version and is read-only";
+    return false;
+  }
+  if (path.empty()) {
+    if (error) *error = "settings path is not set";
+    return false;
+  }
+  ++revision;
+  if (revision == 0) revision = 1;
+  std::string write_error;
+  if (!path::WriteFileAtomic(path, Serialize(*this), &write_error)) {
+    --revision;
+    if (error) *error = write_error;
+    return false;
+  }
+  return true;
+}
+
+bool ParseShortcut(const std::string& text, UINT* modifiers, UINT* virtual_key) {
+  if (!modifiers || !virtual_key) return false;
+  const std::string trimmed = TrimAscii(text);
+  if (trimmed.empty() || trimmed.size() > 64) return false;
+  const std::vector<std::string> parts = SplitAscii(trimmed, '+');
+  if (parts.size() < 2) return false;
+  UINT mods = 0;
+  bool has_ctrl = false;
+  bool has_alt = false;
+  bool has_shift = false;
+  bool has_win = false;
+  for (size_t i = 0; i + 1 < parts.size(); ++i) {
+    const std::string part = ToLowerAscii(TrimAscii(parts[i]));
+    if (part == "ctrl" || part == "control") {
+      if (has_ctrl) return false;
+      has_ctrl = true;
+      mods |= MOD_CONTROL;
+    } else if (part == "alt") {
+      if (has_alt) return false;
+      has_alt = true;
+      mods |= MOD_ALT;
+    } else if (part == "shift") {
+      if (has_shift) return false;
+      has_shift = true;
+      mods |= MOD_SHIFT;
+    } else if (part == "win" || part == "windows" || part == "super") {
+      if (has_win) return false;
+      has_win = true;
+      mods |= MOD_WIN;
+    } else {
+      return false;
+    }
+  }
+  if (mods == 0) return false;
+  const std::string key = TrimAscii(parts.back());
+  const std::string lower = ToLowerAscii(key);
+  UINT vk = 0;
+  if (key.size() == 1) {
+    const char c = static_cast<char>(toupper(static_cast<unsigned char>(key[0])));
+    if (c >= 'A' && c <= 'Z') {
+      vk = static_cast<UINT>(c);
+    } else if (c >= '0' && c <= '9') {
+      vk = static_cast<UINT>(c);
+    }
+  }
+  if (vk == 0 && lower.size() >= 2 && lower[0] == 'f') {
+    bool digits = true;
+    for (size_t i = 1; i < lower.size(); ++i) {
+      if (lower[i] < '0' || lower[i] > '9') digits = false;
+    }
+    if (digits) {
+      const int number = std::atoi(lower.c_str() + 1);
+      if (number >= 1 && number <= 24) vk = static_cast<UINT>(VK_F1 + number - 1);
+    }
+  }
+  struct Named {
+    const char* name;
+    UINT vk;
+  };
+  static const Named kNamed[] = {
+      {"space", VK_SPACE},       {"tab", VK_TAB},          {"enter", VK_RETURN},
+      {"escape", VK_ESCAPE},     {"esc", VK_ESCAPE},       {"left", VK_LEFT},
+      {"right", VK_RIGHT},       {"up", VK_UP},            {"down", VK_DOWN},
+      {"home", VK_HOME},         {"end", VK_END},          {"insert", VK_INSERT},
+      {"delete", VK_DELETE},     {"pageup", VK_PRIOR},     {"pagedown", VK_NEXT},
+      {"minus", VK_OEM_MINUS},   {"equal", VK_OEM_PLUS},   {"comma", VK_OEM_COMMA},
+      {"period", VK_OEM_PERIOD}, {"slash", VK_OEM_2},      {"semicolon", VK_OEM_1},
+  };
+  if (vk == 0) {
+    for (const auto& named : kNamed) {
+      if (lower == named.name) {
+        vk = named.vk;
+        break;
+      }
+    }
+  }
+  if (vk == 0) return false;
+  *modifiers = mods;
+  *virtual_key = vk;
+  return true;
+}
+
+std::string FormatShortcut(UINT modifiers, UINT virtual_key) {
+  std::string text;
+  if (modifiers & MOD_CONTROL) text += "Ctrl+";
+  if (modifiers & MOD_ALT) text += "Alt+";
+  if (modifiers & MOD_SHIFT) text += "Shift+";
+  if (modifiers & MOD_WIN) text += "Win+";
+  if (virtual_key >= 'A' && virtual_key <= 'Z') {
+    text.push_back(static_cast<char>(virtual_key));
+  } else if (virtual_key >= '0' && virtual_key <= '9') {
+    text.push_back(static_cast<char>(virtual_key));
+  } else if (virtual_key >= VK_F1 && virtual_key <= VK_F24) {
+    text += "F" + std::to_string(virtual_key - VK_F1 + 1);
+  } else {
+    switch (virtual_key) {
+      case VK_SPACE: text += "Space"; break;
+      case VK_TAB: text += "Tab"; break;
+      case VK_RETURN: text += "Enter"; break;
+      case VK_ESCAPE: text += "Escape"; break;
+      case VK_LEFT: text += "Left"; break;
+      case VK_RIGHT: text += "Right"; break;
+      case VK_UP: text += "Up"; break;
+      case VK_DOWN: text += "Down"; break;
+      case VK_HOME: text += "Home"; break;
+      case VK_END: text += "End"; break;
+      case VK_INSERT: text += "Insert"; break;
+      case VK_DELETE: text += "Delete"; break;
+      case VK_PRIOR: text += "PageUp"; break;
+      case VK_NEXT: text += "PageDown"; break;
+      default: text += "Key" + std::to_string(virtual_key); break;
+    }
+  }
+  return text;
+}
+
+}  // namespace dw::config
