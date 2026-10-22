@@ -49,6 +49,27 @@ TEST_CASE(ContentNotesListsTasksPersistAndReload) {
   CHECK_EQ(reloaded.OpenCountsByDate().at("2026-10-22"), 1);
 }
 
+TEST_CASE(ContentMissingReferenceClassifiesRecycleBin) {
+  const std::filesystem::path directory = FreshDir("content-missing-reference");
+  Store store;
+  CHECK(store.Load(directory, nullptr));
+  std::string note_id;
+  CHECK(store.CreateNote("临时", "正文", &note_id).ok());
+  CHECK(store.FindTrashEntity("note", note_id) == nullptr);
+  CHECK(store.DeleteNote(note_id).ok());
+  CHECK(store.FindNote(note_id) == nullptr);
+  const TrashEntry* trashed = store.FindTrashEntity("note", note_id);
+  CHECK(trashed != nullptr);
+  CHECK_EQ(trashed->kind, std::string("note"));
+  std::string restored_id;
+  CHECK(store.RestoreTrash(trashed->id, &restored_id).ok());
+  CHECK_EQ(restored_id, note_id);
+  CHECK(store.FindNote(note_id) != nullptr);
+  CHECK(store.FindTrashEntity("note", note_id) == nullptr);
+  // 永久不存在的 ID 不会命中回收站，界面必须提供创建/重新关联路径。
+  CHECK(store.FindTrashEntity("note", "note-does-not-exist") == nullptr);
+}
+
 TEST_CASE(ContentRevisionConflictDoesNotOverwriteNewerEdit) {
   const std::filesystem::path directory = FreshDir("content-conflict");
   Store store;

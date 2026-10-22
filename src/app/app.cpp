@@ -1,9 +1,17 @@
+/*
+ * 功能：宿主生命周期、窗口/内容/插件/数据服务编排与管理入口。
+ * 主要函数：Run、Initialize、ApplyConfigDiff、OnData、OpenManagerWindow。
+ * 生命周期：App 在 UI 线程拥有配置、内容存储、GPU 设备、窗口与子窗口；
+ * 数据线程只发布不可变快照，逐帧绘制不读取文件或采样系统数据。
+ */
 #include "app/app.h"
 
 #include <windows.h>
 #include <dbghelp.h>
 #include <shellapi.h>
 #include <shellscalingapi.h>
+#include <wincodec.h>
+#include <wrl/client.h>
 
 #include <algorithm>
 #include <chrono>
@@ -22,7 +30,10 @@
 #include "common/path.h"
 #include "common/schema.h"
 #include "common/strings.h"
+#include "common/time_util.h"
 #include "config/config.h"
+#include "gfx/window_capture.h"
+#include "ui/menu.h"
 #include "cJSON.h"
 
 #ifndef DW_VERSION
@@ -47,13 +58,147 @@ constexpr UINT kMessageReflow = WM_APP + 6;
 constexpr UINT kMessageOpenManager = WM_APP + 7;
 constexpr UINT kMessageRefreshContent = WM_APP + 8;
 constexpr UINT_PTR kTimerDesktop = 1;
+constexpr UINT_PTR kTimerCaptureUi = 7;
 constexpr UINT_PTR kTimerExit = 2;
 constexpr UINT_PTR kTimerRebuild = 3;
 constexpr UINT_PTR kTimerReflow = 4;
 constexpr UINT_PTR kTimerDayCheck = 5;
-constexpr UINT_PTR kTimerRestoreClick = 6;
+constexpr UINT_PTR kTimerTimedWidgets = 8;
+constexpr UINT_PTR kTimerCaptureInlineNote = 9;
+constexpr UINT_PTR kTimerEditorAcceptance = 10;
+constexpr UINT_PTR kTimerCaptureMenu = 11;
+constexpr UINT_PTR kTimerInlineNoteAcceptance = 12;
+constexpr UINT_PTR kTimerWinD = 14;
+constexpr UINT_PTR kTimerEditorInteraction = 15;
 constexpr int kHotkeyEditMode = 1;
+constexpr int kMenuAddWidgetBase = 5000;
+constexpr int kMenuWidgetEditContent = 6000;
+constexpr int kMenuWidgetSettings = 6003;
+constexpr int kMenuWidgetExit = 6004;
+constexpr int kMenuWidgetLock = 6001;
+constexpr int kMenuWidgetLayerBase = 6010;
+constexpr int kMenuWidgetMonitorBase = 6020;
+constexpr int kMenuWidgetDuplicate = 6040;
+constexpr int kMenuWidgetVisibility = 6041;
+constexpr int kMenuWidgetRemove = 6042;
+
 constexpr wchar_t kMessageClass[] = L"DesktopWidget.AppHost";
+
+// 功能：用 Windows.Graphics.Capture 把窗口的合成结果（含 DComp 与子 HWND）
+// 写入 PNG，供原位编辑验收留证。只用于显式诊断命令，不进入逐帧路径。
+bool CaptureWindowPng(HWND hwnd, gfx::RenderDevice* device, const std::filesystem::path& path,
+                     std::string* error) {
+  if (!device) {
+    if (error) *error = "capture requires a render device";
+    return false;
+  }
+  std::vector<uint8_t> pixels;
+  UINT width = 0;
+  UINT height = 0;
+  if (!gfx::CaptureWindowBgra(hwnd, device->d3d_device(), device->immediate_context(), &pixels,
+                              &width, &height, error)) {
+    return false;
+  }
+  return gfx::EncodeBgraPng(pixels, width, height, path.wstring(), error);
+}
+
+// 功能：用 PrintWindow 抓取普通 GDI 子窗口（原位输入宿主）用于诊断留证。
+bool CaptureGdiWindowPng(HWND hwnd, const std::filesystem::path& path, std::string* error) {
+  if (!hwnd || !IsWindow(hwnd)) {
+    if (error) *error = "capture target is not a window";
+    return false;
+  }
+  RECT rect{};
+  GetWindowRect(hwnd, &rect);
+  const int width = std::max(1, static_cast<int>(rect.right - rect.left));
+  const int height = std::max(1, static_cast<int>(rect.bottom - rect.top));
+  BITMAPINFO info{};
+  info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+  info.bmiHeader.biWidth = width;
+  info.bmiHeader.biHeight = -height;
+  info.bmiHeader.biPlanes = 1;
+  info.bmiHeader.biBitCount = 32;
+  info.bmiHeader.biCompression = BI_RGB;
+  void* bits = nullptr;
+  HBITMAP bitmap = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+  if (!bitmap || !bits) {
+    if (error) *error = "CreateDIBSection failed";
+    return false;
+  }
+  HDC screen = GetDC(nullptr);
+  HDC dc = CreateCompatibleDC(screen);
+  HGDIOBJ old = SelectObject(dc, bitmap);
+  const BOOL printed = PrintWindow(hwnd, dc, PW_RENDERFULLCONTENT);
+  GdiFlush();
+  SelectObject(dc, old);
+  DeleteDC(dc);
+  ReleaseDC(nullptr, screen);
+  if (!printed) {
+    DeleteObject(bitmap);
+    if (error) *error = "PrintWindow failed";
+    return false;
+  }
+  std::vector<uint8_t> pixels(static_cast<size_t>(width) * height * 4);
+  std::memcpy(pixels.data(), bits, pixels.size());
+  DeleteObject(bitmap);
+  return gfx::EncodeBgraPng(pixels, static_cast<UINT>(width), static_cast<UINT>(height),
+                            path.wstring(), error);
+}
+
+// 功能：从桌面 DC 复制指定屏幕矩形，用于确认子输入宿主确实合成在组件之上。
+bool CaptureScreenRegionPng(const RECT& region, const std::filesystem::path& path,
+                            std::string* error) {
+  const int width = std::max(1, static_cast<int>(region.right - region.left));
+  const int height = std::max(1, static_cast<int>(region.bottom - region.top));
+  BITMAPINFO info{};
+  info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+  info.bmiHeader.biWidth = width;
+  info.bmiHeader.biHeight = -height;
+  info.bmiHeader.biPlanes = 1;
+  info.bmiHeader.biBitCount = 32;
+  info.bmiHeader.biCompression = BI_RGB;
+  void* bits = nullptr;
+  HBITMAP bitmap = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+  if (!bitmap || !bits) {
+    if (error) *error = "CreateDIBSection failed";
+    return false;
+  }
+  HDC screen = GetDC(nullptr);
+  HDC dc = CreateCompatibleDC(screen);
+  HGDIOBJ old = SelectObject(dc, bitmap);
+  const BOOL copied = BitBlt(dc, 0, 0, width, height, screen, region.left, region.top,
+                             SRCCOPY | CAPTUREBLT);
+  GdiFlush();
+  SelectObject(dc, old);
+  DeleteDC(dc);
+  ReleaseDC(nullptr, screen);
+  if (!copied) {
+    DeleteObject(bitmap);
+    if (error) *error = "BitBlt failed";
+    return false;
+  }
+  std::vector<uint8_t> pixels(static_cast<size_t>(width) * height * 4);
+  std::memcpy(pixels.data(), bits, pixels.size());
+  DeleteObject(bitmap);
+  return gfx::EncodeBgraPng(pixels, static_cast<UINT>(width), static_cast<UINT>(height),
+                            path.wstring(), error);
+}
+
+struct InlineEditHandles {
+  HWND title = nullptr;
+  HWND body = nullptr;
+};
+
+BOOL CALLBACK FindInlineEditProc(HWND hwnd, LPARAM lparam) {
+  auto* handles = reinterpret_cast<InlineEditHandles*>(lparam);
+  wchar_t class_name[64] = {};
+  GetClassNameW(hwnd, class_name, 63);
+  if (_wcsicmp(class_name, L"EDIT") != 0) return TRUE;
+  const int id = GetDlgCtrlID(hwnd);
+  if (id == 501) handles->title = hwnd;
+  if (id == 502) handles->body = hwnd;
+  return TRUE;
+}
 
 struct PostedData {
   std::shared_ptr<const data::Snapshot> snapshot;
@@ -298,6 +443,9 @@ bool App::Initialize() {
     return false;
   }
   render_device_.SetAssetRoot(config_.config_dir);
+  render_device_.SetCacheRoot(options_.data_dir / L"cache");
+  wallpaper_.Initialize(&render_device_);
+  wallpaper_.RefreshIfDue();
 
   supervisor_ = std::make_unique<plugin::Supervisor>();
   supervisor_->SetEventCallback([this](const plugin::PluginEvent& event) {
@@ -347,12 +495,16 @@ bool App::Initialize() {
                        &log_error)) {
       LogWarn("app.tray.create_failed", {{"error", log_error}});
       tray_.reset();
+    } else {
+      tray_->SetContextMenuHandler([this](POINT point) { ShowTrayMenu(point); });
     }
   }
   UpdateTrayTooltip();
 
   SetTimer(message_window_, kTimerDesktop, 5000, nullptr);
   SetTimer(message_window_, kTimerDayCheck, 30000, nullptr);
+  SetTimer(message_window_, kTimerTimedWidgets, 1000, nullptr);
+  TickTimedWidgets(NowUnixMs());
   if (options_.exit_after_ms > 0) {
     SetTimer(message_window_, kTimerExit, static_cast<UINT>(options_.exit_after_ms), nullptr);
   }
@@ -360,8 +512,30 @@ bool App::Initialize() {
     SetTimer(message_window_, kTimerRebuild, 1500, nullptr);
   }
   RegisterEditHotkey(settings_.edit_shortcut, nullptr);
-  if (options_.open_manager || settings_.open_manager_on_start) {
+  if (options_.open_manager || settings_.open_manager_on_start ||
+      !options_.capture_ui_dir.empty()) {
     PostMessageW(message_window_, kMessageOpenManager, 0, 0);
+  }
+  if (!options_.capture_ui_dir.empty()) {
+    SetTimer(message_window_, kTimerCaptureUi, 1500, nullptr);
+  }
+  if (!options_.capture_inline_note_dir.empty()) {
+    SetTimer(message_window_, kTimerCaptureInlineNote, 1200, nullptr);
+  }
+  if (!options_.test_editor_dir.empty()) {
+    SetTimer(message_window_, kTimerEditorAcceptance, 1500, nullptr);
+  }
+  if (!options_.capture_menu_dir.empty()) {
+    SetTimer(message_window_, kTimerCaptureMenu, 800, nullptr);
+  }
+  if (!options_.test_inline_note_dir.empty()) {
+    SetTimer(message_window_, kTimerInlineNoteAcceptance, 1500, nullptr);
+  }
+  if (!options_.test_win_d_dir.empty()) {
+    SetTimer(message_window_, kTimerWinD, 1500, nullptr);
+  }
+  if (!options_.test_editor_interaction_dir.empty()) {
+    SetTimer(message_window_, kTimerEditorInteraction, 1500, nullptr);
   }
   WriteEnvironmentFile();
   LogInfo("app.ready",
@@ -398,6 +572,7 @@ bool App::InitializeUserState() {
              {"user", Utf16ToUtf8(user.wstring())}});
   }
 
+  fresh_data_ = !settings_.welcome_note_created;
   content_.Load(options_.data_dir, &error);
   content_ready_ = true;
   if (!error.empty()) {
@@ -417,7 +592,23 @@ bool App::InitializeUserState() {
   if (!EnsureWidgetContentIds(&config_, &error)) {
     LogWarn("config.content_ids.failed", {{"error", error}});
   }
+  LoadTemplates();
   return true;
+}
+
+void App::LoadTemplates() {
+  templates_.clear();
+  const std::filesystem::path directory = editor::TemplatesDirectory(options_.data_dir);
+  for (const std::string& id : editor::ListTemplateIds(directory)) {
+    editor::Document document;
+    std::string error;
+    if (!editor::LoadDocument(directory / (id + ".json"), &document, &error)) {
+      LogWarn("template.load_failed", {{"template", id}, {"error", error}});
+      continue;
+    }
+    templates_[document.template_id] = std::move(document);
+  }
+  LogInfo("template.loaded", {{"count", std::to_string(templates_.size())}});
 }
 
 void App::SeedUserContent() {
@@ -450,6 +641,24 @@ void App::SeedUserContent() {
 bool App::EnsureWidgetContentIds(config::AppConfig* candidate, std::string* error) {
   if (!candidate) return false;
   bool changed = false;
+  if (fresh_data_) {
+    // 全新数据目录可能拿到带有旧引用 ID 的模板或复制配置；这些 ID 在本机
+    // 没有对应内容，也不是回收站条目，清空后绑定本次新建的欢迎内容。
+    for (auto& widget : candidate->widgets) {
+      if (widget.type == config::WidgetType::kNote && !widget.note_id.empty() &&
+          !content_.FindNote(widget.note_id) &&
+          !content_.FindTrashEntity("note", widget.note_id)) {
+        widget.note_id.clear();
+        changed = true;
+      }
+      if (widget.type == config::WidgetType::kTodo && !widget.list_id.empty() &&
+          !content_.FindList(widget.list_id) &&
+          !content_.FindTrashEntity("list", widget.list_id)) {
+        widget.list_id.clear();
+        changed = true;
+      }
+    }
+  }
   std::string note_id = content_.notes().empty() ? std::string() : content_.notes().front().id;
   std::string list_id = content_.DefaultListId();
   for (auto& widget : candidate->widgets) {
@@ -758,6 +967,29 @@ config::Widget App::MakeNewWidget(config::WidgetType type) const {
       widget.rows = {"cpu.usage", "memory.usage", "net.rx", "net.tx", "battery.percent"};
       widget.data_layout = "detailed";
       break;
+    case config::WidgetType::kCountdown:
+      widget.width = 320;
+      widget.height = 160;
+      widget.max_fps = 2;
+      widget.font_size = 14;
+      widget.text = "";
+      widget.countdown_remind = true;
+      break;
+    case config::WidgetType::kPomodoro:
+      widget.width = 300;
+      widget.height = 190;
+      widget.max_fps = 2;
+      widget.font_size = 14;
+      widget.pomodoro_phase = "focus";
+      widget.pomodoro_remaining_ms = 25 * 60000;
+      widget.pomodoro_running = false;
+      break;
+    case config::WidgetType::kQuickLaunch:
+      widget.width = 330;
+      widget.height = 220;
+      widget.max_fps = 2;
+      widget.font_size = 13;
+      break;
     default:
       widget.width = 240;
       widget.height = 120;
@@ -969,33 +1201,6 @@ bool App::FindOffscreen(std::string* error) {
   return true;
 }
 
-void App::SuspendClickThrough() {
-  if (click_through_suspended_) {
-    for (auto& window : windows_) {
-      window->SetClickThrough(
-          window->config().click_through ||
-          window->config().input == config::InputMode::kNone ||
-          window->config().input == config::InputMode::kLocal);
-    }
-    click_through_suspended_ = false;
-    if (message_window_) KillTimer(message_window_, kTimerRestoreClick);
-    LogInfo("input.click_through.restored");
-  } else {
-    for (auto& window : windows_) {
-      if (window->click_through()) window->SetClickThrough(false);
-    }
-    click_through_suspended_ = true;
-    if (message_window_) SetTimer(message_window_, kTimerRestoreClick, 120000, nullptr);
-    LogInfo("input.click_through.suspended", {{"timeout_ms", "120000"}});
-  }
-  if (tray_) tray_->SetClickThroughSuspended(click_through_suspended_);
-}
-
-void App::RestoreClickThroughIfSuspended() {
-  if (!click_through_suspended_) return;
-  SuspendClickThrough();
-}
-
 bool App::SetLanguage(i18n::Locale locale, std::string* error) {
   const i18n::Locale previous = settings_.locale;
   settings_.locale = locale;
@@ -1012,6 +1217,7 @@ bool App::SetLanguage(i18n::Locale locale, std::string* error) {
 void App::ApplyLocaleToUi() {
   UpdateTrayTooltip();
   RefreshScenes(true);
+  if (editor_shell_) editor_shell_->OnLanguageChanged();
 }
 
 bool App::SaveSettings(std::string* error) { return settings_.Save(error); }
@@ -1091,25 +1297,75 @@ void App::NotifyContentChanged() {
 void App::NotifySettingsChanged() {
   RefreshScenes(true);
   if (management_) management_->OnConfigChanged();
+  if (editor_shell_) {
+    ui::ThemePreference theme = ui::ThemePreference::kSystem;
+    ui::ParseThemePreference(settings_.ui_theme, &theme);
+    editor_shell_->ApplyPreferences(theme, settings_.ui_accent);
+  }
 }
 
 void App::OpenNote(const std::string& note_id, bool read_only) {
   if (!content_.FindNote(note_id)) {
-    MessageBoxW(nullptr, Wide(i18n::F(i18n::S::kErrNoteMissing, note_id).c_str()).c_str(),
-                Wide(i18n::T(i18n::S::kDlgErrorTitle)).c_str(), MB_OK | MB_ICONWARNING);
+    const content::TrashEntry* trashed = content_.FindTrashEntity("note", note_id);
+    const std::wstring question =
+        Utf8ToUtf16(i18n::T(trashed ? i18n::S::kNoteInTrash : i18n::S::kNoteMissingBody));
+    if (MessageBoxW(nullptr, question.c_str(),
+                    Wide(i18n::T(i18n::S::kNoteMissingTitle)).c_str(),
+                    MB_YESNO | MB_ICONQUESTION) != IDYES) {
+      return;
+    }
+    std::string replacement;
+    if (trashed) {
+      const content::Result restored = content_.RestoreTrash(trashed->id, &replacement);
+      if (!restored.ok()) {
+        MessageBoxW(nullptr, Wide(restored.message.c_str()).c_str(),
+                    Wide(i18n::T(i18n::S::kDlgErrorTitle)).c_str(), MB_OK | MB_ICONERROR);
+        return;
+      }
+    } else {
+      const content::Result created = content_.CreateNote("", "", &replacement);
+      if (!created.ok() && !created.save_failed()) {
+        MessageBoxW(nullptr, Wide(created.message.c_str()).c_str(),
+                    Wide(i18n::T(i18n::S::kDlgErrorTitle)).c_str(), MB_OK | MB_ICONERROR);
+        return;
+      }
+    }
+    config::AppConfig candidate = config_;
+    bool changed = false;
+    for (auto& widget : candidate.widgets) {
+      if (widget.type == config::WidgetType::kNote && widget.note_id == note_id) {
+        widget.note_id = replacement;
+        changed = true;
+      }
+    }
+    if (changed) {
+      std::string error;
+      if (!CommitConfig(candidate, &error)) {
+        LogWarn("note.relink.commit_failed", {{"error", error}});
+        MessageBoxW(nullptr, Wide(error.c_str()).c_str(),
+                    Wide(i18n::T(i18n::S::kDlgErrorTitle)).c_str(), MB_OK | MB_ICONERROR);
+      } else {
+        ApplyConfigDiff(config_);
+      }
+    }
+    if (management_) management_->OnContentChanged();
+    OpenNote(replacement, read_only);
     return;
   }
-  if (!note_editor_) note_editor_ = std::make_unique<NoteEditor>();
-  HWND owner = message_window_;
-  for (auto& window : windows_) {
+  // 桌面便签默认在原组件内部编辑；只有没有桌面实例的游离便签才使用
+  // 独立的原生命名窗口作为回退。
+  for (const auto& window : windows_) {
     if (window->config().note_id == note_id) {
-      owner = window->hwnd();
+      std::string inline_error;
+      if (BeginInlineNote(window->config().id, &inline_error)) return;
+      LogWarn("note.inline.fallback", {{"note", note_id}, {"error", inline_error}});
       break;
     }
   }
+  if (!note_editor_) note_editor_ = std::make_unique<NoteEditor>();
   std::string error;
   if (!note_editor_->Show(
-          owner, &content_, note_id, read_only,
+          message_window_, &content_, note_id, read_only,
           [this](const std::string&) {
             RefreshScenes(false);
             if (management_) management_->OnContentChanged();
@@ -1119,6 +1375,573 @@ void App::OpenNote(const std::string& note_id, bool read_only) {
     MessageBoxW(nullptr, Wide(error.c_str()).c_str(),
                 Wide(i18n::T(i18n::S::kDlgErrorTitle)).c_str(), MB_OK | MB_ICONERROR);
   }
+}
+
+bool App::BeginInlineNote(const std::string& widget_id, std::string* error) {
+  const config::Widget* widget = config_.FindWidget(widget_id);
+  if (!widget || widget->type != config::WidgetType::kNote) {
+    if (error) *error = i18n::F(i18n::S::kErrWidgetMissing, widget_id);
+    return false;
+  }
+  window::WidgetWindow* window = FindWindowById(widget_id);
+  if (!window || !window->hwnd() || !IsWindow(window->hwnd())) {
+    if (error) *error = "widget window is not available";
+    return false;
+  }
+  if (!content_.FindNote(widget->note_id)) {
+    if (error) *error = i18n::T(i18n::S::kNoteMissingBody);
+    return false;
+  }
+  if (!inline_note_editor_) inline_note_editor_ = std::make_unique<InlineNoteEditor>();
+  const auto draft = inline_drafts_.find(widget_id);
+  const InlineNoteDraft* draft_ptr = draft == inline_drafts_.end() ? nullptr : &draft->second;
+  std::string local_error;
+  if (!inline_note_editor_->Begin(
+          window->hwnd(), widget_id, &content_, widget->note_id, widget->content_readonly,
+          draft_ptr,
+          [this] {
+            RefreshScenes(false);
+            if (management_) management_->OnContentChanged();
+          },
+          [this, widget_id] {
+            inline_drafts_.erase(widget_id);
+            window::WidgetWindow* target = FindWindowById(widget_id);
+            if (target) target->RequestRender(0);
+          },
+          [this, widget_id](const std::string& id, const InlineNoteDraft& value) {
+            inline_drafts_[id] = value;
+            (void)widget_id;
+          },
+          &local_error)) {
+    if (error) *error = local_error;
+    return false;
+  }
+  return true;
+}
+
+void App::CloseInlineNote(bool keep_draft) {
+  if (!inline_note_editor_) return;
+  if (keep_draft) {
+    InlineNoteDraft draft;
+    if (inline_note_editor_->SnapshotDraft(&draft) && draft.dirty) {
+      inline_drafts_[inline_note_editor_->widget_id()] = draft;
+    }
+  }
+  inline_note_editor_->Cancel();
+}
+
+bool App::CreateNoteForWidget(const std::string& widget_id, std::string* error) {
+  const config::Widget* existing = config_.FindWidget(widget_id);
+  if (!existing || existing->type != config::WidgetType::kNote) {
+    if (error) *error = i18n::F(i18n::S::kErrWidgetMissing, widget_id);
+    return false;
+  }
+  std::string note_id;
+  const content::Result created = content_.CreateNote("", "", &note_id);
+  if (!created.ok() && !created.save_failed()) {
+    if (error) *error = created.message;
+    return false;
+  }
+  config::Widget widget = *existing;
+  widget.note_id = note_id;
+  if (!ApplyWidget(widget, error)) return false;
+  NotifyContentChanged();
+  return true;
+}
+
+bool App::RestoreNoteForWidget(const std::string& widget_id, std::string* error) {
+  const config::Widget* existing = config_.FindWidget(widget_id);
+  if (!existing || existing->type != config::WidgetType::kNote) {
+    if (error) *error = i18n::F(i18n::S::kErrWidgetMissing, widget_id);
+    return false;
+  }
+  const content::TrashEntry* trashed =
+      content_.FindTrashEntity("note", existing->note_id);
+  if (!trashed) {
+    if (error) *error = i18n::T(i18n::S::kNoteMissingBody);
+    return false;
+  }
+  std::string restored_id;
+  const content::Result restored = content_.RestoreTrash(trashed->id, &restored_id);
+  if (!restored.ok()) {
+    if (error) *error = restored.message;
+    return false;
+  }
+  config::AppConfig candidate = config_;
+  for (auto& widget : candidate.widgets) {
+    if (widget.type == config::WidgetType::kNote &&
+        widget.note_id == existing->note_id) {
+      widget.note_id = restored_id;
+    }
+  }
+  if (!CommitConfig(candidate, error)) return false;
+  ApplyConfigDiff(config_);
+  NotifyContentChanged();
+  return true;
+}
+
+bool App::RelinkNoteForWidget(const std::string& widget_id, const std::string& note_id,
+                              std::string* error) {
+  const config::Widget* existing = config_.FindWidget(widget_id);
+  if (!existing || existing->type != config::WidgetType::kNote) {
+    if (error) *error = i18n::F(i18n::S::kErrWidgetMissing, widget_id);
+    return false;
+  }
+  if (!content_.FindNote(note_id)) {
+    if (error) *error = i18n::F(i18n::S::kErrNoteMissing, note_id);
+    return false;
+  }
+  config::Widget widget = *existing;
+  widget.note_id = note_id;
+  if (!ApplyWidget(widget, error)) return false;
+  NotifyContentChanged();
+  return true;
+}
+
+bool App::CreateListForWidget(const std::string& widget_id, std::string* error) {
+  const config::Widget* existing = config_.FindWidget(widget_id);
+  if (!existing || existing->type != config::WidgetType::kTodo) {
+    if (error) *error = i18n::F(i18n::S::kErrWidgetMissing, widget_id);
+    return false;
+  }
+  std::string list_id;
+  const content::Result created =
+      content_.CreateList(std::string(i18n::T(i18n::S::kTodoDefaultList)), &list_id);
+  if (!created.ok() && !created.save_failed()) {
+    if (error) *error = created.message;
+    return false;
+  }
+  config::Widget widget = *existing;
+  widget.list_id = list_id;
+  if (!ApplyWidget(widget, error)) return false;
+  NotifyContentChanged();
+  return true;
+}
+
+bool App::RelinkListForWidget(const std::string& widget_id, const std::string& list_id,
+                              std::string* error) {
+  const config::Widget* existing = config_.FindWidget(widget_id);
+  if (!existing || existing->type != config::WidgetType::kTodo) {
+    if (error) *error = i18n::F(i18n::S::kErrWidgetMissing, widget_id);
+    return false;
+  }
+  if (!content_.FindList(list_id)) {
+    if (error) *error = i18n::T(i18n::S::kTodoNoLists);
+    return false;
+  }
+  config::Widget widget = *existing;
+  widget.list_id = list_id;
+  if (!ApplyWidget(widget, error)) return false;
+  NotifyContentChanged();
+  return true;
+}
+
+void App::OpenEditorShell() {
+  // 组件/布局编辑器与便签内容编辑窗口分开；编辑器只维护模板工作副本。
+  if (!editor_shell_) editor_shell_ = std::make_unique<EditorShell>();
+  ui::ThemePreference theme = ui::ThemePreference::kSystem;
+  ui::ParseThemePreference(settings_.ui_theme, &theme);
+  std::string error;
+  if (!editor_shell_->Show(
+          message_window_, &render_device_, theme, settings_.ui_accent, config_.config_dir,
+          options_.data_dir, config_.theme,
+          [this](const editor::Document& document, std::string* deploy_error) {
+            return DeployTemplate(document, deploy_error);
+          },
+          &error)) {
+    LogError("editor.shell.failed", {{"error", error}});
+    MessageBoxW(nullptr, Wide(error.c_str()).c_str(),
+                Wide(i18n::T(i18n::S::kDlgErrorTitle)).c_str(), MB_OK | MB_ICONERROR);
+    return;
+  }
+  LogInfo("editor.shell.open", {{"backend", editor_shell_->backend_name()}});
+}
+
+bool App::DeployTemplate(const editor::Document& document, std::string* error) {
+  if (!editor::ValidateDocument(document, error)) return false;
+  templates_[document.template_id] = document;
+  config::Widget widget;
+  widget.id = NewWidgetId(config::WidgetType::kTemplate);
+  widget.type = config::WidgetType::kTemplate;
+  widget.type_name = config::WidgetTypeName(widget.type);
+  widget.template_id = document.template_id;
+  widget.display_name = document.template_id;
+  widget.monitor = "primary";
+  widget.anchor = config::Anchor::kCenter;
+  widget.offset_x = 0;
+  widget.offset_y = 0;
+  widget.width = document.width;
+  widget.height = document.height;
+  widget.layer = config::LayerMode::kOverlay;
+  widget.topmost = false;
+  widget.no_activate = false;
+  widget.input = config::InputMode::kInteractive;
+  widget.draggable = true;
+  widget.enabled = true;
+  widget.panel = true;
+  config::AppConfig candidate = config_;
+  candidate.widgets.push_back(widget);
+  if (!CommitConfig(candidate, error)) return false;
+  ApplyConfigDiff(config_);
+  LogInfo("template.deployed",
+          {{"template", document.template_id}, {"widget", widget.id}});
+  return true;
+}
+
+bool App::RunEditorAcceptance(const std::filesystem::path& directory, std::string* error) {
+  std::error_code ec;
+  std::filesystem::create_directories(directory, ec);
+  editor::Document document;
+  document.template_id = "acceptance-template";
+  document.width = 320;
+  document.height = 180;
+  editor::Node text;
+  text.id = "text-acceptance";
+  text.type = editor::NodeType::kText;
+  text.x = 20;
+  text.y = 20;
+  text.width = 280;
+  text.height = 48;
+  text.text = "编辑器验收";
+  text.font_size = 24;
+  text.color = "#F5F8FF";
+  document.nodes.push_back(text);
+  editor::Node shape;
+  shape.id = "rect-acceptance";
+  shape.type = editor::NodeType::kRect;
+  shape.x = 20;
+  shape.y = 82;
+  shape.width = 120;
+  shape.height = 56;
+  shape.fill = "#2A3A52";
+  shape.radius = 10;
+  document.nodes.push_back(shape);
+  editor::Node data_node;
+  data_node.id = "data-acceptance";
+  data_node.type = editor::NodeType::kDataText;
+  data_node.x = 160;
+  data_node.y = 82;
+  data_node.width = 140;
+  data_node.height = 56;
+  data_node.binding = "clock.localTime";
+  data_node.font_size = 26;
+  document.nodes.push_back(data_node);
+  editor::Node image;
+  image.id = "image-acceptance";
+  image.type = editor::NodeType::kImage;
+  image.x = 20;
+  image.y = 146;
+  image.width = 32;
+  image.height = 24;
+  image.image = "resources/pixel.png";
+  document.nodes.push_back(image);
+  if (!editor::ValidateDocument(document, error)) return false;
+  const std::string serialized = editor::SerializeDocument(document, error);
+  if (serialized.empty()) return false;
+  editor::Document roundtrip;
+  if (!editor::ParseDocument(serialized, &roundtrip, error)) return false;
+  if (editor::SerializeDocument(roundtrip, error) != serialized) {
+    if (error) *error = "template round-trip changed the document";
+    return false;
+  }
+  if (!editor::SaveDocument(editor::TemplatesDirectory(options_.data_dir), document, error)) {
+    return false;
+  }
+  editor::Document reopened;
+  if (!editor::LoadDocument(
+          editor::TemplatesDirectory(options_.data_dir) / (document.template_id + ".json"),
+          &reopened, error)) {
+    return false;
+  }
+  if (reopened.nodes.size() != document.nodes.size()) {
+    if (error) *error = "reopened template lost nodes";
+    return false;
+  }
+  std::filesystem::path resource_dir = config_.config_dir / L"resources";
+  if (!path::EnsureDirectory(resource_dir, error)) return false;
+  const std::filesystem::path source =
+      options_.schema_dir.parent_path() / L"tests" / L"fixtures" / L"assets" / L"pixel.png";
+  if (std::filesystem::exists(source)) {
+    std::filesystem::copy_file(source, resource_dir / L"pixel.png",
+                               std::filesystem::copy_options::overwrite_existing, ec);
+    if (ec) {
+      if (error) *error = "cannot copy editor acceptance image: " + ec.message();
+      return false;
+    }
+  } else {
+    // 发行包不包含仓库测试资产；生成一个 8x8 红色 PNG，保证验收不依赖源码树。
+    std::vector<uint8_t> pixel(8 * 8 * 4);
+    for (size_t i = 0; i + 3 < pixel.size(); i += 4) {
+      pixel[i] = 0;
+      pixel[i + 1] = 0;
+      pixel[i + 2] = 255;
+      pixel[i + 3] = 255;
+    }
+    if (!gfx::EncodeBgraPng(pixel, 8, 8, (resource_dir / L"pixel.png").wstring(), error)) {
+      return false;
+    }
+  }
+  if (!DeployTemplate(document, error)) return false;
+  config::Widget* deployed = nullptr;
+  for (auto& widget : config_.widgets) {
+    if (widget.type == config::WidgetType::kTemplate &&
+        widget.template_id == document.template_id) {
+      deployed = &widget;
+      break;
+    }
+  }
+  if (!deployed) {
+    if (error) *error = "deployed template instance was not persisted";
+    return false;
+  }
+  window::WidgetWindow* widget_window = FindWindowById(deployed->id);
+  if (!widget_window) {
+    if (error) *error = "deployed template window was not created";
+    return false;
+  }
+  widget_window->RenderNow();
+  std::vector<uint8_t> pixels;
+  UINT width = 0;
+  UINT height = 0;
+  if (!widget_window->CaptureSceneBgra(&pixels, &width, &height, error)) return false;
+  if (!gfx::EncodeBgraPng(pixels, width, height,
+                          (directory / L"editor-deploy.png").wstring(), error)) {
+    return false;
+  }
+  if (widget_window->present_count() == 0) {
+    if (error) *error = "deployed template never presented a frame";
+    return false;
+  }
+  const std::string result =
+      "{\"ok\":true,\"template\":\"" + JsonEscape(document.template_id) +
+      "\",\"widget\":\"" + JsonEscape(deployed->id) + "\",\"nodes\":" +
+      std::to_string(document.nodes.size()) + ",\"frames\":" +
+      std::to_string(widget_window->frame_count()) + "}";
+  if (!path::WriteFileAtomic(directory / L"editor-acceptance.json", result, error)) {
+    return false;
+  }
+  LogInfo("editor.acceptance.pass",
+          {{"template", document.template_id}, {"widget", deployed->id}});
+  return true;
+}
+
+bool App::RunInlineNoteAcceptance(const std::filesystem::path& directory, std::string* error) {
+  std::error_code ec;
+  std::filesystem::create_directories(directory, ec);
+  window::WidgetWindow* note_window = nullptr;
+  for (auto& window : windows_) {
+    if (window->config().type == config::WidgetType::kNote &&
+        !window->config().note_id.empty()) {
+      note_window = window.get();
+      break;
+    }
+  }
+  if (!note_window) {
+    if (error) *error = "no note widget is available";
+    return false;
+  }
+  const std::string widget_id = note_window->config().id;
+  const std::string note_id = note_window->config().note_id;
+  const content::Note* original = content_.FindNote(note_id);
+  if (!original) {
+    if (error) *error = "welcome note is missing";
+    return false;
+  }
+  const std::string original_title = original->title;
+  const std::string original_body = original->body;
+  if (!BeginInlineNote(widget_id, error)) return false;
+  HWND host = inline_note_editor_ ? inline_note_editor_->host_window() : nullptr;
+  InlineEditHandles handles;
+  if (host) EnumChildWindows(host, FindInlineEditProc, reinterpret_cast<LPARAM>(&handles));
+  if (!handles.title || !handles.body) {
+    if (error) *error = "inline note edit controls were not created";
+    return false;
+  }
+  SetWindowTextW(handles.title, L"验收标题");
+  SetWindowTextW(handles.body, L"验收正文：原位保存与 revision 冲突。");
+  if (!inline_note_editor_->CommitPending()) {
+    if (error) *error = "inline note save failed";
+    return false;
+  }
+  const content::Note* saved = content_.FindNote(note_id);
+  if (!saved || saved->title != "验收标题" ||
+      saved->body != "验收正文：原位保存与 revision 冲突。") {
+    if (error) *error = "inline note save did not persist the expected content";
+    return false;
+  }
+  if (!BeginInlineNote(widget_id, error)) return false;
+  host = inline_note_editor_ ? inline_note_editor_->host_window() : nullptr;
+  handles = InlineEditHandles{};
+  if (host) EnumChildWindows(host, FindInlineEditProc, reinterpret_cast<LPARAM>(&handles));
+  if (!handles.title || !handles.body) {
+    if (error) *error = "inline note controls missing on reopen";
+    return false;
+  }
+  SetWindowTextW(handles.title, L"冲突草稿");
+  SetWindowTextW(handles.body, L"不应覆盖外部更新。");
+  const content::Note* current = content_.FindNote(note_id);
+  if (!current) {
+    if (error) *error = "note disappeared during conflict test";
+    return false;
+  }
+  const content::Result external =
+      content_.UpdateNote(note_id, current->revision, "外部修改", "外部正文");
+  if (!external.ok()) {
+    if (error) *error = "cannot stage external revision: " + external.message;
+    return false;
+  }
+  if (inline_note_editor_->CommitPending()) {
+    if (error) *error = "stale inline save overwrote a newer revision";
+    return false;
+  }
+  if (!inline_note_editor_->active()) {
+    if (error) *error = "conflict closed the editor instead of keeping the draft";
+    return false;
+  }
+  const content::Note* after_conflict = content_.FindNote(note_id);
+  if (!after_conflict || after_conflict->body != "外部正文") {
+    if (error) *error = "conflict overwrote externally persisted content";
+    return false;
+  }
+  inline_note_editor_->DetachForWindowDestroy();
+  inline_note_editor_.reset();
+  const content::Note* latest = content_.FindNote(note_id);
+  if (latest) {
+    const content::Result restored =
+        content_.UpdateNote(note_id, latest->revision, original_title, original_body);
+    if (!restored.ok()) LogWarn("note.inline.acceptance_restore_failed",
+                                {{"error", restored.message}});
+  }
+  const std::string result =
+      "{\"ok\":true,\"save\":true,\"conflict\":true,\"draft_kept\":true}";
+  if (!path::WriteFileAtomic(directory / L"inline-note-acceptance.json", result, error)) {
+    return false;
+  }
+  LogInfo("note.inline.acceptance_pass", {{"note", note_id}});
+  return true;
+}
+
+bool App::RunWinDAcceptance(const std::filesystem::path& directory, std::string* error) {
+  std::error_code ec;
+  std::filesystem::create_directories(directory, ec);
+  struct State {
+    size_t total = 0;
+    size_t visible = 0;
+    size_t iconic = 0;
+  };
+  const auto snapshot = [this]() {
+    State state;
+    for (const auto& window : windows_) {
+      if (!window->hwnd() || !IsWindow(window->hwnd())) continue;
+      ++state.total;
+      if (IsWindowVisible(window->hwnd())) ++state.visible;
+      if (IsIconic(window->hwnd())) ++state.iconic;
+    }
+    return state;
+  };
+  const State before = snapshot();
+  if (before.total == 0) {
+    if (error) *error = "no widget windows to test";
+    return false;
+  }
+  const auto send_win_d = [] {
+    keybd_event(VK_LWIN, 0, 0, 0);
+    keybd_event('D', 0, 0, 0);
+    keybd_event('D', 0, KEYEVENTF_KEYUP, 0);
+    keybd_event(VK_LWIN, 0, KEYEVENTF_KEYUP, 0);
+  };
+  // 普通顶层探针用于确认 Win+D 真的切换了桌面；工具窗口本身不会被 Win+D
+  // 隐藏，不能拿它判断“桌面是否处于显示状态”。
+  HWND probe = CreateWindowExW(0, L"STATIC", L"", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 40,
+                               40, 240, 120, nullptr, nullptr, instance_, nullptr);
+  if (probe) {
+    ShowWindow(probe, SW_SHOWNOACTIVATE);
+    Sleep(300);
+    if (!IsWindowVisible(probe) || IsIconic(probe)) {
+      send_win_d();
+      Sleep(600);
+    }
+  }
+  send_win_d();
+  Sleep(1200);
+  const bool probe_hidden =
+      probe && (!IsWindowVisible(probe) || IsIconic(probe));
+  const State after = snapshot();
+  bool interactive_after = false;
+  for (auto& window : windows_) {
+    if (window->config().type != config::WidgetType::kNote || !window->hwnd()) continue;
+    RECT client{};
+    GetClientRect(window->hwnd(), &client);
+    const LPARAM point = MAKELPARAM(client.right / 2, client.bottom / 2);
+    SendMessageW(window->hwnd(), WM_LBUTTONDOWN, MK_LBUTTON, point);
+    SendMessageW(window->hwnd(), WM_LBUTTONUP, 0, point);
+    Sleep(300);
+    interactive_after = InlineNoteActive();
+    if (interactive_after && inline_note_editor_) {
+      inline_note_editor_->DetachForWindowDestroy();
+      inline_note_editor_.reset();
+    }
+    break;
+  }
+  // 再按一次 Win+D 恢复应用窗口，避免测试进程影响桌面状态。
+  if (probe_hidden) {
+    send_win_d();
+    Sleep(700);
+  }
+  if (probe) {
+    ShowWindow(probe, SW_RESTORE);
+    Sleep(200);
+  }
+  const bool desktop_restored =
+      !probe || (IsWindowVisible(probe) && !IsIconic(probe));
+  if (probe) DestroyWindow(probe);
+  const bool ok = probe_hidden && desktop_restored && after.total == before.total &&
+                  after.visible == before.visible && after.iconic == 0 &&
+                  interactive_after;
+  const std::string result =
+      "{\"ok\":" + std::string(ok ? "true" : "false") +
+      ",\"total\":" + std::to_string(before.total) +
+      ",\"visible_after\":" + std::to_string(after.visible) +
+      ",\"iconic_after\":" + std::to_string(after.iconic) +
+      ",\"interactive_after\":" + std::string(interactive_after ? "true" : "false") +
+      ",\"win_d_triggered\":" + std::string(probe_hidden ? "true" : "false") +
+      ",\"desktop_restored\":" + std::string(desktop_restored ? "true" : "false") + "}";
+  if (!path::WriteFileAtomic(directory / L"win-d-acceptance.json", result, error)) {
+    return false;
+  }
+  LogInfo("wind.acceptance",
+          {{"total", std::to_string(before.total)},
+           {"visible_after", std::to_string(after.visible)},
+           {"iconic_after", std::to_string(after.iconic)},
+           {"interactive_after", interactive_after ? "true" : "false"},
+           {"win_d_triggered", probe_hidden ? "true" : "false"},
+           {"desktop_restored", desktop_restored ? "true" : "false"},
+           {"ok", ok ? "true" : "false"}});
+  if (!ok) {
+    if (error) *error = "Win+D hid or minimized one or more widgets";
+    return false;
+  }
+  return true;
+}
+
+bool App::RunEditorInteractionAcceptance(const std::filesystem::path& directory,
+                                         std::string* error) {
+  std::error_code ec;
+  std::filesystem::create_directories(directory, ec);
+  EditorShell editor;
+  ui::ThemePreference theme = ui::ThemePreference::kSystem;
+  ui::ParseThemePreference(settings_.ui_theme, &theme);
+  if (!editor.Show(
+          message_window_, &render_device_, theme, settings_.ui_accent, config_.config_dir,
+          options_.data_dir, config_.theme,
+          [](const editor::Document&, std::string*) { return true; }, error)) {
+    return false;
+  }
+  std::string result;
+  const bool ok = editor.RunInteractionAcceptance(directory, &result, error);
+  editor.Destroy();
+  if (!ok) return false;
+  return path::WriteFileAtomic(directory / L"editor-interaction.json", result, error);
 }
 
 void App::OpenDataFolder() {
@@ -1184,6 +2007,15 @@ std::string App::OsText() const { return OsVersionText(); }
 std::string App::DataDir() const { return Utf16ToUtf8(options_.data_dir.wstring()); }
 std::string App::ConfigDir() const { return Utf16ToUtf8(config_.config_dir.wstring()); }
 
+std::string App::WallpaperStatus() const {
+  const std::string code = wallpaper_.status_code();
+  if (code == "active") return i18n::T(i18n::S::kWallpaperSource);
+  if (code == "no_wallpaper") return i18n::T(i18n::S::kWallpaperNoWallpaper);
+  if (code == "decode_failed") return i18n::T(i18n::S::kWallpaperDecodeFailed);
+  if (code == "unsupported_target") return i18n::T(i18n::S::kWallpaperFallback);
+  return i18n::T(i18n::S::kWallpaperDisabled);
+}
+
 CalendarView& App::CalendarViewFor(const std::string& id) {
   auto it = calendar_views_.find(id);
   if (it == calendar_views_.end()) {
@@ -1215,6 +2047,28 @@ scene::Scene App::BuildSceneForWidget(const std::string& id) {
   if (widget->type == config::WidgetType::kCalendar) {
     context.calendar = CalendarViewFor(id);
   }
+  if (widget->type == config::WidgetType::kTemplate) {
+    const auto found = templates_.find(widget->template_id);
+    if (found != templates_.end()) {
+      editor::BuildTemplateScene(found->second, data_snapshot_.get(), NowUnixMs(),
+                                 config_.theme, &output);
+    } else {
+      scene::Command text;
+      text.op = scene::Op::kText;
+      text.x = 12;
+      text.y = 12;
+      text.width = std::max(20.0, widget->width - 24);
+      text.height = std::max(20.0, widget->height - 24);
+      text.text = "模板缺失";
+      text.color = scene::Color{1.0f, 0.5f, 0.5f, 1.0f};
+      text.font_size = 14;
+      output.commands.push_back(std::move(text));
+    }
+    return output;
+  }
+  const std::string wallpaper_status = wallpaper_.status_code();
+  context.wallpaper_backdrop =
+      wallpaper_status != "disabled" && wallpaper_status != "no_wallpaper";
   return BuildWidgetScene(context);
 }
 
@@ -1244,7 +2098,7 @@ bool App::CreateWindowForWidget(const config::Widget& widget) {
     if (action == "menu") {
       POINT point{};
       GetCursorPos(&point);
-      ShowContextMenu(point);
+      ShowWidgetContextMenu(w->hwnd(), w->config().id, point);
     } else if (action == "toggle") {
       ToggleEditMode();
     } else {
@@ -1254,10 +2108,10 @@ bool App::CreateWindowForWidget(const config::Widget& widget) {
   callbacks.on_surface_error = [this](window::WidgetWindow* w, long hr) {
     OnSurfaceError(w, hr);
   };
-  callbacks.on_context_menu = [this](window::WidgetWindow*) {
+  callbacks.on_context_menu = [this](window::WidgetWindow* w) {
     POINT point{};
     GetCursorPos(&point);
-    ShowContextMenu(point);
+    ShowWidgetContextMenu(w->hwnd(), w->config().id, point);
   };
   callbacks.on_pointer_event = [this](window::WidgetWindow* w, uint32_t type, double x,
                                       double y) {
@@ -1272,9 +2126,16 @@ bool App::CreateWindowForWidget(const config::Widget& widget) {
     LogError("window.create_failed", {{"widget", widget.id}, {"error", error}});
     return false;
   }
+  window->SetWallpaper(&wallpaper_);
   if (widget.type != config::WidgetType::kPlugin) {
     const std::string id = widget.id;
     window->SetSceneProvider([this, id] { return BuildSceneForWidget(id); });
+  }
+  if (widget.type == config::WidgetType::kTemplate) {
+    const auto found = templates_.find(widget.template_id);
+    if (found != templates_.end() && editor::NeedsClockRefresh(found->second)) {
+      window->SetSceneRefreshInterval(1000);
+    }
   }
   if (widget.layer == config::LayerMode::kDesktop) {
     if (!desktop_layer_.Bind(window->hwnd())) {
@@ -1282,6 +2143,7 @@ bool App::CreateWindowForWidget(const config::Widget& widget) {
               {{"widget", widget.id},
                {"reason", Utf16ToUtf8(desktop_layer_.last_error())}});
     } else {
+      window->MarkDesktopAttached(desktop_layer_.parent());
       desktop_mode_ = "desktop";
     }
   }
@@ -1390,7 +2252,9 @@ void App::RebuildGpu(const char* reason) {
     return;
   }
   render_device_.SetAssetRoot(config_.config_dir);
+  wallpaper_.OnDeviceChanged();
   CreateWindows();
+  if (management_) management_->Invalidate();
   device_rebuild_pending_ = false;
   LogInfo("gfx.rebuild.done",
           {{"reason", reason}, {"generation", std::to_string(render_device_.generation())}});
@@ -1473,9 +2337,6 @@ void App::OnTrayCommand(int command) {
     case TrayCommand::kCopyDiagnostics:
       CopyDiagnosticsToClipboard();
       break;
-    case TrayCommand::kToggleClickThrough:
-      ToggleClickThroughSuspension();
-      break;
     case TrayCommand::kShowAll:
       SetAllWidgetsVisible(true);
       break;
@@ -1489,7 +2350,7 @@ void App::OnTrayCommand(int command) {
       OpenManagerWindow(5);
       break;
     case TrayCommand::kExit:
-      PostQuitMessage(0);
+      RequestExit();
       break;
     case TrayCommand::kNone:
       break;
@@ -1526,10 +2387,32 @@ bool App::OnWidgetHit(window::WidgetWindow* window, double x, double y) {
 void App::HandleWidgetAction(window::WidgetWindow* window, const std::string& action) {
   if (!window) return;
   const std::string widget_id = window->config().id;
+  if (action.rfind("pomodoro.", 0) == 0) {
+    std::string error;
+    const std::string name = action.substr(std::string("pomodoro.").size());
+    if (!ApplyPomodoroAction(widget_id, name, &error)) {
+      MessageBoxW(window->hwnd(), Wide(error.c_str()).c_str(),
+                  Wide(i18n::T(i18n::S::kDlgErrorTitle)).c_str(), MB_OK | MB_ICONWARNING);
+    }
+    return;
+  }
+  if (action.rfind("launch:", 0) == 0) {
+    const std::string item_id = action.substr(std::string("launch:").size());
+    std::string error;
+    if (!LaunchShortcut(widget_id, item_id, &error)) {
+      MessageBoxW(window->hwnd(), Wide(error.c_str()).c_str(),
+                  Wide(i18n::T(i18n::S::kDlgErrorTitle)).c_str(), MB_OK | MB_ICONWARNING);
+    }
+    return;
+  }
   if (action == "note.edit") {
     const config::Widget* widget = config_.FindWidget(widget_id);
     if (widget && !widget->note_id.empty()) {
-      OpenNote(widget->note_id, widget->content_readonly);
+      std::string error;
+      if (!BeginInlineNote(widget_id, &error)) {
+        // 缺失内容由 OpenNote 进入回收站恢复或重新创建流程，不打开空库。
+        OpenNote(widget->note_id, widget->content_readonly);
+      }
     }
     return;
   }
@@ -1569,7 +2452,7 @@ void App::HandleWidgetAction(window::WidgetWindow* window, const std::string& ac
     const config::Widget* widget = config_.FindWidget(widget_id);
     std::string list_id = widget ? widget->list_id : content_.DefaultListId();
     if (list_id.empty()) list_id = content_.DefaultListId();
-    AddTaskForList(window->hwnd(), list_id);
+    AddTaskForList(window->hwnd(), list_id, widget_id);
     return;
   }
   if (action == "cal.prev" || action == "cal.next" || action == "cal.today" ||
@@ -1627,20 +2510,43 @@ void App::HandleWidgetAction(window::WidgetWindow* window, const std::string& ac
   if (action == "menu") {
     POINT point{};
     GetCursorPos(&point);
-    ShowContextMenu(point);
+    ShowWidgetContextMenu(window->hwnd(), widget_id, point);
     return;
   }
   LogInfo("widget.action", {{"widget", widget_id}, {"action", action}});
+}
+
+bool App::PromptCreateList(HWND owner, std::string* list_id) {
+  if (!list_id) return false;
+  std::vector<InputField> fields;
+  fields.push_back({Wide(i18n::T(i18n::S::kPropTodoList)),
+                    Utf8ToUtf16(i18n::T(i18n::S::kTodoDefaultList)), false, {}});
+  if (!ShowInputDialog(owner, Wide(i18n::T(i18n::S::kTodoCreateList)), &fields)) return false;
+  const std::string name = TrimAscii(Utf16ToUtf8(fields[0].value));
+  if (name.empty()) {
+    MessageBoxW(owner, Wide(i18n::T(i18n::S::kDlgNameEmpty)).c_str(),
+                Wide(i18n::T(i18n::S::kDlgErrorTitle)).c_str(), MB_OK | MB_ICONWARNING);
+    return false;
+  }
+  std::string created;
+  const content::Result result = content_.CreateList(name, &created);
+  if (!result.ok() && !result.save_failed()) {
+    MessageBoxW(owner, Wide(i18n::F(i18n::S::kTodoCreateListFailed, result.message).c_str()).c_str(),
+                Wide(i18n::T(i18n::S::kDlgErrorTitle)).c_str(), MB_OK | MB_ICONERROR);
+    return false;
+  }
+  if (result.save_failed()) ShowContentSaveError(result);
+  *list_id = created;
+  NotifyContentChanged();
+  return true;
 }
 
 bool App::AddTaskForDate(HWND owner, const std::string& date,
                          const std::string& preferred_list_id,
                          std::string* chosen_list_id) {
   if (content_.lists().empty()) {
-    MessageBoxW(owner, Wide(i18n::T(i18n::S::kCalNoLists)).c_str(),
-                Wide(i18n::T(i18n::S::kDlgInfoTitle)).c_str(), MB_OK | MB_ICONINFORMATION);
-    OpenManagerWindow(0);
-    return false;
+    std::string created;
+    if (!PromptCreateList(owner, &created)) return false;
   }
   std::vector<InputField> fields;
   fields.push_back({Wide(i18n::T(i18n::S::kTodoTaskTitle)), L"", false, {}});
@@ -1689,16 +2595,25 @@ bool App::AddTaskForDate(HWND owner, const std::string& date,
   return true;
 }
 
-bool App::AddTaskForList(HWND owner, const std::string& list_id) {
-  if (list_id.empty() || !content_.FindList(list_id)) {
-    MessageBoxW(owner, Wide(i18n::T(i18n::S::kTodoNoLists)).c_str(),
-                Wide(i18n::T(i18n::S::kDlgInfoTitle)).c_str(), MB_OK | MB_ICONINFORMATION);
-    OpenManagerWindow(0);
-    return false;
-  }
+bool App::AddTaskForList(HWND owner, const std::string& list_id,
+                         const std::string& widget_id) {
+  std::string target_list = list_id;
+  const bool target_valid = !target_list.empty() && content_.FindList(target_list) != nullptr;
   std::vector<InputField> fields;
   fields.push_back({Wide(i18n::T(i18n::S::kTodoTaskTitle)), L"", false, {}});
   fields.push_back({Wide(i18n::T(i18n::S::kTodoDueDate)), L"", false, {}});
+  std::wstring chosen_list_name;
+  const bool choose_list = !target_valid && !content_.lists().empty();
+  if (!target_valid) {
+    if (content_.lists().empty()) {
+      if (!PromptCreateList(owner, &target_list)) return false;
+    } else {
+      std::vector<std::wstring> names;
+      for (const auto& list : content_.lists()) names.push_back(Utf8ToUtf16(list.name));
+      names.push_back(Wide(i18n::T(i18n::S::kTodoCreateNewList)));
+      fields.push_back({Wide(i18n::T(i18n::S::kPropTodoList)), names.front(), false, names});
+    }
+  }
   if (!ShowInputDialog(owner, Wide(i18n::T(i18n::S::kDlgNewTaskTitle)), &fields)) return false;
   const std::string title = Utf16ToUtf8(fields[0].value);
   const std::string due = TrimAscii(Utf16ToUtf8(fields[1].value));
@@ -1715,13 +2630,41 @@ bool App::AddTaskForList(HWND owner, const std::string& list_id) {
       return false;
     }
   }
+  if (choose_list) {
+    chosen_list_name = fields[2].value;
+    if (chosen_list_name == Wide(i18n::T(i18n::S::kTodoCreateNewList))) {
+      if (!PromptCreateList(owner, &target_list)) return false;
+    } else {
+      for (const auto& list : content_.lists()) {
+        if (Utf8ToUtf16(list.name) == chosen_list_name) {
+          target_list = list.id;
+          break;
+        }
+      }
+    }
+  }
+  if (target_list.empty() || !content_.FindList(target_list)) {
+    MessageBoxW(owner, Wide(i18n::T(i18n::S::kTodoNoLists)).c_str(),
+                Wide(i18n::T(i18n::S::kDlgInfoTitle)).c_str(), MB_OK | MB_ICONINFORMATION);
+    return false;
+  }
   std::string task_id;
-  const content::Result result = content_.CreateTask(list_id, title, due, &task_id);
+  content::Result result = content_.CreateTask(target_list, title, due, &task_id);
   if (!result.ok() && !result.save_failed()) {
     ShowContentSaveError(result);
     return false;
   }
   if (result.save_failed()) ShowContentSaveError(result);
+  if (!widget_id.empty()) {
+    const config::Widget* widget = config_.FindWidget(widget_id);
+    if (widget && widget->type == config::WidgetType::kTodo &&
+        widget->list_id != target_list) {
+      config::Widget updated = *widget;
+      updated.list_id = target_list;
+      std::string error;
+      if (!ApplyWidget(updated, &error)) LogWarn("todo.bind_failed", {{"error", error}});
+    }
+  }
   NotifyContentChanged();
   return true;
 }
@@ -1735,8 +2678,256 @@ void App::ShowContentSaveError(const content::Result& result) {
   if (management_) management_->OnContentChanged();
 }
 
-void App::ShowContextMenu(POINT point) {
-  if (tray_) tray_->ShowMenu(point);
+void App::ShowTrayMenu(POINT point) {
+  using i18n::S;
+  const auto L = [](S id) { return Utf8ToUtf16(std::string(i18n::T(id))); };
+  std::vector<ui::MenuItem> add_items;
+  const struct {
+    S label;
+    config::WidgetType type;
+  } types[] = {
+      {S::kTypeNote, config::WidgetType::kNote},
+      {S::kTypeTodo, config::WidgetType::kTodo},
+      {S::kTypeCalendar, config::WidgetType::kCalendar},
+      {S::kTypeClock, config::WidgetType::kClock},
+      {S::kTypeData, config::WidgetType::kData},
+      {S::kTypeCountdown, config::WidgetType::kCountdown},
+      {S::kTypePomodoro, config::WidgetType::kPomodoro},
+      {S::kTypeQuickLaunch, config::WidgetType::kQuickLaunch},
+  };
+  for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); ++i) {
+    ui::MenuItem item;
+    item.label = L(types[i].label);
+    item.command = kMenuAddWidgetBase + static_cast<int>(i);
+    add_items.push_back(std::move(item));
+  }
+  std::vector<ui::MenuItem> items;
+  items.push_back({L(S::kTrayOpenManager), L"", static_cast<int>(TrayCommand::kOpenManager)});
+  ui::MenuItem add;
+  add.label = L(S::kMenuAddWidget);
+  add.submenu = std::move(add_items);
+  items.push_back(std::move(add));
+  items.push_back({edit_mode_ ? L(S::kTrayExitEditMode) : L(S::kTrayEditMode), L"",
+                   static_cast<int>(TrayCommand::kToggleEditMode)});
+  items.push_back({L(S::kMenuGlobalVisibility), L"", 0, false, false, false,
+                   {{L(S::kMenuShowAllWidgets), L"",
+                     static_cast<int>(TrayCommand::kShowAll)},
+                    {L(S::kMenuHideAllWidgets), L"",
+                     static_cast<int>(TrayCommand::kHideAll)}}});
+  items.push_back({L(S::kTrayFindOffscreen), L"",
+                   static_cast<int>(TrayCommand::kFindOffscreen)});
+  items.push_back({L"", L"", 0, false, false, true, {}});
+  items.push_back({L(S::kMenuReloadConfig), L"",
+                   static_cast<int>(TrayCommand::kReloadConfig)});
+  items.push_back({L(S::kMenuResetPlugins), L"",
+                   static_cast<int>(TrayCommand::kResetPlugins)});
+  items.push_back({L(S::kMenuDiagnostics), L"", 0, false, false, false,
+                   {{L(S::kTrayOpenConfig), L"",
+                     static_cast<int>(TrayCommand::kOpenConfig)},
+                    {L(S::kTrayCopyDiagnostics), L"",
+                     static_cast<int>(TrayCommand::kCopyDiagnostics)},
+                    {L(S::kMenuAboutDiagnostics), L"",
+                     static_cast<int>(TrayCommand::kAbout)}}});
+  items.push_back({L"", L"", 0, false, false, true, {}});
+  items.push_back({L(S::kTrayExit), L"", static_cast<int>(TrayCommand::kExit)});
+  ui::PopupMenu menu;
+  const int command = menu.Show(message_window_, point, std::move(items),
+                                settings_.ui_theme == "dark" ||
+                                    (settings_.ui_theme.empty() && config_.theme.id != "light"));
+  if (command == 0) return;
+  if (command >= kMenuAddWidgetBase &&
+      command < kMenuAddWidgetBase + static_cast<int>(sizeof(types) / sizeof(types[0]))) {
+    std::string error;
+    if (!AddWidget(types[command - kMenuAddWidgetBase].type, &error)) {
+      MessageBoxW(nullptr, Wide(error.c_str()).c_str(),
+                  Wide(i18n::T(i18n::S::kDlgErrorTitle)).c_str(), MB_OK | MB_ICONWARNING);
+    }
+    return;
+  }
+  OnTrayCommand(command);
+}
+
+void App::OpenManagerForWidget(const std::string& widget_id) {
+  OpenManagerWindow(0);
+  if (management_) management_->FocusWidget(widget_id);
+}
+
+void App::ShowWidgetContextMenu(HWND owner, const std::string& widget_id, POINT point) {
+  using i18n::S;
+  const auto L = [](S id) { return Utf8ToUtf16(std::string(i18n::T(id))); };
+  const config::Widget* widget = config_.FindWidget(widget_id);
+  if (!widget) return;
+  std::vector<ui::MenuItem> items;
+  // 能力决定菜单：便签和待办有“编辑内容”，所有组件都有“组件设置”，
+  // 两者使用独立 command ID，绝不共用或跳到无关页面。
+  if (widget->type == config::WidgetType::kNote ||
+      widget->type == config::WidgetType::kTodo) {
+    items.push_back({L(S::kMenuEditContent), L"", kMenuWidgetEditContent});
+  }
+  items.push_back({L(S::kMenuEditSettings), L"", kMenuWidgetSettings});
+  items.push_back({L"", L"", 0, false, false, true, {}});
+  items.push_back({L(S::kMenuLockPosition), L"", kMenuWidgetLock, false,
+                   !widget->draggable});
+  items.push_back({L(S::kMenuLayer), L"", 0, false, false, false,
+                   {{L(S::kPropLayerOverlay), L"", kMenuWidgetLayerBase,
+                     false,
+                     widget->layer == config::LayerMode::kOverlay && !widget->topmost},
+                    {L(S::kPropLayerTopmost), L"", kMenuWidgetLayerBase + 1, false,
+                     widget->layer == config::LayerMode::kOverlay && widget->topmost},
+                    {L(S::kPropLayerDesktop), L"", kMenuWidgetLayerBase + 2, false,
+                     widget->layer == config::LayerMode::kDesktop}}});
+  std::vector<ui::MenuItem> monitors;
+  monitors.push_back({L(S::kCommonPrimaryMonitor), L"", kMenuWidgetMonitorBase, false,
+                      widget->monitor.empty() || widget->monitor == "primary"});
+  const auto monitor_list = window::EnumerateMonitors();
+  for (size_t i = 0; i < monitor_list.size(); ++i) {
+    if (monitor_list[i].primary) continue;
+    monitors.push_back({monitor_list[i].device_name, L"",
+                        kMenuWidgetMonitorBase + static_cast<int>(i) + 1, false,
+                        widget->monitor == Utf16ToUtf8(monitor_list[i].device_name)});
+  }
+  items.push_back({L(S::kMenuMoveMonitor), L"", 0, false, false, false,
+                   std::move(monitors)});
+  items.push_back({L(S::kMenuDuplicate), L"", kMenuWidgetDuplicate});
+  items.push_back({IsWidgetVisible(widget_id) ? L(S::kMenuHide) : L(S::kMenuShow), L"",
+                   kMenuWidgetVisibility});
+  items.push_back({L(S::kMenuRemove), L"", kMenuWidgetRemove});
+  items.push_back({L"", L"", 0, false, false, true, {}});
+  items.push_back({L(S::kMenuExitProgram), L"", kMenuWidgetExit});
+  ui::PopupMenu menu;
+  const int command =
+      menu.Show(owner, point, std::move(items),
+                settings_.ui_theme == "dark" ||
+                    (settings_.ui_theme.empty() && config_.theme.id != "light"));
+  if (command == 0) return;
+  if (command == kMenuWidgetExit) {
+    RequestExit();
+    return;
+  }
+  if (command == kMenuWidgetEditContent) {
+    if (widget->type == config::WidgetType::kNote) {
+      OpenNote(widget->note_id, widget->content_readonly);
+    } else if (widget->type == config::WidgetType::kTodo) {
+      OpenManagerForWidget(widget_id);
+      if (management_) management_->FocusContentTab();
+    }
+    return;
+  }
+  if (command == kMenuWidgetSettings) {
+    OpenManagerForWidget(widget_id);
+    return;
+  }
+  if (command == kMenuWidgetDuplicate) {
+    std::string error;
+    if (!DuplicateWidget(widget_id, &error)) {
+      MessageBoxW(owner, Wide(error.c_str()).c_str(),
+                  Wide(i18n::T(i18n::S::kDlgErrorTitle)).c_str(), MB_OK | MB_ICONWARNING);
+    }
+    return;
+  }
+  if (command == kMenuWidgetVisibility) {
+    std::string error;
+    if (!SetWidgetVisible(widget_id, !IsWidgetVisible(widget_id), &error)) {
+      MessageBoxW(owner, Wide(error.c_str()).c_str(),
+                  Wide(i18n::T(i18n::S::kDlgErrorTitle)).c_str(), MB_OK | MB_ICONWARNING);
+    }
+    return;
+  }
+  if (command == kMenuWidgetRemove) {
+    const std::wstring message =
+        Utf8ToUtf16(i18n::F(i18n::S::kDeskRemoveConfirm,
+                            DefaultWidgetName(*widget)));
+    if (MessageBoxW(owner, message.c_str(), Wide(i18n::T(i18n::S::kDlgDeleteTitle)).c_str(),
+                    MB_YESNO | MB_ICONQUESTION) != IDYES) {
+      return;
+    }
+    std::string error;
+    if (!RemoveWidget(widget_id, &error)) {
+      MessageBoxW(owner, Wide(error.c_str()).c_str(),
+                  Wide(i18n::T(i18n::S::kDlgErrorTitle)).c_str(), MB_OK | MB_ICONWARNING);
+    }
+    return;
+  }
+  config::Widget updated = *widget;
+  if (command == kMenuWidgetLock) {
+    updated.draggable = !updated.draggable;
+  } else if (command >= kMenuWidgetLayerBase && command < kMenuWidgetLayerBase + 3) {
+    const int index = command - kMenuWidgetLayerBase;
+    updated.layer = index == 2 ? config::LayerMode::kDesktop : config::LayerMode::kOverlay;
+    updated.topmost = index == 1;
+  } else if (command >= kMenuWidgetMonitorBase &&
+             command < kMenuWidgetMonitorBase + 64) {
+    const int index = command - kMenuWidgetMonitorBase;
+    if (index == 0) {
+      updated.monitor = "primary";
+    } else if (index <= static_cast<int>(monitor_list.size())) {
+      updated.monitor = Utf16ToUtf8(monitor_list[static_cast<size_t>(index - 1)].device_name);
+    }
+  } else {
+    return;
+  }
+  std::string error;
+  if (!ApplyWidget(updated, &error)) {
+    MessageBoxW(owner, Wide(error.c_str()).c_str(),
+                Wide(i18n::T(i18n::S::kDlgErrorTitle)).c_str(), MB_OK | MB_ICONWARNING);
+  }
+}
+
+void App::RequestExit() {
+  if (!ConfirmDiscardOrSaveDrafts()) return;
+  PostQuitMessage(0);
+}
+
+bool App::ConfirmDiscardOrSaveDrafts() {
+  // 保存失败时保持运行和草稿；只有成功或用户明确放弃才继续。
+  if (inline_note_editor_ && inline_note_editor_->active()) {
+    if (!inline_note_editor_->CommitPending()) {
+      MessageBoxW(nullptr, Wide(i18n::T(i18n::S::kNoteDraftKept)).c_str(),
+                  Wide(i18n::T(i18n::S::kNoteSaveFailedTitle)).c_str(),
+                  MB_OK | MB_ICONWARNING);
+      return false;
+    }
+  }
+  if (note_editor_ && note_editor_->open()) {
+    if (!note_editor_->CommitPending()) return false;
+  }
+  if (editor_shell_ && editor_shell_->HasUnsavedChanges()) {
+    const int choice =
+        MessageBoxW(nullptr, L"组件编辑器还有未保存的模板。选择“是”保存后退出，"
+                             L"“否”放弃修改，“取消”返回继续编辑。",
+                    Wide(i18n::T(i18n::S::kEditorShellTitle)).c_str(),
+                    MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON3);
+    if (choice == IDCANCEL) return false;
+    if (choice == IDYES) {
+      std::string error;
+      if (!editor_shell_->SaveForExit(&error)) {
+        MessageBoxW(nullptr, Wide(error.c_str()).c_str(),
+                    Wide(i18n::T(i18n::S::kNoteSaveFailedTitle)).c_str(),
+                    MB_OK | MB_ICONERROR);
+        return false;
+      }
+    }
+  }
+  if (management_ && management_->HasUnsavedDrafts()) {
+    const int choice =
+        MessageBoxW(nullptr, L"管理中心还有未保存的修改。选择“是”保存后退出，"
+                             L"“否”放弃修改退出，“取消”返回继续编辑。",
+                    Wide(i18n::T(i18n::S::kDlgErrorTitle)).c_str(),
+                    MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON3);
+    if (choice == IDCANCEL) return false;
+    if (choice == IDYES) {
+      std::string error;
+      if (!management_->SaveAllDrafts(&error)) {
+        MessageBoxW(nullptr, Wide(error.c_str()).c_str(),
+                    Wide(i18n::T(i18n::S::kNoteSaveFailedTitle)).c_str(),
+                    MB_OK | MB_ICONERROR);
+        return false;
+      }
+    } else {
+      management_->DiscardAllDrafts();
+    }
+  }
+  return true;
 }
 
 void App::SetEditMode(bool enabled) { SetEditModeInternal(enabled); }
@@ -1771,7 +2962,8 @@ void App::RecheckDesktop() {
       const std::vector<window::MonitorInfo> monitors = window::EnumerateMonitors();
       for (auto& window : windows_) {
         if (window->config().layer != config::LayerMode::kDesktop) continue;
-        window->DetachFromDesktop();
+        desktop_layer_.Unbind(window->hwnd());
+        window->MarkDesktopDetached();
         const window::MonitorInfo* monitor =
             window::ResolveMonitor(window->config().monitor, monitors);
         if (!monitor) monitor = window::ResolveMonitor("primary", monitors);
@@ -1784,6 +2976,11 @@ void App::RecheckDesktop() {
       UpdateTrayTooltip();
     }
   } else if (!windows_.empty()) {
+    for (auto& window : windows_) {
+      if (window->config().layer == config::LayerMode::kDesktop) {
+        window->MarkDesktopAttached(desktop_layer_.parent());
+      }
+    }
     desktop_mode_ = "desktop";
   }
 }
@@ -1834,17 +3031,219 @@ void App::RefreshScenes(bool include_clock) {
   }
 }
 
+int64_t App::PomodoroDurationMs(const config::Widget& widget, const std::string& phase) const {
+  const int minutes = phase == "short" ? widget.pomodoro_short_minutes
+                                       : (phase == "long" ? widget.pomodoro_long_minutes
+                                                          : widget.pomodoro_focus_minutes);
+  return std::max(1, minutes) * static_cast<int64_t>(60000);
+}
+
+void App::ShowNotification(const std::wstring& title, const std::wstring& body) {
+  if (tray_) tray_->ShowNotification(title, body);
+}
+
+void App::TickTimedWidgets(int64_t now_ms) {
+  last_tick_wall_ms_ = now_ms;
+  config::AppConfig candidate = config_;
+  bool changed = false;
+  std::vector<std::pair<std::wstring, std::wstring>> notifications;
+  for (auto& widget : candidate.widgets) {
+    if (widget.type == config::WidgetType::kCountdown) {
+      if (widget.countdown_target_unix_ms <= 0 || !widget.countdown_remind) continue;
+      if (now_ms < widget.countdown_target_unix_ms) continue;
+      if (widget.countdown_reminded_target == widget.countdown_target_unix_ms) continue;
+      // 错过超过五分钟的到期事件只标记，不在启动后补弹一次旧提醒。
+      if (now_ms - widget.countdown_target_unix_ms <= 5 * 60 * 1000) {
+        const std::string title = widget.text.empty() ? i18n::T(i18n::S::kTypeCountdown)
+                                                      : widget.text;
+        notifications.emplace_back(
+            Utf8ToUtf16(title),
+            Utf8ToUtf16(i18n::F(i18n::S::kCountdownTarget,
+                                FormatLocalDateTimeMs(widget.countdown_target_unix_ms, false))));
+      }
+      widget.countdown_reminded_target = widget.countdown_target_unix_ms;
+      changed = true;
+      continue;
+    }
+    if (widget.type != config::WidgetType::kPomodoro || !widget.pomodoro_running ||
+        widget.pomodoro_deadline_unix_ms <= 0) {
+      continue;
+    }
+    if (now_ms < widget.pomodoro_deadline_unix_ms) continue;
+    const std::string finished_phase = widget.pomodoro_phase;
+    if (finished_phase == "focus") {
+      widget.pomodoro_completed_rounds = std::min(1000000, widget.pomodoro_completed_rounds + 1);
+      const int interval = std::max(2, widget.pomodoro_rounds_before_long);
+      widget.pomodoro_phase =
+          (widget.pomodoro_completed_rounds % interval == 0) ? "long" : "short";
+    } else {
+      widget.pomodoro_phase = "focus";
+    }
+    const int64_t duration = PomodoroDurationMs(widget, widget.pomodoro_phase);
+    widget.pomodoro_remaining_ms = duration;
+    widget.pomodoro_running = widget.pomodoro_auto_start;
+    widget.pomodoro_deadline_unix_ms =
+        widget.pomodoro_running ? now_ms + duration : 0;
+    widget.pomodoro_notified_phase = finished_phase + ":" +
+                                     std::to_string(widget.pomodoro_completed_rounds);
+    notifications.emplace_back(Utf8ToUtf16(i18n::T(i18n::S::kPomodoroNotifyTitle)),
+                               Utf8ToUtf16(i18n::T(i18n::S::kPomodoroNotifyBody)));
+    changed = true;
+    LogInfo("pomodoro.phase_complete",
+            {{"widget", widget.id},
+             {"finished", finished_phase},
+             {"next", widget.pomodoro_phase},
+             {"rounds", std::to_string(widget.pomodoro_completed_rounds)},
+             {"auto_start", widget.pomodoro_auto_start ? "true" : "false"}});
+  }
+  if (changed) {
+    std::string error;
+    if (!CommitConfig(candidate, &error)) {
+      LogWarn("timed.commit_failed", {{"error", error}});
+      return;
+    }
+    ApplyConfigDiff(config_);
+    if (management_) management_->OnConfigChanged();
+  }
+  for (const auto& notification : notifications) {
+    ShowNotification(notification.first, notification.second);
+  }
+}
+
+bool App::ApplyPomodoroAction(const std::string& widget_id, const std::string& action,
+                              std::string* error) {
+  const config::Widget* existing = config_.FindWidget(widget_id);
+  if (!existing || existing->type != config::WidgetType::kPomodoro) {
+    if (error) *error = i18n::F(i18n::S::kErrWidgetMissing, widget_id);
+    return false;
+  }
+  config::Widget widget = *existing;
+  const int64_t now = NowUnixMs();
+  if (action == "toggle") {
+    if (widget.pomodoro_running) {
+      const int64_t remaining = std::max<int64_t>(
+          0, widget.pomodoro_deadline_unix_ms - now);
+      widget.pomodoro_remaining_ms = remaining > 0 ? remaining
+                                                   : PomodoroDurationMs(widget, widget.pomodoro_phase);
+      widget.pomodoro_running = false;
+      widget.pomodoro_deadline_unix_ms = 0;
+    } else {
+      const int64_t remaining =
+          widget.pomodoro_remaining_ms > 0 ? widget.pomodoro_remaining_ms
+                                           : PomodoroDurationMs(widget, widget.pomodoro_phase);
+      widget.pomodoro_remaining_ms = remaining;
+      widget.pomodoro_deadline_unix_ms = now + remaining;
+      widget.pomodoro_running = true;
+    }
+  } else if (action == "skip") {
+    const int interval = std::max(2, widget.pomodoro_rounds_before_long);
+    if (widget.pomodoro_phase == "focus") {
+      widget.pomodoro_phase =
+          ((widget.pomodoro_completed_rounds + 1) % interval == 0) ? "long" : "short";
+    } else {
+      widget.pomodoro_phase = "focus";
+    }
+    const int64_t duration = PomodoroDurationMs(widget, widget.pomodoro_phase);
+    widget.pomodoro_remaining_ms = duration;
+    widget.pomodoro_running = widget.pomodoro_auto_start;
+    widget.pomodoro_deadline_unix_ms = widget.pomodoro_running ? now + duration : 0;
+    widget.pomodoro_notified_phase.clear();
+  } else if (action == "reset") {
+    widget.pomodoro_phase = "focus";
+    widget.pomodoro_completed_rounds = 0;
+    widget.pomodoro_running = false;
+    widget.pomodoro_deadline_unix_ms = 0;
+    widget.pomodoro_remaining_ms = PomodoroDurationMs(widget, "focus");
+    widget.pomodoro_notified_phase.clear();
+  } else {
+    if (error) *error = "unknown pomodoro action";
+    return false;
+  }
+  return ApplyWidget(widget, error);
+}
+
+bool App::ApplyCountdownReset(const std::string& widget_id, std::string* error) {
+  const config::Widget* existing = config_.FindWidget(widget_id);
+  if (!existing || existing->type != config::WidgetType::kCountdown) {
+    if (error) *error = i18n::F(i18n::S::kErrWidgetMissing, widget_id);
+    return false;
+  }
+  config::Widget widget = *existing;
+  const int64_t now = NowUnixMs();
+  const int64_t duration =
+      widget.countdown_duration_ms > 0 ? widget.countdown_duration_ms : 24 * 3600 * 1000;
+  widget.countdown_duration_ms = duration;
+  widget.countdown_target_unix_ms = now + duration;
+  widget.countdown_reminded_target = 0;
+  return ApplyWidget(widget, error);
+}
+
+bool App::LaunchShortcut(const std::string& widget_id, const std::string& item_id,
+                         std::string* error) {
+  const config::Widget* widget = config_.FindWidget(widget_id);
+  if (!widget || widget->type != config::WidgetType::kQuickLaunch) {
+    if (error) *error = i18n::F(i18n::S::kErrWidgetMissing, widget_id);
+    return false;
+  }
+  const config::LaunchItem* item = nullptr;
+  for (const auto& candidate : widget->launches) {
+    if (candidate.id == item_id) item = &candidate;
+  }
+  if (!item) {
+    if (error) *error = i18n::T(i18n::S::kLaunchInvalid);
+    return false;
+  }
+  const std::string lowered = ToLowerAscii(item->target);
+  SHELLEXECUTEINFOW info{};
+  info.cbSize = sizeof(info);
+  info.fMask = SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS;
+  info.nShow = SW_SHOWNORMAL;
+  std::wstring parameters;
+  if (item->kind == "url") {
+    if (!StartsWith(lowered, "https://") && !StartsWith(lowered, "http://")) {
+      if (error) *error = i18n::T(i18n::S::kLaunchUrlScheme);
+      return false;
+    }
+  } else {
+    const std::filesystem::path target(Utf8ToUtf16(item->target));
+    std::error_code ec;
+    if (!std::filesystem::exists(target, ec)) {
+      if (error) *error = i18n::F(i18n::S::kLaunchMissing, item->target);
+      return false;
+    }
+    if (item->kind == "folder" && !std::filesystem::is_directory(target, ec)) {
+      if (error) *error = i18n::F(i18n::S::kLaunchMissing, item->target);
+      return false;
+    }
+    if ((item->kind == "file" || item->kind == "app") &&
+        !std::filesystem::is_regular_file(target, ec)) {
+      if (error) *error = i18n::F(i18n::S::kLaunchMissing, item->target);
+      return false;
+    }
+    parameters = Utf8ToUtf16(item->arguments);
+    info.lpParameters = parameters.empty() ? nullptr : parameters.c_str();
+  }
+  const std::wstring target = Utf8ToUtf16(item->target);
+  info.lpFile = target.c_str();
+  info.lpVerb = L"open";
+  if (!ShellExecuteExW(&info)) {
+    if (error) *error = i18n::F(i18n::S::kLaunchFailed, Win32ErrorText(GetLastError()));
+    return false;
+  }
+  if (info.hProcess) CloseHandle(info.hProcess);
+  LogInfo("launch.open", {{"widget", widget_id}, {"item", item_id}, {"kind", item->kind}});
+  return true;
+}
+
 void App::OpenManagerWindow(int page) {
   if (!management_) management_ = std::make_unique<ManagementWindow>();
   std::string error;
-  if (!management_->Show(message_window_, this, page, &error)) {
+  if (!management_->Show(message_window_, this, &render_device_, page, &error)) {
     LogError("management.show_failed", {{"error", error}});
     MessageBoxW(nullptr, Wide(error.c_str()).c_str(),
                 Wide(i18n::T(i18n::S::kDlgErrorTitle)).c_str(), MB_OK | MB_ICONERROR);
   }
 }
-
-void App::ToggleClickThroughSuspension() { SuspendClickThrough(); }
 
 void App::UpdateTrayTooltip() {
   if (!tray_) return;
@@ -1866,7 +3265,6 @@ void App::UpdateTrayTooltip() {
   }
   tray_->UpdateTooltip(tooltip);
   tray_->SetEditMode(edit_mode_);
-  tray_->SetClickThroughSuspended(click_through_suspended_);
 }
 
 void App::SavePosition(window::WidgetWindow* window, const RECT& rect,
@@ -2145,6 +3543,10 @@ LRESULT App::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam
     case WM_TIMER:
       if (wparam == kTimerDesktop) {
         RecheckDesktop();
+        if (wallpaper_.RefreshIfDue()) {
+          for (auto& window : windows_) window->RequestRender(0);
+          if (management_) management_->Invalidate();
+        }
       } else if (wparam == kTimerExit) {
         KillTimer(hwnd, kTimerExit);
         PostQuitMessage(0);
@@ -2157,15 +3559,197 @@ LRESULT App::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam
         ReflowForDisplayChange();
       } else if (wparam == kTimerDayCheck) {
         RefreshCalendarViewsForNewDay();
-      } else if (wparam == kTimerRestoreClick) {
-        KillTimer(hwnd, kTimerRestoreClick);
-        RestoreClickThroughIfSuspended();
+      } else if (wparam == kTimerTimedWidgets) {
+        TickTimedWidgets(NowUnixMs());
+      } else if (wparam == kTimerCaptureMenu) {
+        KillTimer(hwnd, kTimerCaptureMenu);
+        std::error_code ec;
+        std::filesystem::create_directories(options_.capture_menu_dir, ec);
+        std::string menu_error;
+        ui::PopupMenu menu;
+        const bool dark_ok =
+            menu.CapturePreview(options_.capture_menu_dir / L"menu-dark.png", true, &menu_error);
+        const bool light_ok =
+            menu.CapturePreview(options_.capture_menu_dir / L"menu-light.png", false, &menu_error);
+        if (!dark_ok || !light_ok) {
+          LogError("menu.capture.failed", {{"error", menu_error}});
+          exit_code_ = 8;
+        } else {
+          LogInfo("menu.capture.done", {{"dir", Utf16ToUtf8(options_.capture_menu_dir.wstring())}});
+        }
+        PostQuitMessage(0);
+      } else if (wparam == kTimerEditorInteraction) {
+        KillTimer(hwnd, kTimerEditorInteraction);
+        std::string test_error;
+        if (!RunEditorInteractionAcceptance(options_.test_editor_interaction_dir,
+                                            &test_error)) {
+          LogError("editor.interaction.acceptance_failed", {{"error", test_error}});
+          exit_code_ = 12;
+        }
+        PostQuitMessage(0);
+      } else if (wparam == kTimerWinD) {
+        KillTimer(hwnd, kTimerWinD);
+        std::string test_error;
+        if (!RunWinDAcceptance(options_.test_win_d_dir, &test_error)) {
+          LogError("wind.acceptance_failed", {{"error", test_error}});
+          exit_code_ = 11;
+        }
+        PostQuitMessage(0);
+      } else if (wparam == kTimerInlineNoteAcceptance) {
+        KillTimer(hwnd, kTimerInlineNoteAcceptance);
+        std::string test_error;
+        if (!RunInlineNoteAcceptance(options_.test_inline_note_dir, &test_error)) {
+          LogError("note.inline.acceptance_failed", {{"error", test_error}});
+          exit_code_ = 9;
+        }
+        PostQuitMessage(0);
+      } else if (wparam == kTimerEditorAcceptance) {
+        KillTimer(hwnd, kTimerEditorAcceptance);
+        std::string test_error;
+        if (!RunEditorAcceptance(options_.test_editor_dir, &test_error)) {
+          LogError("editor.acceptance.failed", {{"error", test_error}});
+          exit_code_ = 7;
+        }
+        PostQuitMessage(0);
+      } else if (wparam == kTimerCaptureInlineNote) {
+        KillTimer(hwnd, kTimerCaptureInlineNote);
+        std::filesystem::path target_dir = options_.capture_inline_note_dir;
+        std::error_code ec;
+        std::filesystem::create_directories(target_dir, ec);
+        window::WidgetWindow* note_window = nullptr;
+        for (auto& window : windows_) {
+          if (window->config().type == config::WidgetType::kNote && !window->config().note_id.empty()) {
+            note_window = window.get();
+            break;
+          }
+        }
+        std::string capture_error;
+        if (note_window) {
+          note_window->RenderNow();
+          std::vector<uint8_t> pixels;
+          UINT width = 0;
+          UINT height = 0;
+          if (note_window->CaptureBgra(&pixels, &width, &height, &capture_error) &&
+              width > 2 && height > 2) {
+            const auto alpha_at = [&](UINT x, UINT y) {
+              const size_t index =
+                  (static_cast<size_t>(y) * width + x) * 4 + 3;
+              return index < pixels.size() ? static_cast<int>(pixels[index]) : -1;
+            };
+            LogInfo("note.inline.corners",
+                    {{"top_left", std::to_string(alpha_at(0, 0))},
+                     {"top_right", std::to_string(alpha_at(width - 1, 0))},
+                     {"bottom_left", std::to_string(alpha_at(0, height - 1))},
+                     {"center", std::to_string(alpha_at(width / 2, height / 2))}});
+          }
+        }
+        if (!note_window || !BeginInlineNote(note_window->config().id, &capture_error)) {
+          LogError("note.inline.capture_open_failed", {{"error", capture_error}});
+          exit_code_ = 5;
+        } else {
+          const std::filesystem::path output = target_dir / "inline-note.png";
+          if (!CaptureWindowPng(note_window->hwnd(), &render_device_, output, &capture_error)) {
+            LogWarn("note.inline.capture_failed", {{"error", capture_error}});
+            // 当前会话可能不允许 Windows.Graphics.Capture 抓取窗口；至少把
+            // 原位输入宿主本身（普通子 HWND）单独留证，避免把环境限制当成功。
+            const HWND host = inline_note_editor_ ? inline_note_editor_->host_window() : nullptr;
+            const std::filesystem::path host_output = target_dir / "inline-note-host.png";
+            if (host && CaptureGdiWindowPng(host, host_output, &capture_error)) {
+              LogInfo("note.inline.host_capture_done",
+                      {{"path", Utf16ToUtf8(host_output.wstring())}});
+            } else {
+              LogError("note.inline.host_capture_failed", {{"error", capture_error}});
+              exit_code_ = 6;
+            }
+            RECT screen_rect{};
+            GetWindowRect(note_window->hwnd(), &screen_rect);
+            const std::filesystem::path screen_output = target_dir / "inline-note-screen.png";
+            if (CaptureScreenRegionPng(screen_rect, screen_output, &capture_error)) {
+              LogInfo("note.inline.screen_capture_done",
+                      {{"path", Utf16ToUtf8(screen_output.wstring())}});
+            } else {
+              LogWarn("note.inline.screen_capture_failed", {{"error", capture_error}});
+            }
+          } else {
+            LogInfo("note.inline.capture_done", {{"path", Utf16ToUtf8(output.wstring())}});
+          }
+        }
+        PostQuitMessage(0);
+      } else if (wparam == kTimerCaptureUi) {
+        KillTimer(hwnd, kTimerCaptureUi);
+        std::string capture_error;
+        if (!management_ || !management_->CapturePages(options_.capture_ui_dir, &capture_error)) {
+          LogError("ui.capture.failed", {{"error", capture_error}});
+          exit_code_ = 4;
+        } else {
+          OpenEditorShell();
+          if (editor_shell_) {
+            const i18n::Locale saved_locale = i18n::CurrentLocale();
+            const ui::ThemePreference themes[] = {ui::ThemePreference::kDark,
+                                                  ui::ThemePreference::kLight};
+            const char* theme_names[] = {"dark", "light"};
+            const i18n::Locale locales[] = {i18n::Locale::kZhCN, i18n::Locale::kEnUS};
+            const char* locale_names[] = {"zh", "en"};
+            for (int t = 0; t < 2 && capture_error.empty(); ++t) {
+              for (int l = 0; l < 2 && capture_error.empty(); ++l) {
+                i18n::SetLocale(locales[l]);
+                editor_shell_->OnLanguageChanged();
+                editor_shell_->ApplyPreferences(themes[t], settings_.ui_accent);
+                const std::filesystem::path path =
+                    options_.capture_ui_dir /
+                    (std::string("editor-shell-") + theme_names[t] + "-" + locale_names[l] +
+                     ".png");
+                if (!editor_shell_->CaptureToPng(path, &capture_error)) {
+                  LogError("ui.capture.editor_failed", {{"error", capture_error}});
+                  exit_code_ = 4;
+                }
+              }
+            }
+            i18n::SetLocale(saved_locale);
+            editor_shell_->OnLanguageChanged();
+          }
+          if (exit_code_ == 0) {
+            LogInfo("ui.capture.done",
+                    {{"dir", Utf16ToUtf8(options_.capture_ui_dir.wstring())}});
+          }
+        }
+        PostQuitMessage(0);
       }
       return 0;
+    case WM_TIMECHANGE: {
+      // 系统时间跳变不改变番茄钟剩余时长：按本次跳变量平移运行中的截止时刻，
+      // 再重绘时钟和重新计算秒/分钟边界。倒计时目标是绝对时刻，不平移。
+      const int64_t now_ms = NowUnixMs();
+      const int64_t delta = last_tick_wall_ms_ > 0 ? now_ms - last_tick_wall_ms_ : 0;
+      if (delta != 0) {
+        config::AppConfig candidate = config_;
+        bool adjusted = false;
+        for (auto& widget : candidate.widgets) {
+          if (widget.type != config::WidgetType::kPomodoro || !widget.pomodoro_running) {
+            continue;
+          }
+          widget.pomodoro_deadline_unix_ms += delta;
+          adjusted = true;
+        }
+        if (adjusted) {
+          std::string error;
+          if (CommitConfig(candidate, &error)) {
+            ApplyConfigDiff(config_);
+          } else {
+            LogWarn("app.time_change.adjust_failed", {{"error", error}});
+          }
+        }
+      }
+      RefreshScenes(true);
+      TickTimedWidgets(now_ms);
+      LogInfo("app.time_changed");
+      return 0;
+    }
     case WM_POWERBROADCAST:
       if (wparam == PBT_APMRESUMEAUTOMATIC || wparam == PBT_APMRESUMESUSPEND) {
         for (auto& window : windows_) window->RequestRender(0);
         RefreshScenes(true);
+        TickTimedWidgets(NowUnixMs());
         LogInfo("app.power.resume");
       }
       return TRUE;
@@ -2199,7 +3783,8 @@ void App::Shutdown() {
     KillTimer(message_window_, kTimerRebuild);
     KillTimer(message_window_, kTimerReflow);
     KillTimer(message_window_, kTimerDayCheck);
-    KillTimer(message_window_, kTimerRestoreClick);
+    KillTimer(message_window_, kTimerCaptureUi);
+    KillTimer(message_window_, kTimerTimedWidgets);
     if (hotkey_registered_) {
       UnregisterHotKey(message_window_, kHotkeyEditMode);
       hotkey_registered_ = false;
@@ -2207,9 +3792,24 @@ void App::Shutdown() {
   }
   if (config_watcher_) config_watcher_->Stop();
   if (data_service_) data_service_->Stop();
+  if (inline_note_editor_ && inline_note_editor_->active()) {
+    InlineNoteDraft draft;
+    if (inline_note_editor_->SnapshotDraft(&draft) && draft.dirty) {
+      inline_drafts_[inline_note_editor_->widget_id()] = draft;
+    }
+    if (!inline_note_editor_->CommitPending()) {
+      LogWarn("note.inline.shutdown_unsaved", {{"note", inline_note_editor_->note_id()}});
+    }
+    inline_note_editor_->DetachForWindowDestroy();
+    inline_note_editor_.reset();
+  }
   if (note_editor_) {
     note_editor_->Close();
     note_editor_.reset();
+  }
+  if (editor_shell_) {
+    editor_shell_->Destroy();
+    editor_shell_.reset();
   }
   if (management_) {
     management_->Close();
@@ -2236,6 +3836,7 @@ void App::Shutdown() {
     DestroyWindow(message_window_);
     message_window_ = nullptr;
   }
+  wallpaper_.Shutdown();
   render_device_.Shutdown();
   if (instance_mutex_) {
     CloseHandle(instance_mutex_);
@@ -2339,6 +3940,20 @@ bool ParseCommandLine(int argc, wchar_t** argv, AppOptions* options, std::string
       options->open_manager = true;
     } else if (arg == L"--test-fail-content-writes") {
       options->fail_content_writes = true;
+    } else if (arg == L"--capture-ui") {
+      if (!next_path(&options->capture_ui_dir)) return false;
+    } else if (arg == L"--capture-inline-note") {
+      if (!next_path(&options->capture_inline_note_dir)) return false;
+    } else if (arg == L"--test-editor") {
+      if (!next_path(&options->test_editor_dir)) return false;
+    } else if (arg == L"--capture-menu") {
+      if (!next_path(&options->capture_menu_dir)) return false;
+    } else if (arg == L"--test-inline-note") {
+      if (!next_path(&options->test_inline_note_dir)) return false;
+    } else if (arg == L"--test-win-d") {
+      if (!next_path(&options->test_win_d_dir)) return false;
+    } else if (arg == L"--test-editor-interaction") {
+      if (!next_path(&options->test_editor_interaction_dir)) return false;
     } else if (arg == L"--autostart") {
       // Accepted so the per-user startup entry can launch normally.
     } else if (arg == L"--validate") {
@@ -2354,6 +3969,9 @@ bool ParseCommandLine(int argc, wchar_t** argv, AppOptions* options, std::string
           "  [--worker PATH] [--log PATH] [--log-level LEVEL] [--no-tray]\n"
           "  [--ignore-runtime-state] [--simulate-device-rebuild] [--try-sandbox]\n"
           "  [--open-manager] [--test-fail-content-writes] [--autostart]\n"
+          "  [--capture-ui DIR] [--capture-inline-note DIR] [--test-editor DIR]\n"
+          "  [--capture-menu DIR] [--test-inline-note DIR] [--test-win-d DIR]\n"
+          "  [--test-editor-interaction DIR]\n"
           "  [--exit-after MS] [--diagnostics PATH] [--validate] [--capabilities]\n"
           "  [--version]\n");
       return false;

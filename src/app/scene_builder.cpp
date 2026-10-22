@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "common/strings.h"
+#include "common/time_util.h"
 #include "i18n/localization.h"
 
 namespace dw::app {
@@ -559,6 +560,233 @@ void BuildCalendar(scene::Scene* output, const SceneContext& context, const Fram
 
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Countdown
+
+struct CountdownLayout {
+  double header = 30;
+  double time_top = 0;
+  double time_height = 0;
+  double target_top = 0;
+  double hint_top = 0;
+};
+
+CountdownLayout MakeCountdownLayout(const Frame& frame) {
+  CountdownLayout layout;
+  layout.header = std::clamp(frame.base + 12, 26.0, 36.0);
+  layout.time_top = frame.padding + layout.header + 4;
+  layout.target_top = frame.height - frame.padding - 36;
+  layout.hint_top = frame.height - frame.padding - 18;
+  layout.time_height = std::max(24.0, layout.target_top - layout.time_top - 4);
+  return layout;
+}
+
+std::string CountdownTitle(const config::Widget& widget) {
+  if (!widget.text.empty()) return widget.text;
+  return T(S::kTypeCountdown);
+}
+
+void BuildCountdown(scene::Scene* output, const SceneContext& context, const Frame& frame) {
+  const config::Widget& widget = *context.widget;
+  const CountdownLayout layout = MakeCountdownLayout(frame);
+  AddText(output, frame.padding, frame.padding,
+          std::max(10.0, frame.width - frame.padding * 2), layout.header, CountdownTitle(widget),
+          std::min(frame.base + 1, 18.0), 600, "left", PrimaryText(widget, *context.theme),
+          frame.family, false);
+  if (widget.countdown_target_unix_ms <= 0) {
+    AddText(output, frame.padding, layout.time_top, frame.width - frame.padding * 2,
+            layout.time_height, T(S::kCountdownNotSet), std::clamp(frame.base * 1.4, 18.0, 34.0),
+            600, "center", MutedText(widget, *context.theme), frame.family, false);
+    AddText(output, frame.padding, layout.target_top, frame.width - frame.padding * 2, 20,
+            T(S::kCountdownEditHint), std::min(frame.base - 2, 11.0), 400, "center",
+            MutedText(widget, *context.theme), frame.family);
+    return;
+  }
+  const int64_t remaining = widget.countdown_target_unix_ms - context.now_unix_ms;
+  const std::string big = remaining > 0 ? FormatDurationHms(remaining) : T(S::kCountdownEnded);
+  AddText(output, frame.padding, layout.time_top, frame.width - frame.padding * 2,
+          layout.time_height, big, std::clamp(frame.base * 1.8, 22.0, 46.0), 600, "center",
+          remaining > 0 ? PrimaryText(widget, *context.theme) : MutedText(widget, *context.theme),
+          frame.family, false);
+  const std::string target = FormatLocalDateTimeMs(widget.countdown_target_unix_ms, false);
+  AddText(output, frame.padding, layout.target_top, frame.width - frame.padding * 2, 20,
+          i18n::F(S::kCountdownTarget, target), std::min(frame.base - 2, 11.0), 400, "center",
+          MutedText(widget, *context.theme), frame.family, false);
+  if (remaining <= 0) {
+    AddText(output, frame.padding, layout.hint_top, frame.width - frame.padding * 2, 16,
+            T(S::kCountdownExpiredHint), 9, 400, "center",
+            remaining <= 0 && widget.countdown_reminded_target == widget.countdown_target_unix_ms
+                ? Accent(*context.theme)
+                : MutedText(widget, *context.theme),
+            frame.family, false);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Pomodoro
+
+struct PomodoroLayout {
+  double header = 30;
+  double time_top = 0;
+  double time_height = 0;
+  double rounds_top = 0;
+  double button_top = 0;
+  double button_height = 28;
+  double button_gap = 6;
+  double button_width = 0;
+};
+
+PomodoroLayout MakePomodoroLayout(const Frame& frame) {
+  PomodoroLayout layout;
+  layout.header = std::clamp(frame.base + 12, 26.0, 36.0);
+  layout.button_height = std::clamp(frame.base + 8, 24.0, 30.0);
+  layout.button_top = frame.height - frame.padding - layout.button_height;
+  layout.rounds_top = layout.button_top - 22;
+  layout.time_top = frame.padding + layout.header + 2;
+  layout.time_height = std::max(24.0, layout.rounds_top - layout.time_top - 4);
+  layout.button_width = (frame.width - frame.padding * 2 - layout.button_gap * 2) / 3;
+  return layout;
+}
+
+const char* PomodoroPhaseName(const std::string& phase, i18n::S* id) {
+  if (phase == "short") {
+    *id = S::kPomodoroShort;
+    return "short";
+  }
+  if (phase == "long") {
+    *id = S::kPomodoroLong;
+    return "long";
+  }
+  *id = S::kPomodoroFocus;
+  return "focus";
+}
+
+int64_t PomodoroPhaseDurationMs(const config::Widget& widget, const std::string& phase) {
+  const int minutes = phase == "short" ? widget.pomodoro_short_minutes
+                                       : (phase == "long" ? widget.pomodoro_long_minutes
+                                                          : widget.pomodoro_focus_minutes);
+  return std::max<int64_t>(1, minutes) * 60000;
+}
+
+int64_t PomodoroRemainingMs(const config::Widget& widget, int64_t now) {
+  if (widget.pomodoro_running && widget.pomodoro_deadline_unix_ms > 0) {
+    return std::max<int64_t>(0, widget.pomodoro_deadline_unix_ms - now);
+  }
+  if (widget.pomodoro_remaining_ms > 0) return widget.pomodoro_remaining_ms;
+  return PomodoroPhaseDurationMs(widget, widget.pomodoro_phase);
+}
+
+void BuildPomodoro(scene::Scene* output, const SceneContext& context, const Frame& frame) {
+  const config::Widget& widget = *context.widget;
+  const PomodoroLayout layout = MakePomodoroLayout(frame);
+  i18n::S phase_id = S::kPomodoroFocus;
+  PomodoroPhaseName(widget.pomodoro_phase, &phase_id);
+  AddText(output, frame.padding, frame.padding, frame.width - frame.padding * 2, layout.header,
+          T(phase_id), std::min(frame.base + 1, 18.0), 600, "left",
+          PrimaryText(widget, *context.theme), frame.family, false);
+  const int64_t remaining = PomodoroRemainingMs(widget, context.now_unix_ms);
+  AddText(output, frame.padding, layout.time_top, frame.width - frame.padding * 2,
+          layout.time_height, FormatDurationHms(remaining),
+          std::clamp(frame.base * 1.9, 24.0, 48.0), 600, "center",
+          widget.pomodoro_running ? Accent(*context.theme)
+                                  : PrimaryText(widget, *context.theme),
+          frame.family, false);
+  const int round = widget.pomodoro_completed_rounds + 1;
+  AddText(output, frame.padding, layout.rounds_top, frame.width - frame.padding * 2, 20,
+          i18n::F(S::kPomodoroRounds, std::to_string(round)) + "  ·  " +
+              std::to_string(widget.pomodoro_completed_rounds % std::max(2, widget.pomodoro_rounds_before_long)) +
+              "/" + std::to_string(std::max(2, widget.pomodoro_rounds_before_long)),
+          std::min(frame.base - 2, 11.0), 500, "center", MutedText(widget, *context.theme),
+          frame.family, false);
+  const S labels[] = {widget.pomodoro_running ? S::kPomodoroPause : S::kPomodoroStart,
+                      S::kPomodoroSkip, S::kPomodoroReset};
+  for (int i = 0; i < 3; ++i) {
+    const double left = frame.padding + i * (layout.button_width + layout.button_gap);
+    AddRoundRect(output, left, layout.button_top, layout.button_width, layout.button_height, 6,
+                 ToScene(context.theme->accent, i == 0 ? 0.22 : 0.10));
+    AddText(output, left, layout.button_top, layout.button_width, layout.button_height,
+            T(labels[i]), std::min(frame.base - 2, 11.0), 600, "center",
+            i == 0 ? Accent(*context.theme) : MutedText(widget, *context.theme), frame.family,
+            false);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Quick launch
+
+struct LaunchLayout {
+  double header = 30;
+  int columns = 2;
+  double cell_height = 38;
+  double cell_gap = 6;
+  int visible = 0;
+};
+
+LaunchLayout MakeLaunchLayout(const Frame& frame, size_t count) {
+  LaunchLayout layout;
+  layout.header = std::clamp(frame.base + 12, 26.0, 36.0);
+  layout.columns = frame.width >= 280.0 ? 2 : 1;
+  layout.cell_height = std::clamp(frame.base * 2.4, 30.0, 44.0);
+  const double available = frame.height - frame.padding * 2 - layout.header - 4;
+  const double row_height = layout.cell_height + layout.cell_gap;
+  const int rows = static_cast<int>(std::max(0.0, available - layout.cell_gap) / row_height);
+  layout.visible = std::min(static_cast<int>(count), rows * layout.columns);
+  return layout;
+}
+
+const wchar_t* LaunchGlyph(const std::string& icon) {
+  if (icon == "folder") return L"\uE8B7";
+  if (icon == "file") return L"\uE7C3";
+  if (icon == "web") return L"\uE774";
+  if (icon == "star") return L"\uE734";
+  if (icon == "play") return L"\uE768";
+  return L"\uE71D";
+}
+
+void BuildQuickLaunch(scene::Scene* output, const SceneContext& context, const Frame& frame) {
+  const config::Widget& widget = *context.widget;
+  const LaunchLayout layout = MakeLaunchLayout(frame, widget.launches.size());
+  AddText(output, frame.padding, frame.padding, frame.width - frame.padding * 2, layout.header,
+          T(S::kTypeQuickLaunch), std::min(frame.base + 1, 17.0), 600, "left",
+          PrimaryText(widget, *context.theme), frame.family, false);
+  if (widget.launches.empty()) {
+    AddText(output, frame.padding, frame.padding + layout.header + 4,
+            frame.width - frame.padding * 2,
+            std::max(20.0, frame.height - frame.padding * 2 - layout.header - 4),
+            T(S::kLaunchEmpty), frame.base - 1, 400, "left",
+            MutedText(widget, *context.theme), frame.family);
+    return;
+  }
+  const double available = frame.width - frame.padding * 2;
+  const double cell_width =
+      (available - layout.cell_gap * (layout.columns - 1)) / layout.columns;
+  for (int index = 0; index < layout.visible; ++index) {
+    const int column = index % layout.columns;
+    const int row = index / layout.columns;
+    const double left = frame.padding + column * (cell_width + layout.cell_gap);
+    const double top =
+        frame.padding + layout.header + 4 + row * (layout.cell_height + layout.cell_gap);
+    AddRoundRect(output, left, top, cell_width, layout.cell_height, 7,
+                 ToScene(context.theme->accent, 0.10));
+    const double icon_size = std::min(18.0, layout.cell_height - 12);
+    AddText(output, left + 8, top + (layout.cell_height - icon_size) / 2, icon_size, icon_size,
+            Utf16ToUtf8(std::wstring(LaunchGlyph(
+                widget.launches[static_cast<size_t>(index)].icon))),
+            icon_size * 0.85, 400, "center", Accent(*context.theme), "Segoe MDL2 Assets", false);
+    AddText(output, left + 8 + icon_size + 7, top,
+            std::max(10.0, cell_width - icon_size - 23), layout.cell_height,
+            widget.launches[static_cast<size_t>(index)].name, frame.base - 2, 500, "left",
+            PrimaryText(widget, *context.theme), frame.family, false);
+  }
+  if (static_cast<int>(widget.launches.size()) > layout.visible) {
+    AddText(output, frame.padding, frame.height - frame.padding - 14,
+            frame.width - frame.padding * 2, 14,
+            i18n::F(S::kTodoMore,
+                    std::to_string(widget.launches.size() - layout.visible)),
+            9, 400, "right", MutedText(widget, *context.theme), frame.family, false);
+  }
+}
+
 std::string FormatDataRow(const data::Snapshot* snapshot, data::Key key, bool detailed) {
   const data::Value* value = snapshot ? snapshot->Get(key) : nullptr;
   if (!value || !value->valid) {
@@ -591,6 +819,10 @@ std::string DefaultWidgetName(const config::Widget& widget) {
     case config::WidgetType::kRect: return T(S::kTypeRect);
     case config::WidgetType::kImage: return T(S::kTypeImage);
     case config::WidgetType::kPlugin: return T(S::kTypePlugin);
+    case config::WidgetType::kCountdown: return T(S::kTypeCountdown);
+    case config::WidgetType::kPomodoro: return T(S::kTypePomodoro);
+    case config::WidgetType::kQuickLaunch: return T(S::kTypeQuickLaunch);
+    case config::WidgetType::kTemplate: return T(S::kTypeTemplate);
   }
   return T(S::kTypeUnknown);
 }
@@ -666,8 +898,19 @@ scene::Scene BuildWidgetScene(const SceneContext& context) {
   scene::Scene output;
   output.clear = scene::Color{0, 0, 0, 0};
   if (!context.widget || !context.theme) return output;
+  config::Theme backdrop_theme;
+  SceneContext local = context;
+  if (context.wallpaper_backdrop) {
+    backdrop_theme = *context.theme;
+    // 深蓝黑底色保证壁纸模糊上的文字对比度；比纯黑更接近系统深色面板。
+    // 深蓝黑底色压住壁纸高亮区域，保留约两成模糊纹理，保证正文对比度。
+    backdrop_theme.surface = config::Color{0.030f, 0.052f, 0.082f, 0.78f};
+    backdrop_theme.text = config::Color{0.95f, 0.97f, 1.0f, 1.0f};
+    backdrop_theme.muted = config::Color{0.72f, 0.78f, 0.86f, 1.0f};
+    local.theme = &backdrop_theme;
+  }
   const config::Widget& widget = *context.widget;
-  const config::Theme& theme = *context.theme;
+  const config::Theme& theme = *local.theme;
   const Frame frame = MakeFrame(widget, theme);
   const bool panel = widget.type == config::WidgetType::kRect ? false : widget.panel;
   if (panel) {
@@ -784,13 +1027,27 @@ scene::Scene BuildWidgetScene(const SceneContext& context) {
       break;
     }
     case config::WidgetType::kNote:
-      BuildNote(&output, context, frame);
+      BuildNote(&output, local, frame);
       break;
     case config::WidgetType::kTodo:
-      BuildTodo(&output, context, frame);
+      BuildTodo(&output, local, frame);
       break;
     case config::WidgetType::kCalendar:
-      BuildCalendar(&output, context, frame);
+      BuildCalendar(&output, local, frame);
+      break;
+    case config::WidgetType::kCountdown:
+      BuildCountdown(&output, local, frame);
+      break;
+    case config::WidgetType::kPomodoro:
+      BuildPomodoro(&output, local, frame);
+      break;
+    case config::WidgetType::kQuickLaunch:
+      BuildQuickLaunch(&output, local, frame);
+      break;
+    case config::WidgetType::kTemplate:
+      AddText(&output, frame.padding, frame.height / 2 - 10, frame.width - frame.padding * 2,
+              20, T(S::kTypeTemplate), frame.base, 400, "center",
+              MutedText(widget, theme), frame.family, false);
       break;
   }
   if (!context.content) {
@@ -816,6 +1073,19 @@ int64_t NextWidgetDeadlineMs(const config::Widget& widget, int64_t now_unix_ms) 
     int64_t delay = calendar::MillisecondsUntilNextLocalMidnight(now_unix_ms);
     if (delay < 1000) delay = 1000;
     return delay;
+  }
+  if (widget.type == config::WidgetType::kCountdown) {
+    if (widget.countdown_target_unix_ms > 0 &&
+        widget.countdown_target_unix_ms > now_unix_ms) {
+      const int64_t delay = widget.countdown_target_unix_ms - now_unix_ms;
+      return std::max<int64_t>(200, std::min<int64_t>(1000, delay));
+    }
+    return 0;
+  }
+  if (widget.type == config::WidgetType::kPomodoro) {
+    if (!widget.pomodoro_running || widget.pomodoro_deadline_unix_ms <= 0) return 0;
+    const int64_t delay = widget.pomodoro_deadline_unix_ms - now_unix_ms;
+    return std::max<int64_t>(200, std::min<int64_t>(1000, delay));
   }
   return 0;
 }
@@ -930,6 +1200,42 @@ bool HitTestWidget(const config::Widget& widget, const config::Theme& theme,
           return true;
         }
         task_y += 18;
+      }
+      return false;
+    }
+    case config::WidgetType::kPomodoro: {
+      const PomodoroLayout layout = MakePomodoroLayout(frame);
+      if (y >= layout.button_top && y <= layout.button_top + layout.button_height) {
+        for (int i = 0; i < 3; ++i) {
+          const double left = frame.padding + i * (layout.button_width + layout.button_gap);
+          if (x >= left && x <= left + layout.button_width) {
+            *action = i == 0 ? "pomodoro.toggle"
+                             : (i == 1 ? "pomodoro.skip" : "pomodoro.reset");
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+    case config::WidgetType::kTemplate:
+      return false;
+    case config::WidgetType::kQuickLaunch: {
+      const LaunchLayout layout = MakeLaunchLayout(frame, widget.launches.size());
+      if (widget.launches.empty()) return false;
+      const double available = frame.width - frame.padding * 2;
+      const double cell_width =
+          (available - layout.cell_gap * (layout.columns - 1)) / layout.columns;
+      for (int index = 0; index < layout.visible; ++index) {
+        const int column = index % layout.columns;
+        const int row = index / layout.columns;
+        const double left = frame.padding + column * (cell_width + layout.cell_gap);
+        const double top =
+            frame.padding + layout.header + 4 + row * (layout.cell_height + layout.cell_gap);
+        if (x >= left && x <= left + cell_width && y >= top &&
+            y <= top + layout.cell_height) {
+          *action = "launch:" + widget.launches[static_cast<size_t>(index)].id;
+          return true;
+        }
       }
       return false;
     }

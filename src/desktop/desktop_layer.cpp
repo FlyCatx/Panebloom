@@ -55,13 +55,42 @@ bool DesktopLayer::AttachAll(HWND parent) {
   bool all = true;
   for (HWND child : children_) {
     if (!IsWindow(child)) continue;
-    if (!SetParent(child, parent)) {
+    RECT rect{};
+    GetWindowRect(child, &rect);
+    const int width = rect.right - rect.left;
+    const int height = rect.bottom - rect.top;
+    // SetParent 返回原父窗口；原父为空时返回 NULL 仍可能是成功，因此必须在
+    // 调用前清 last error，并同时检查返回值和 GetLastError。
+    SetLastError(ERROR_SUCCESS);
+    HWND previous = SetParent(child, parent);
+    const DWORD set_parent_error = GetLastError();
+    if (!previous && set_parent_error != ERROR_SUCCESS) {
       all = false;
       LogWarn("desktop.attach_failed",
-              {{"child", Format("%p", child)}, {"error", Win32ErrorText(GetLastError())}});
-    } else {
-      ShowWindow(child, SW_SHOWNOACTIVATE);
+              {{"child", Format("%p", child)},
+               {"hresult", std::to_string(set_parent_error)},
+               {"error", Win32ErrorText(set_parent_error)}});
+      continue;
     }
+    // SetParent 不修改 style；桌面组件必须是 WS_CHILD，且不能保留 WS_POPUP。
+    LONG_PTR style = GetWindowLongPtrW(child, GWL_STYLE);
+    style = (style & ~static_cast<LONG_PTR>(WS_POPUP)) | WS_CHILD;
+    SetWindowLongPtrW(child, GWL_STYLE, style);
+    LONG_PTR ex_style = GetWindowLongPtrW(child, GWL_EXSTYLE);
+    ex_style &= ~static_cast<LONG_PTR>(WS_EX_TOPMOST);
+    SetWindowLongPtrW(child, GWL_EXSTYLE, ex_style);
+    POINT top_left{rect.left, rect.top};
+    MapWindowPoints(HWND_DESKTOP, parent, &top_left, 1);
+    // 跨进程父窗口只做必要的坐标更新，避免 SWP_FRAMECHANGED 触发额外的
+    // Explorer/DWM 同步等待。
+    SetWindowPos(child, nullptr, top_left.x, top_left.y, width, height,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+    ShowWindow(child, SW_SHOWNOACTIVATE);
+    LogInfo("desktop.child.bound",
+            {{"child", Format("%p", child)},
+             {"parent", Format("%p", parent)},
+             {"x", std::to_string(top_left.x)},
+             {"y", std::to_string(top_left.y)}});
   }
   return all;
 }
@@ -93,7 +122,23 @@ bool DesktopLayer::Bind(HWND child) {
 void DesktopLayer::Unbind(HWND child) {
   if (!child) return;
   children_.erase(child);
-  if (IsWindow(child)) SetParent(child, nullptr);
+  if (!IsWindow(child)) return;
+  RECT rect{};
+  GetWindowRect(child, &rect);
+  const int width = rect.right - rect.left;
+  const int height = rect.bottom - rect.top;
+  LONG_PTR style = GetWindowLongPtrW(child, GWL_STYLE);
+  style = (style & ~static_cast<LONG_PTR>(WS_CHILD)) | WS_POPUP;
+  SetWindowLongPtrW(child, GWL_STYLE, style);
+  SetLastError(ERROR_SUCCESS);
+  HWND previous = SetParent(child, nullptr);
+  const DWORD error = GetLastError();
+  if (!previous && error != ERROR_SUCCESS) {
+    LogWarn("desktop.detach_failed", {{"error", Win32ErrorText(error)}});
+    return;
+  }
+  SetWindowPos(child, nullptr, rect.left, rect.top, width, height,
+               SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 void DesktopLayer::UnbindAll() {
@@ -121,9 +166,10 @@ bool DesktopLayer::EnsureBound() {
   std::wstring error;
   HWND new_parent = FindWorkerW(&error);
   if (!new_parent) {
+    // 保留 children 注册和窗口模型，后续定时器可以继续重试；清空注册表会
+    // 让 Explorer 恢复后无法重建。
     last_error_ = error;
     mode_ = L"overlay";
-    UnbindAll();
     return false;
   }
   parent_ = new_parent;

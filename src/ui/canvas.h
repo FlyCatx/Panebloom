@@ -1,0 +1,105 @@
+#pragma once
+
+#include <d2d1.h>
+#include <dwrite.h>
+#include <wrl/client.h>
+
+#include <cstdint>
+#include <map>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "ui/geometry.h"
+#include "ui/tokens.h"
+#include "ui/types.h"
+
+namespace dw::ui {
+
+enum class TextAlign { kLeft, kCenter, kRight };
+enum class TextVAlign { kTop, kCenter, kBottom };
+
+struct TextStyle {
+  std::string family;
+  float size = 14.0f;
+  int weight = 400;
+  TextAlign align = TextAlign::kLeft;
+  TextVAlign valign = TextVAlign::kCenter;
+  bool wrap = false;
+  bool ellipsis = true;
+  float line_spacing = 1.0f;
+};
+
+// 功能：封装 Direct2D/DirectWrite 的基础绘制与缓存。
+// 生命周期：target 和 dwrite 由宿主借用，Canvas 必须短于二者。
+// 线程：只在创建 target 的 UI 线程使用。
+class Canvas {
+ public:
+  Canvas(ID2D1RenderTarget* target, IDWriteFactory* dwrite, const Tokens& tokens);
+  ~Canvas();
+  Canvas(const Canvas&) = delete;
+  Canvas& operator=(const Canvas&) = delete;
+
+  void Clear(const Color& color);
+  void FillRect(const RectF& rect, const Color& color);
+  void FillRoundRect(const RectF& rect, float radius, const Color& color);
+  void FillCircle(float center_x, float center_y, float radius, const Color& color);
+  void StrokeRoundRect(const RectF& rect, float radius, const Color& color, float width);
+  void DrawLine(float x1, float y1, float x2, float y2, const Color& color, float width);
+  void DrawFocusRing(const RectF& rect, float radius, const Color& color, float width = 2.0f);
+
+  // 功能：按矩形裁剪后续绘制；必须与 PopClip 成对调用。
+  void PushClip(const RectF& rect);
+  void PopClip();
+
+  // 功能：按约定贝塞尔圆角形状裁剪窗口内容；用于透明窗角。
+  void PushRoundClip(const RectF& rect, float radius);
+  void PopRoundClip();
+
+  // 功能：绘制单行或多行文本。
+  // 参数：rect 是布局区域；超出区域时按 style.ellipsis 截断。
+  void DrawText(const std::wstring& text, const RectF& rect, const TextStyle& style,
+                const Color& color);
+  void DrawTextUtf8(const std::string& text, const RectF& rect, const TextStyle& style,
+                    const Color& color);
+  D2D1_SIZE_F MeasureText(const std::wstring& text, const TextStyle& style, float max_width);
+
+  // 功能：绘制系统图标字体中的单个字形，供导航和状态使用。
+  void DrawGlyph(wchar_t glyph, const RectF& rect, float size, const Color& color);
+
+  // 功能：绘制勾选、箭头、加减号和窗口按钮符号，全部为几何路径。
+  void DrawCheck(const RectF& rect, const Color& color, float width);
+  void DrawChevron(const RectF& rect, bool point_right, const Color& color, float width);
+  void DrawCloseMark(const RectF& rect, const Color& color, float width);
+  void DrawMinusMark(const RectF& rect, const Color& color, float width);
+  void DrawMaximizeMark(const RectF& rect, const Color& color, float width, bool restore);
+
+  GeometryCache& geometry_cache() { return geometry_cache_; }
+  ID2D1RenderTarget* target() const { return target_; }
+  const Tokens& tokens() const { return tokens_; }
+
+ private:
+  Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> Brush(const Color& color);
+  Microsoft::WRL::ComPtr<IDWriteTextLayout> Layout(const std::wstring& text, const RectF& rect,
+                                                  const TextStyle& style);
+  std::wstring ResolveFamily(const std::wstring& text, const TextStyle& style) const;
+  static uint32_t ColorKey(const Color& color);
+
+  ID2D1RenderTarget* target_ = nullptr;
+  IDWriteFactory* dwrite_ = nullptr;
+  const Tokens& tokens_;
+  GeometryCache geometry_cache_;
+  std::map<uint32_t, Microsoft::WRL::ComPtr<ID2D1SolidColorBrush>> brushes_;
+  std::unordered_map<std::string, Microsoft::WRL::ComPtr<IDWriteTextLayout>> layouts_;
+  Microsoft::WRL::ComPtr<ID2D1Layer> round_layer_;
+  int clip_depth_ = 0;
+  int layer_depth_ = 0;
+};
+
+// 功能：创建常用的文本样式，字号与字重来自 token。
+TextStyle BodyStyle(const Tokens& tokens);
+TextStyle CaptionStyle(const Tokens& tokens);
+TextStyle SectionStyle(const Tokens& tokens);
+TextStyle TitleStyle(const Tokens& tokens);
+
+}  // namespace dw::ui

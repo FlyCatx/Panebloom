@@ -25,7 +25,8 @@ also keeps `build/<preset>/test-work/<Config>/`.
 | `supervisor` | `dw_supervisor_tests` | C/C++ sample plugins, module isolation, wrong ABI/struct size, DllMain crash/hang, render crash, bad scene, flood/backpressure, restart/circuit, worker cleanup |
 | `gfx` | `dw_gfx_tests` | transparent corner, premultiplied alpha, resize/zero size, layered alpha, image alpha, text pixels, controlled device rebuild, 100-cycle surface stress |
 | `input` | `dw_input_tests` | cross-process click/wheel click-through, local hit-region isolation, drag movement |
-| `app` | `dw_app_tests` | static widget presents once, hot reload accepted/rejected transactionally, controlled GPU rebuild, desktop WorkerW binding, `--validate` exit codes |
+| `ui` | `dw_ui_tests` | user bezier geometry and invalid inputs, geometry cache, token curve enforcement, palette contrast, traffic hit layout, MSAA names/roles/states/actions |
+| `app` | `dw_app_tests` | static widget presents once, hot reload accepted/rejected transactionally, controlled GPU rebuild, desktop WorkerW binding, management/editor/page/DPI capture, `--validate` exit codes |
 
 The tests use unique data directories. Input and GUI tests launch real windows
 and a separate `input_probe.exe` process; they require an interactive desktop
@@ -62,14 +63,15 @@ Useful manual runs:
 `--diagnostics` writes window backends, rectangles, visible state, present counts,
 plugin worker state, data values, content revision and the device generation.
 
-For the 0.0.1 UI acceptance, use a copied configuration and an isolated data
-directory (never the repository `config/`), then exercise the management center
-with `--open-manager`. The final evidence is stored under the unique
-`test-runs/<run-id>/` together with the raw logs:
+For UI acceptance, use a copied configuration and an isolated data
+directory (never the repository `config/`), then open the management center.
+The final evidence is stored under the unique `test-runs/<run-id>/` together
+with the raw logs and screenshot directory:
 
-- management center (Chinese and English)
-- note editing with an IME-capable native edit control and save status
-- todo completion and calendar marker update
-- high-DPI property page, calendar, and long note
-- `content/content.json` before/after language switch to prove user content and
-  IDs are unchanged
+- `--capture-ui <dir>`: 24 management page images, 4 editor-shell images and 30
+  responsive 800×560 DIP images at 96/120/144/168/192 DPI;
+- `dw_ui_gallery`: dark/light control-state sheets;
+- live window screenshots for the solid management background, widget wallpaper blur, titlebar, focus and
+  traffic actions;
+- actual keyboard/IME, high-contrast and physical monitor-DPI runs are recorded
+  separately or marked `BLOCKED`.

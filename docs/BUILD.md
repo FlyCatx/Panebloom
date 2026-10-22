@@ -2,10 +2,9 @@
 
 ## Paths
 
-The repository is `...\deepseek-harness\Desktop-widget`. All generated
-artifacts default to the sibling `...\deepseek-harness\Desktop-widget-local`;
-the scripts accept `-ArtifactsRoot` or `-BuildDir` to change that. No script
-hard-codes the current user's path.
+The repository is the current checkout. All generated artifacts default to the
+sibling `Desktop-widget-local`; the scripts accept `-ArtifactsRoot` or
+`-BuildDir` to change that. No script hard-codes the current user's path.
 
 ```text
 Desktop-widget-local/
@@ -47,8 +46,8 @@ Set `$env:CMAKE` or install `cmake` on PATH if it is not under Visual Studio.
 # Test (uses the existing build if -SkipBuild)
 .\scripts\test.ps1 -Configuration Debug -SkipBuild
 
-# Package a clean 0.0.0 release into the local releases record and dist
-.\scripts\package.ps1 -Version 0.0.0 -OutputRoot ..\Desktop-widget-local\dist
+# Package the clean 0.03 release into the local releases record and dist
+.\scripts\package.ps1 -Version 0.03 -OutputRoot ..\Desktop-widget-local\dist
 
 # Preview cleanup (no deletion without -Apply)
 .\scripts\clean.ps1
@@ -58,15 +57,20 @@ Set `$env:CMAKE` or install `cmake` on PATH if it is not under Visual Studio.
 ## Manual CMake
 
 ```powershell
-$cmake = "C:\Program Files\Microsoft Visual Studio\18\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
+$cmake = & "$env:ProgramFiles\Microsoft Visual Studio\18\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
 & $cmake -S . -B ..\Desktop-widget-local\build\dev-debug -G "Visual Studio 18 2026" -A x64 `
   -DDW_STRICT_WARNINGS=ON -DDW_BUILD_TESTS=ON -DDW_BUILD_TEST_PLUGINS=ON
 & $cmake --build ..\Desktop-widget-local\build\dev-debug --config Debug --parallel
 & ctest --test-dir ..\Desktop-widget-local\build\dev-debug -C Debug --output-on-failure
 ```
 
-Install rules whitelist the host, worker, sample plugins, config, schemas,
-docs, editor, SDK header and licenses. Do not zip the build directory.
+Visual Studio 2026 is the verified generator. A different CMake installation is
+selected with `$env:CMAKE` or `Get-CMakePath` in `scripts/common.ps1`.
+
+Install rules whitelist the host, worker, sample plugins, config, `resources/
+design_tokens.json`, schemas, docs, editor, SDK header and licenses. Do not zip
+the build directory. The visual sample tool `dw_ui_gallery` is a development
+target and is not installed into the release package.
 
 ## Runtime library
 
@@ -80,3 +84,11 @@ not require a separately deployed VC++ redistributable. Windows system DLLs
 Visual Studio/MSVC/SDK versions, configuration and log path. `package.ps1`
 requires a clean worktree for a formal release and records the full SHA, dirty
 flag, toolchain, test/acceptance results and SHA-256 of the archive.
+
+## UI evidence
+
+`desktop_widget.exe --capture-ui <dir>` renders the six management pages in
+dark/light and zh/en, the editor shell in dark/light and zh/en, and 800×560 DIP
+responsive pages at 96/120/144/168/192 DPI. These are D2D/WIC outputs from the
+same drawing functions, not static design files. Actual DPI and backdrop
+verification remains a separate runtime result.

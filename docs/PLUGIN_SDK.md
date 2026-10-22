@@ -12,7 +12,7 @@ worker call `LoadLibraryExW`. The worker is placed in a Job object with
 kill-on-close, one active process and a 512 MiB process memory limit.
 
 The worker is a fault-isolation boundary. It is **not** a security sandbox in
-this build; see [LIMITATIONS.md](LIMITATIONS.md).
+this build; compatibility limits are recorded outside the source repository.
 
 ## ABI rules
 

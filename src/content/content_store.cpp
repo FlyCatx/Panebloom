@@ -571,6 +571,25 @@ const TrashEntry* Store::FindTrash(const std::string& id) const {
   return nullptr;
 }
 
+const TrashEntry* Store::FindTrashEntity(const std::string& kind,
+                                         const std::string& entity_id) const {
+  if (entity_id.empty()) return nullptr;
+  for (const auto& entry : trash_) {
+    if (entry.kind != kind) continue;
+    json::Document document;
+    std::string error;
+    if (!json::Document::Parse(entry.payload, json::Limits{}, &document, &error)) continue;
+    const cJSON* root = document.root();
+    if (!root || !cJSON_IsObject(root)) continue;
+    const cJSON* entity = root;
+    if (kind == "list") entity = cJSON_GetObjectItemCaseSensitive(root, "list");
+    if (!entity || !cJSON_IsObject(entity)) continue;
+    const cJSON* id = cJSON_GetObjectItemCaseSensitive(entity, "id");
+    if (cJSON_IsString(id) && id->valuestring && entity_id == id->valuestring) return &entry;
+  }
+  return nullptr;
+}
+
 const TaskList* Store::DefaultList() const {
   return lists_.empty() ? nullptr : &lists_.front();
 }
@@ -845,7 +864,7 @@ std::string Store::MakeTrashTitle(const std::string& kind, const std::string& ti
   return title.empty() ? fallback : title;
 }
 
-Result Store::RestoreTrash(const std::string& trash_id) {
+Result Store::RestoreTrash(const std::string& trash_id, std::string* restored_id) {
   if (!loaded_ || read_only_) return Fail(ResultCode::kInvalid, "content store is read-only");
   const TrashEntry* entry = FindTrash(trash_id);
   if (!entry) return Fail(ResultCode::kNotFound, "trash entry not found");
@@ -862,6 +881,7 @@ Result Store::RestoreTrash(const std::string& trash_id) {
     if (IdExists(note.id)) note.id = NewId("note-");
     note.revision = ++revision_;
     note.updated_at = NowUnixMs();
+    if (restored_id) *restored_id = note.id;
     notes_.push_back(note);
   } else if (kind == "task") {
     Task task;
@@ -881,6 +901,7 @@ Result Store::RestoreTrash(const std::string& trash_id) {
     }
     task.revision = ++revision_;
     task.updated_at = NowUnixMs();
+    if (restored_id) *restored_id = task.id;
     tasks_.push_back(task);
   } else if (kind == "list") {
     const cJSON* list_value = Opt(root, "list");
@@ -893,6 +914,7 @@ Result Store::RestoreTrash(const std::string& trash_id) {
     list.revision = ++revision_;
     list.updated_at = NowUnixMs();
     const std::string list_id = list.id;
+    if (restored_id) *restored_id = list.id;
     lists_.push_back(list);
     if (tasks_value && cJSON_IsArray(tasks_value)) {
       for (const cJSON* item = tasks_value->child; item; item = item->next) {

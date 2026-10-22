@@ -1,3 +1,8 @@
+/*
+ * 功能：把经过校验的声明式场景绘制到 D2D 目标，并缓存画刷、文本和几何。
+ * 主要函数：Draw、Brush、Format、Layout、Image。
+ * 生命周期：target 由 Surface 借用；缓存随目标或设备代次重建。
+ */
 #include "gfx/scene_painter.h"
 
 #include <d2d1helper.h>
@@ -42,7 +47,11 @@ std::wstring FamilyWide(const std::string& family) {
 
 ScenePainter::ScenePainter(RenderDevice& device, ID2D1RenderTarget* target,
                            std::filesystem::path asset_root, float dpi)
-    : device_(device), target_(target), asset_root_(std::move(asset_root)), dpi_(dpi) {}
+    : device_(device),
+      target_(target),
+      asset_root_(std::move(asset_root)),
+      dpi_(dpi),
+      geometry_cache_(device.d2d_factory()) {}
 
 ScenePainter::~ScenePainter() = default;
 
@@ -133,16 +142,23 @@ Microsoft::WRL::ComPtr<ID2D1Bitmap> ScenePainter::Image(const std::string& relat
     if (error) *error = "image path rejected: " + path_error;
     return nullptr;
   }
-  const std::filesystem::path full = asset_root_ / relative;
-  if (!path::IsWithin(asset_root_, full)) {
-    if (error) *error = "image path escapes the asset root";
+  const bool cache_image = StartsWith(relative_path, "wallpaper/");
+  const std::filesystem::path base = cache_image ? device_.cache_root() : asset_root_;
+  if (base.empty()) {
+    if (error) *error = "image root is unavailable";
+    return nullptr;
+  }
+  const std::filesystem::path full = base / relative;
+  if (!path::IsWithin(base, full)) {
+    if (error) *error = "image path escapes its root";
     return nullptr;
   }
   if (!path::PathExists(full)) {
     if (error) *error = "image does not exist: " + relative_path;
     return nullptr;
   }
-  const std::string key = relative_path + "|" + std::to_string(path::FileModifiedTime(full));
+  const std::string key =
+      base.string() + "|" + relative_path + "|" + std::to_string(path::FileModifiedTime(full));
   auto it = images_.find(key);
   if (it != images_.end()) return it->second;
 
@@ -162,9 +178,9 @@ Microsoft::WRL::ComPtr<ID2D1Bitmap> ScenePainter::Image(const std::string& relat
   UINT width = 0;
   UINT height = 0;
   hr = frame->GetSize(&width, &height);
-  if (FAILED(hr) || width == 0 || height == 0 || width > 4096 || height > 4096 ||
-      static_cast<uint64_t>(width) * height > 16ull * 1024ull * 1024ull) {
-    if (error) *error = "image dimensions are outside the 4096x4096 / 16 MP limit";
+  if (FAILED(hr) || width == 0 || height == 0 || width > 8192 || height > 8192 ||
+      static_cast<uint64_t>(width) * height > 64ull * 1024ull * 1024ull) {
+    if (error) *error = "image dimensions are outside the 8192x8192 / 64 MP limit";
     return nullptr;
   }
   Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
@@ -180,6 +196,12 @@ Microsoft::WRL::ComPtr<ID2D1Bitmap> ScenePainter::Image(const std::string& relat
 }
 
 bool ScenePainter::Draw(const scene::Scene& scene_value, std::string* error) {
+  return DrawWithBackground(scene_value, BackgroundDraw(), error);
+}
+
+bool ScenePainter::DrawWithBackground(const scene::Scene& scene_value,
+                                      const BackgroundDraw& background,
+                                      std::string* error) {
   if (!target_) {
     if (error) *error = "painter has no target";
     return false;
@@ -189,7 +211,49 @@ bool ScenePainter::Draw(const scene::Scene& scene_value, std::string* error) {
   target_->SetTransform(D2D1::IdentityMatrix());
   const D2D1_COLOR_F clear = ToD2D(scene_value.clear);
   target_->Clear(&clear);
+  if (background) {
+    std::string background_error;
+    if (!background(target_, &background_error)) {
+      if (error && !background_error.empty()) *error = background_error;
+    }
+    target_->SetTransform(D2D1::IdentityMatrix());
+  }
+  return DrawCommands(scene_value, error);
+}
 
+bool ScenePainter::DrawWithMaskedBackground(const scene::Scene& scene_value,
+                                            const scene::Scene& background, float width,
+                                            float height, float radius, std::string* error) {
+  if (!target_) {
+    if (error) *error = "painter has no target";
+    return false;
+  }
+  target_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+  target_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+  target_->SetTransform(D2D1::IdentityMatrix());
+  const D2D1_COLOR_F clear = ToD2D(scene_value.clear);
+  target_->Clear(&clear);
+  if (width <= 0.0f || height <= 0.0f) return true;
+  const float clamped_radius = std::clamp(radius, 0.0f, std::min(width, height) * 0.5f);
+  auto geometry = geometry_cache_.Get(width, height, clamped_radius);
+  if (!geometry) {
+    if (error) *error = "cannot create background mask geometry";
+    return false;
+  }
+  if (!mask_layer_ && FAILED(target_->CreateLayer(&mask_layer_))) {
+    if (error) *error = "cannot create background mask layer";
+    return false;
+  }
+  const D2D1_LAYER_PARAMETERS parameters = D2D1::LayerParameters(
+      D2D1::InfiniteRect(), geometry.Get(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+  target_->PushLayer(parameters, mask_layer_.Get());
+  const bool background_ok = DrawCommands(background, error);
+  target_->PopLayer();
+  if (!background_ok) return false;
+  return DrawCommands(scene_value, error);
+}
+
+bool ScenePainter::DrawCommands(const scene::Scene& scene_value, std::string* error) {
   for (size_t index = 0; index < scene_value.commands.size(); ++index) {
     const scene::Command& command = scene_value.commands[index];
     switch (command.op) {
@@ -211,7 +275,16 @@ bool ScenePainter::Draw(const scene::Scene& scene_value, std::string* error) {
         const D2D1_RECT_F rect = ToRect(command);
         const float radius = static_cast<float>(std::clamp(
             command.radius, 0.0, std::min(command.width, command.height) / 2.0));
-        target_->FillRoundedRectangle(D2D1::RoundedRect(rect, radius, radius), brush.Get());
+        auto geometry = geometry_cache_.Get(static_cast<float>(command.width),
+                                            static_cast<float>(command.height), radius);
+        if (!geometry) {
+          if (error) *error = "cannot create bezier rounded-rect geometry";
+          return false;
+        }
+        target_->SetTransform(D2D1::Matrix3x2F::Translation(
+            static_cast<float>(command.x), static_cast<float>(command.y)));
+        target_->FillGeometry(geometry.Get(), brush.Get());
+        target_->SetTransform(D2D1::Matrix3x2F::Identity());
         break;
       }
       case scene::Op::kText: {

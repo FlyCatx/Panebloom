@@ -47,12 +47,18 @@ TEST_CASE(SettingsPersistLocaleWeekStartAndFlags) {
   CHECK(settings.week_start == calendar::WeekStart::kMonday);
   CHECK(!settings.autostart);
   CHECK(!settings.open_manager_on_start);
+  CHECK_EQ(settings.ui_theme, std::string("system"));
+  CHECK_EQ(settings.ui_material, std::string("system"));
+  CHECK(settings.ui_accent.empty());
   settings.locale = i18n::Locale::kEnUS;
   settings.week_start = calendar::WeekStart::kSunday;
   settings.open_manager_on_start = true;
   settings.autostart = true;
   settings.edit_shortcut = "Ctrl+Alt+Shift+W";
   settings.welcome_note_created = true;
+  settings.ui_theme = "dark";
+  settings.ui_accent = "#8E5CFF";
+  settings.ui_material = "solid";
   CHECK(settings.Save(&error));
   CHECK(settings.revision > 0);
   config::UserSettings reloaded;
@@ -63,6 +69,30 @@ TEST_CASE(SettingsPersistLocaleWeekStartAndFlags) {
   CHECK(reloaded.autostart);
   CHECK_EQ(reloaded.edit_shortcut, std::string("Ctrl+Alt+Shift+W"));
   CHECK(reloaded.welcome_note_created);
+  CHECK_EQ(reloaded.ui_theme, std::string("dark"));
+  CHECK_EQ(reloaded.ui_accent, std::string("#8E5CFF"));
+  // 旧材质字段只兼容读取；保存时丢弃，不再影响渲染。
+  CHECK_EQ(reloaded.ui_material, std::string("system"));
+  std::string saved;
+  CHECK(path::ReadFileToString(directory / "settings.json", 1024 * 1024, &saved, &error));
+  CHECK(saved.find("ui_material") == std::string::npos);
+}
+
+TEST_CASE(SettingsRejectsInvalidUiAppearanceWithoutLosingOtherFields) {
+  const std::filesystem::path directory = FreshDir("settings-ui-invalid");
+  CHECK(path::WriteFileAtomic(
+      directory / "settings.json",
+      "{\"schema_version\":1,\"revision\":3,\"locale\":\"en-US\","
+      "\"ui_theme\":\"neon\",\"ui_accent\":\"not-a-color\",\"ui_material\":\"liquid\"}",
+      nullptr));
+  config::UserSettings settings;
+  std::string error;
+  CHECK(settings.Load(directory, &error));
+  CHECK_EQ(settings.ui_theme, std::string("system"));
+  CHECK(settings.ui_accent.empty());
+  CHECK_EQ(settings.ui_material, std::string("system"));
+  CHECK(settings.locale == i18n::Locale::kEnUS);
+  CHECK(!settings.load_warning.empty());
 }
 
 TEST_CASE(SettingsFutureVersionIsReadOnly) {

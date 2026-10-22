@@ -26,6 +26,8 @@ class NoteEditor {
             std::function<void(const std::string&)> on_closed, std::string* error);
   void Close();
   void Refresh();
+  // 功能：保存当前未提交草稿；失败时保留编辑态并返回 false。
+  bool CommitPending() { return !dirty_ || Commit(true); }
   bool open() const { return hwnd_ != nullptr; }
   const std::string& note_id() const { return note_id_; }
 

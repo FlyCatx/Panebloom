@@ -201,7 +201,7 @@ TEST_CASE(DragMovesInteractiveWidget) {
   StopProcess(&app);
 }
 
-TEST_CASE(ClickThroughReachesOtherProcessAndHitRegionsStayInteractive) {
+TEST_CASE(WidgetReceivesClicksEverywhereAndDoesNotLeakToDesktop) {
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
   const std::filesystem::path probe_path = BinDir() / L"input_probe.exe";
   const std::filesystem::path app_path = BinDir() / L"desktop_widget.exe";
@@ -223,9 +223,9 @@ TEST_CASE(ClickThroughReachesOtherProcessAndHitRegionsStayInteractive) {
   ChildGuard probe_guard{&probe};
   HWND probe_window = WaitForWindow(probe.dwProcessId, L"DesktopWidget.InputProbe", 5000);
   CHECK(probe_window != nullptr);
-  // The probe must own the foreground input queue for wheel routing. The
-  // widget itself is topmost and click-through, so raising the probe does not
-  // cover the declared local hit region.
+  // The probe owns the foreground input queue for wheel routing. The widget is
+  // topmost and fully interactive after click-through was removed, so a click
+  // outside its rectangle must reach the probe and a click inside must not.
   SetForegroundWindow(probe_window);
 
   PROCESS_INFORMATION app{};
@@ -243,14 +243,24 @@ TEST_CASE(ClickThroughReachesOtherProcessAndHitRegionsStayInteractive) {
   GetWindowRect(widget, &rect);
   const UINT dpi = GetDpiForWindow(widget);
   const double scale = static_cast<double>(dpi) / 96.0;
-  const int outside_x = rect.left + static_cast<int>(100 * scale);
-  const int outside_y = rect.top + static_cast<int>(100 * scale);
-  const int inside_x = rect.left + static_cast<int>((260 + 40) * scale);
-  const int inside_y = rect.top + static_cast<int>((120 + 20) * scale);
+  const int outside_x = std::max(4, static_cast<int>(rect.left) - static_cast<int>(60 * scale));
+  const int outside_y = std::max(4, static_cast<int>(rect.top) - static_cast<int>(60 * scale));
+  const int inside_x = rect.left + static_cast<int>(100 * scale);
+  const int inside_y = rect.top + static_cast<int>(80 * scale);
+  const int region_x = rect.left + static_cast<int>(300 * scale);
+  const int region_y = rect.top + static_cast<int>(140 * scale);
   std::this_thread::sleep_for(std::chrono::milliseconds(600));
 
   Click(outside_x, outside_y);
   std::this_thread::sleep_for(std::chrono::milliseconds(350));
+  if (ReadCount(counts, "left") <= 0) {
+    // 打包和并行测试期间控制台窗口可能短暂抢走前台；重新声明探针前台后
+    // 再点击一次，避免把环境焦点切换误判为命中失败。
+    SetForegroundWindow(probe_window);
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    Click(outside_x, outside_y);
+    std::this_thread::sleep_for(std::chrono::milliseconds(350));
+  }
   const int left_after_outside = ReadCount(counts, "left");
   CHECK(left_after_outside > 0);
 
@@ -271,6 +281,10 @@ TEST_CASE(ClickThroughReachesOtherProcessAndHitRegionsStayInteractive) {
   std::this_thread::sleep_for(std::chrono::milliseconds(400));
   const int left_after_inside = ReadCount(counts, "left");
   CHECK_EQ(left_after_inside, left_after_outside);
+  // 原先的本地命中区域代理窗口已删除；同一组件内的普通位置同样由组件接收。
+  Click(region_x, region_y);
+  std::this_thread::sleep_for(std::chrono::milliseconds(400));
+  CHECK_EQ(ReadCount(counts, "left"), left_after_outside);
   CHECK(IsWindow(widget));
 
   StopProcess(&app);

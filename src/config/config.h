@@ -28,7 +28,32 @@ enum class Anchor {
 enum class LayerMode { kOverlay, kDesktop };
 enum class InputMode { kNone, kDrag, kInteractive, kLocal };
 enum class TextAlign { kLeft, kCenter, kRight };
-enum class WidgetType { kRect, kText, kClock, kImage, kData, kPlugin, kNote, kTodo, kCalendar };
+enum class WidgetType {
+  kRect,
+  kText,
+  kClock,
+  kImage,
+  kData,
+  kPlugin,
+  kNote,
+  kTodo,
+  kCalendar,
+  kCountdown,
+  kPomodoro,
+  kQuickLaunch,
+  kTemplate,
+};
+
+// 功能：快捷启动项的持久化数据。目标、参数与类型分开保存，启动时使用
+// ShellExecuteEx 而不是拼接命令行；icon 是内置符号名，不保存可执行文件图标路径。
+struct LaunchItem {
+  std::string id;
+  std::string name;
+  std::string target;
+  std::string arguments;
+  std::string kind = "file";  // app | file | folder | url
+  std::string icon = "app";   // app | folder | file | web | star | play
+};
 
 struct Color {
   float r = 0;
@@ -62,7 +87,6 @@ struct Widget {
   bool no_activate = true;
   InputMode input = InputMode::kInteractive;
   bool draggable = true;
-  bool click_through = false;
   bool content_readonly = false;
   bool enabled = true;
   double max_fps = 10;
@@ -93,8 +117,29 @@ struct Widget {
   std::string note_id;
   std::string list_id;
   bool hide_done = false;
+  // 倒计时：绝对 UTC 毫秒目标与一次性提醒标记。duration_ms 用于“重新计时”。
+  int64_t countdown_target_unix_ms = 0;
+  int64_t countdown_duration_ms = 0;
+  int64_t countdown_reminded_target = 0;
+  bool countdown_remind = true;
+  // 番茄钟：阶段、UTC 截止时刻、暂停剩余时间和通知标记均持久化。
+  int pomodoro_focus_minutes = 25;
+  int pomodoro_short_minutes = 5;
+  int pomodoro_long_minutes = 15;
+  int pomodoro_rounds_before_long = 4;
+  bool pomodoro_auto_start = false;
+  std::string pomodoro_phase = "focus";  // focus | short | long
+  int pomodoro_completed_rounds = 0;
+  bool pomodoro_running = false;
+  int64_t pomodoro_deadline_unix_ms = 0;
+  int64_t pomodoro_remaining_ms = 0;
+  std::string pomodoro_notified_phase;
+  // 快捷启动项；绘制时只读内存，路径校验与图标解析不进入逐帧路径。
+  std::vector<LaunchItem> launches;
   std::string plugin_id;
   std::string plugin_settings_json = "{}";
+  // 编辑器模板实例：引用用户数据目录中的模板文档，不复制用户内容。
+  std::string template_id;
   std::vector<HitRegion> hit_regions;
 };
 

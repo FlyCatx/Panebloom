@@ -47,7 +47,7 @@
 
 建议正式 SDK 区分：创建、低频 update、事件、尺寸变化、配置变更、场景生成、销毁。无需为了示例函数命名把所有逻辑都塞到 render。
 
-## 4. IPC 起始规范（由 DeepSeek 实现）
+## 4. IPC 起始规范
 
 推荐命名管道，异步/可取消，限制访问账户和句柄继承。初始 wire header 为 24 字节：
 
@@ -99,7 +99,7 @@ overlay 才接受 topmost；desktop 模式遇到冲突值明确拒绝或规范�
 - 图形示例没有资源恢复调度、设备共享、显示器拓扑、文字/图片或绘制命令解释器。
 - 插件示例没有真实 IPC、资源额度或权限沙箱。
 - 配置示例仅示范尺寸字段，不实现正式 schema，也不是完整不可信输入防护器。
-- 示例不代表部署 SDK 已冻结；DeepSeek 必须在扩展接口时明确版本和兼容性测试。
+- 示例不代表部署 SDK 已冻结；扩展接口必须明确版本和兼容性测试。
 
 ## 8. 官方参考
 
@@ -115,7 +115,7 @@ overlay 才接受 topmost；desktop 模式遇到冲突值明确拒绝或规范�
 
 依据核对日期：2026-10-21。Windows Shell 的未公开行为必须补目标 build 实测，不能由这些 API 文档推导为兼容保证。
 
-## 0.0.1 efficiency-desktop services
+## Efficiency-desktop services
 
 - `src/i18n/localization.*`: stable text IDs, compiled zh-CN/en-US resources,
   placeholder formatting, localized month/weekday/date helpers. Protocol keys,
@@ -129,9 +129,18 @@ overlay 才接受 topmost；desktop 模式遇到冲突值明确拒绝或规范�
   has no HWND, file or task-store dependency.
 - `src/config/settings.*`: `settings.json` (locale, week start, startup, hotkey,
   first-run flags), atomic save, future-version read-only, shortcut parser.
-- `src/app/management_window.*`: Win32 management center (ListView, Tab, EDIT,
-  COMBOBOX, BUTTON). It is a view over `ManagementHost`; it never writes files or
-  loads plugins.
+- `src/ui/`: typed tokens from `resources/design_tokens.json`, system
+  theme resolution, the user bezier geometry cache, D2D/DWrite canvas,
+  control state machine, custom window chrome, MSAA provider and the composition
+  window host. It owns device-target resources and text/brush/layout caches.
+- `src/app/management_window.*`:` custom-drawn management center. It is a
+  view over `ManagementHost`; it never writes files or loads plugins. Native
+  top-level EDIT controls carry text/IME and are synchronized with the custom
+  input frames. Property changes only leave through `ManagementHost`.
+- `src/app/editor_shell.*`: component/layout editor shell. It has no
+  project file, save, publish, code editing or drag/drop layout action; disabled
+  tools are labelled as unavailable. It is distinct from `note_editor.*`, which
+  remains the note content editor.
 - `src/app/note_editor.*`: native multiline EDIT editor with debounced autosave,
   IME composition guard, save-state text, retry and close protection.
 - `src/app/input_dialog.*`: small modal form for rename/new list/new todo.

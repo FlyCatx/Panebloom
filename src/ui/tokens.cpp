@@ -1,0 +1,297 @@
+/*
+ * 功能：解析并校验设计 token，提供进程内只加载一次的类型化参数。
+ * 主要函数：Tokens::LoadFromFile、ParseTokens、LoadTokensOnce。
+ * 生命周期：全局 token 只读；单例首次加载失败时使用编译期默认值。
+ */
+#include "ui/tokens.h"
+
+#include <algorithm>
+#include <cmath>
+#include <mutex>
+#include <string>
+
+#include "common/json.h"
+#include "common/path.h"
+#include "cJSON.h"
+
+namespace dw::ui {
+namespace {
+
+bool ReadNumber(const cJSON* object, const char* key, float minimum, float maximum,
+                float* value) {
+  const cJSON* item = cJSON_GetObjectItemCaseSensitive(object, key);
+  if (!item || !cJSON_IsNumber(item) || !std::isfinite(item->valuedouble)) return false;
+  const double number = item->valuedouble;
+  if (number < minimum || number > maximum) return false;
+  *value = static_cast<float>(number);
+  return true;
+}
+
+bool ReadString(const cJSON* object, const char* key, std::string* value) {
+  const cJSON* item = cJSON_GetObjectItemCaseSensitive(object, key);
+  if (!item || !cJSON_IsString(item) || !item->valuestring) return false;
+  *value = item->valuestring;
+  return true;
+}
+
+bool ReadColorObject(const cJSON* object, const char* key, Color* color, std::string* error) {
+  std::string text;
+  if (!ReadString(object, key, &text)) {
+    if (error) *error = std::string("缺少颜色字段 ") + key;
+    return false;
+  }
+  if (!ParseColor(text, color)) {
+    if (error) *error = std::string("颜色格式非法: ") + key;
+    return false;
+  }
+  return true;
+}
+
+bool ReadPalette(const cJSON* object, Palette* palette, std::string* error) {
+  const struct {
+    const char* key;
+    Color Palette::*member;
+  } required[] = {{"window", &Palette::window},       {"card", &Palette::card},
+                  {"control", &Palette::control},     {"hover", &Palette::hover},
+                  {"pressed", &Palette::pressed},     {"text", &Palette::text},
+                  {"secondary", &Palette::secondary}, {"disabled", &Palette::disabled},
+                  {"border", &Palette::border},       {"accent", &Palette::accent},
+                  {"focus", &Palette::focus},         {"error", &Palette::error}};
+  for (const auto& item : required) {
+    if (!ReadColorObject(object, item.key, &(palette->*item.member), error)) return false;
+  }
+  // 可选派生色：缺省时按首版规则推导，不引入第二套散落常量。
+  palette->sidebar = Mix(palette->window, palette->card, 0.35f);
+  palette->card_hover = Mix(palette->card, palette->hover, 0.55f);
+  palette->selected = WithAlpha(palette->accent, 0.16f);
+  palette->divider = WithAlpha(palette->border, 0.45f);
+  palette->shadow = Color{0.0f, 0.0f, 0.0f, 0.28f};
+  palette->white = Color{1.0f, 1.0f, 1.0f, 1.0f};
+  palette->success = Color{0.18f, 0.74f, 0.36f, 1.0f};
+  palette->warning = Color{0.95f, 0.63f, 0.11f, 1.0f};
+  if (cJSON_IsObject(object)) {
+    ReadColorObject(object, "sidebar", &palette->sidebar, nullptr);
+    ReadColorObject(object, "card_hover", &palette->card_hover, nullptr);
+    ReadColorObject(object, "selected", &palette->selected, nullptr);
+    ReadColorObject(object, "divider", &palette->divider, nullptr);
+    ReadColorObject(object, "success", &palette->success, nullptr);
+    ReadColorObject(object, "warning", &palette->warning, nullptr);
+  }
+  return true;
+}
+
+bool ParseDocument(const cJSON* root, Tokens* tokens, std::string* error) {
+  if (!cJSON_IsObject(root)) {
+    if (error) *error = "design_tokens.json 根节点不是对象";
+    return false;
+  }
+  const cJSON* version = cJSON_GetObjectItemCaseSensitive(root, "schema_version");
+  if (!cJSON_IsNumber(version) || version->valuedouble != 1) {
+    if (error) *error = "design_tokens.json schema_version 必须为 1";
+    return false;
+  }
+  const cJSON* curve = cJSON_GetObjectItemCaseSensitive(root, "curve");
+  float handle = 0.0f;
+  float epsilon = 0.0f;
+  if (!cJSON_IsObject(curve) || !ReadNumber(curve, "handle_factor", 0.0f, 2.0f, &handle) ||
+      !ReadNumber(curve, "epsilon_factor", 0.0f, 1.0f, &epsilon)) {
+    if (error) *error = "design_tokens.json 缺少有效的 curve 参数";
+    return false;
+  }
+  // 用户给定的两个系数是视觉契约，不在运行期允许“自动优化”。
+  if (std::fabs(handle - 0.675f) > 1e-7f || std::fabs(epsilon - 0.000155f) > 1e-9f) {
+    if (error) *error = "curve 系数必须为 0.675 与 0.000155";
+    return false;
+  }
+  tokens->curve_handle = handle;
+  tokens->curve_epsilon = epsilon;
+
+  const cJSON* spacing = cJSON_GetObjectItemCaseSensitive(root, "spacing");
+  if (cJSON_IsArray(spacing) && cJSON_GetArraySize(spacing) == 6) {
+    for (int i = 0; i < 6; ++i) {
+      const cJSON* item = cJSON_GetArrayItem(spacing, i);
+      if (!cJSON_IsNumber(item) || item->valuedouble <= 0 || item->valuedouble > 128) {
+        if (error) *error = "spacing 数值非法";
+        return false;
+      }
+      tokens->spacing[i] = static_cast<float>(item->valuedouble);
+    }
+  }
+
+  const cJSON* radii = cJSON_GetObjectItemCaseSensitive(root, "radii");
+  if (cJSON_IsObject(radii)) {
+    ReadNumber(radii, "window", 0.0f, 64.0f, &tokens->radii.window);
+    ReadNumber(radii, "card", 0.0f, 64.0f, &tokens->radii.card);
+    ReadNumber(radii, "control", 0.0f, 64.0f, &tokens->radii.control);
+    ReadNumber(radii, "menu", 0.0f, 64.0f, &tokens->radii.menu);
+  }
+  const cJSON* sizes = cJSON_GetObjectItemCaseSensitive(root, "sizes");
+  if (cJSON_IsObject(sizes)) {
+    ReadNumber(sizes, "titlebar", 24.0f, 96.0f, &tokens->sizes.titlebar);
+    ReadNumber(sizes, "sidebar", 120.0f, 320.0f, &tokens->sizes.sidebar);
+    ReadNumber(sizes, "sidebar_compact", 100.0f, 320.0f, &tokens->sizes.sidebar_compact);
+    ReadNumber(sizes, "control", 20.0f, 64.0f, &tokens->sizes.control);
+    ReadNumber(sizes, "setting_row_min", 32.0f, 120.0f, &tokens->sizes.setting_row_min);
+    ReadNumber(sizes, "traffic_dot", 6.0f, 24.0f, &tokens->sizes.traffic_dot);
+    ReadNumber(sizes, "traffic_center_step", 10.0f, 40.0f, &tokens->sizes.traffic_step);
+    ReadNumber(sizes, "traffic_hit_width", 10.0f, 40.0f, &tokens->sizes.traffic_hit_width);
+    ReadNumber(sizes, "traffic_hit_height", 10.0f, 40.0f, &tokens->sizes.traffic_hit_height);
+  }
+
+  const cJSON* typography = cJSON_GetObjectItemCaseSensitive(root, "typography");
+  if (cJSON_IsObject(typography)) {
+    ReadString(typography, "cjk", &tokens->typography.cjk_family);
+    ReadString(typography, "latin", &tokens->typography.latin_family);
+    const struct {
+      const char* key;
+      TypeStyle* style;
+    } styles[] = {{"body", &tokens->typography.body},
+                  {"caption", &tokens->typography.caption},
+                  {"section", &tokens->typography.section},
+                  {"title", &tokens->typography.title}};
+    for (const auto& item : styles) {
+      const cJSON* style = cJSON_GetObjectItemCaseSensitive(typography, item.key);
+      if (!cJSON_IsObject(style)) continue;
+      float size = item.style->size;
+      float weight = static_cast<float>(item.style->weight);
+      if (ReadNumber(style, "size", 8.0f, 72.0f, &size)) item.style->size = size;
+      if (ReadNumber(style, "weight", 100.0f, 900.0f, &weight)) {
+        item.style->weight = static_cast<int>(std::lround(weight));
+      }
+    }
+  }
+
+  const cJSON* dark = cJSON_GetObjectItemCaseSensitive(root, "dark");
+  const cJSON* light = cJSON_GetObjectItemCaseSensitive(root, "light");
+  if (!cJSON_IsObject(dark) || !cJSON_IsObject(light)) {
+    if (error) *error = "design_tokens.json 缺少 dark/light 调色板";
+    return false;
+  }
+  if (!ReadPalette(dark, &tokens->dark, error) || !ReadPalette(light, &tokens->light, error)) {
+    return false;
+  }
+
+  const cJSON* traffic = cJSON_GetObjectItemCaseSensitive(root, "traffic");
+  if (cJSON_IsObject(traffic)) {
+    ReadColorObject(traffic, "close", &tokens->traffic.close, nullptr);
+    ReadColorObject(traffic, "minimize", &tokens->traffic.minimize, nullptr);
+    ReadColorObject(traffic, "maximize", &tokens->traffic.maximize, nullptr);
+    ReadColorObject(traffic, "inactive", &tokens->traffic.inactive, nullptr);
+  }
+  const cJSON* motion = cJSON_GetObjectItemCaseSensitive(root, "motion_ms");
+  if (cJSON_IsObject(motion)) {
+    float hover = 100.0f;
+    float toggle = 140.0f;
+    if (ReadNumber(motion, "hover", 0.0f, 1000.0f, &hover)) {
+      tokens->motion.hover_ms = static_cast<int>(hover);
+    }
+    if (ReadNumber(motion, "toggle", 0.0f, 1000.0f, &toggle)) {
+      tokens->motion.toggle_ms = static_cast<int>(toggle);
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
+Tokens Tokens::Defaults() {
+  Tokens tokens;
+  tokens.dark.window = Color{30 / 255.0f, 30 / 255.0f, 30 / 255.0f, 1.0f};
+  tokens.dark.card = Color{40 / 255.0f, 40 / 255.0f, 40 / 255.0f, 1.0f};
+  tokens.dark.control = Color{53 / 255.0f, 53 / 255.0f, 53 / 255.0f, 1.0f};
+  tokens.dark.hover = Color{65 / 255.0f, 65 / 255.0f, 65 / 255.0f, 1.0f};
+  tokens.dark.pressed = Color{32 / 255.0f, 32 / 255.0f, 32 / 255.0f, 1.0f};
+  tokens.dark.text = Color{242 / 255.0f, 242 / 255.0f, 242 / 255.0f, 1.0f};
+  tokens.dark.secondary = Color{184 / 255.0f, 184 / 255.0f, 184 / 255.0f, 1.0f};
+  tokens.dark.disabled = Color{128 / 255.0f, 128 / 255.0f, 128 / 255.0f, 1.0f};
+  tokens.dark.border = Color{122 / 255.0f, 122 / 255.0f, 122 / 255.0f, 1.0f};
+  tokens.dark.accent = Color{10 / 255.0f, 132 / 255.0f, 255 / 255.0f, 1.0f};
+  tokens.dark.focus = Color{101 / 255.0f, 181 / 255.0f, 255 / 255.0f, 1.0f};
+  tokens.dark.error = Color{255 / 255.0f, 133 / 255.0f, 133 / 255.0f, 1.0f};
+  tokens.dark.sidebar = Color{35 / 255.0f, 35 / 255.0f, 35 / 255.0f, 1.0f};
+  tokens.dark.card_hover = Color{49 / 255.0f, 49 / 255.0f, 49 / 255.0f, 1.0f};
+  tokens.dark.selected = Color{10 / 255.0f, 132 / 255.0f, 255 / 255.0f, 0.16f};
+  tokens.dark.divider = Color{103 / 255.0f, 103 / 255.0f, 103 / 255.0f, 0.45f};
+  tokens.dark.shadow = Color{0.0f, 0.0f, 0.0f, 0.28f};
+  tokens.dark.white = Color{1.0f, 1.0f, 1.0f, 1.0f};
+  tokens.dark.success = Color{46 / 255.0f, 189 / 255.0f, 92 / 255.0f, 1.0f};
+  tokens.dark.warning = Color{242 / 255.0f, 161 / 255.0f, 28 / 255.0f, 1.0f};
+
+  tokens.light.window = Color{243 / 255.0f, 243 / 255.0f, 245 / 255.0f, 1.0f};
+  tokens.light.card = Color{1.0f, 1.0f, 1.0f, 1.0f};
+  tokens.light.control = Color{233 / 255.0f, 233 / 255.0f, 237 / 255.0f, 1.0f};
+  tokens.light.hover = Color{221 / 255.0f, 222 / 255.0f, 228 / 255.0f, 1.0f};
+  tokens.light.pressed = Color{207 / 255.0f, 209 / 255.0f, 217 / 255.0f, 1.0f};
+  tokens.light.text = Color{32 / 255.0f, 33 / 255.0f, 36 / 255.0f, 1.0f};
+  tokens.light.secondary = Color{89 / 255.0f, 91 / 255.0f, 99 / 255.0f, 1.0f};
+  tokens.light.disabled = Color{119 / 255.0f, 121 / 255.0f, 130 / 255.0f, 1.0f};
+  tokens.light.border = Color{133 / 255.0f, 135 / 255.0f, 145 / 255.0f, 1.0f};
+  tokens.light.accent = Color{0 / 255.0f, 102 / 255.0f, 204 / 255.0f, 1.0f};
+  tokens.light.focus = Color{0 / 255.0f, 95 / 255.0f, 204 / 255.0f, 1.0f};
+  tokens.light.error = Color{180 / 255.0f, 35 / 255.0f, 24 / 255.0f, 1.0f};
+  tokens.light.sidebar = Color{234 / 255.0f, 234 / 255.0f, 239 / 255.0f, 1.0f};
+  tokens.light.card_hover = Color{247 / 255.0f, 247 / 255.0f, 249 / 255.0f, 1.0f};
+  tokens.light.selected = Color{0 / 255.0f, 102 / 255.0f, 204 / 255.0f, 0.13f};
+  tokens.light.divider = Color{133 / 255.0f, 135 / 255.0f, 145 / 255.0f, 0.38f};
+  tokens.light.shadow = Color{0.0f, 0.0f, 0.0f, 0.14f};
+  tokens.light.white = Color{1.0f, 1.0f, 1.0f, 1.0f};
+  tokens.light.success = Color{20 / 255.0f, 130 / 255.0f, 64 / 255.0f, 1.0f};
+  tokens.light.warning = Color{160 / 255.0f, 91 / 255.0f, 0 / 255.0f, 1.0f};
+
+  tokens.traffic.close = Color{1.0f, 95 / 255.0f, 87 / 255.0f, 1.0f};
+  tokens.traffic.minimize = Color{254 / 255.0f, 188 / 255.0f, 46 / 255.0f, 1.0f};
+  tokens.traffic.maximize = Color{40 / 255.0f, 200 / 255.0f, 64 / 255.0f, 1.0f};
+  tokens.traffic.inactive = Color{102 / 255.0f, 102 / 255.0f, 102 / 255.0f, 1.0f};
+  return tokens;
+}
+
+bool Tokens::LoadFromFile(const std::filesystem::path& path, std::string* error) {
+  std::string content;
+  std::string read_error;
+  if (!path::ReadFileToString(path, 1024 * 1024, &content, &read_error)) {
+    if (error) *error = "读取 design_tokens.json 失败: " + read_error;
+    return false;
+  }
+  Tokens parsed = Defaults();
+  if (!ParseTokens(content, &parsed, error)) return false;
+  *this = parsed;
+  return true;
+}
+
+bool ParseTokens(const std::string& json, Tokens* tokens, std::string* error) {
+  if (!tokens) {
+    if (error) *error = "tokens 输出为空";
+    return false;
+  }
+  json::Document document;
+  json::Limits limits;
+  limits.max_bytes = 1024 * 1024;
+  std::string parse_error;
+  if (!json::Document::Parse(json, limits, &document, &parse_error)) {
+    if (error) *error = "design_tokens.json 解析失败: " + parse_error;
+    return false;
+  }
+  Tokens parsed = Tokens::Defaults();
+  if (!ParseDocument(document.root(), &parsed, error)) return false;
+  *tokens = parsed;
+  return true;
+}
+
+const Tokens& LoadTokensOnce(const std::filesystem::path& path, std::string* warning) {
+  static Tokens tokens;
+  static std::once_flag once;
+  static std::string load_warning;
+  std::call_once(once, [&]() {
+    std::string error;
+    tokens = Tokens::Defaults();
+    if (!path.empty() && path::PathExists(path)) {
+      if (!tokens.LoadFromFile(path, &error)) load_warning = error;
+    } else {
+      load_warning = "design_tokens.json 不存在，使用编译期默认值";
+    }
+  });
+  if (warning) *warning = load_warning;
+  return tokens;
+}
+
+}  // namespace dw::ui

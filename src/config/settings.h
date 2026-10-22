@@ -20,6 +20,11 @@ struct UserSettings {
   bool open_manager_on_start = false;
   bool autostart = false;
   std::string edit_shortcut = "Ctrl+Alt+Shift+W";
+  // 界面主题与强调色只影响管理/编辑器窗口，不改变用户组件内容。
+  std::string ui_theme = "system";  // system | dark | light
+  std::string ui_accent;            // 空表示跟随 token/系统；否则 #RRGGBB
+  // 旧版字段只兼容读取，不再写回，也不影响渲染。
+  std::string ui_material = "system";
   bool welcome_note_created = false;
   bool default_layout_seeded = false;
   uint64_t revision = 0;

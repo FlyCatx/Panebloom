@@ -1,7 +1,14 @@
+/*
+ * 功能：读取、校验并原子保存用户偏好，解析快捷键。
+ * 主要函数：UserSettings::Load、UserSettings::Save、ParseShortcut、FormatShortcut。
+ * 生命周期：path 指向显式 --data-dir；文件写入失败不修改旧文件，
+ * 未来 schema 版本保持只读。
+ */
 #include "config/settings.h"
 
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -61,6 +68,10 @@ std::string Serialize(const UserSettings& settings) {
   out += settings.autostart ? "true" : "false";
   out += ",\n  \"edit_shortcut\": \"";
   out += JsonEscape(settings.edit_shortcut);
+  out += "\",\n  \"ui_theme\": \"";
+  out += JsonEscape(settings.ui_theme);
+  out += "\",\n  \"ui_accent\": \"";
+  out += JsonEscape(settings.ui_accent);
   out += "\",\n  \"welcome_note_created\": ";
   out += settings.welcome_note_created ? "true" : "false";
   out += ",\n  \"default_layout_seeded\": ";
@@ -129,6 +140,37 @@ bool UserSettings::Load(const std::filesystem::path& data_dir, std::string* erro
     } else {
       load_warning = "settings.json has an invalid edit shortcut; using Ctrl+Alt+Shift+W";
       edit_shortcut = "Ctrl+Alt+Shift+W";
+    }
+  }
+  if (ReadString(root, "ui_theme", &text)) {
+    if (text == "system" || text == "dark" || text == "light") {
+      ui_theme = text;
+    } else {
+      load_warning = "settings.json has an unknown ui_theme; using system";
+      ui_theme = "system";
+    }
+  }
+  if (ReadString(root, "ui_accent", &text)) {
+    bool valid = text.empty();
+    if (!valid && (text.size() == 7 || text.size() == 9) && text[0] == '#') {
+      valid = true;
+      for (size_t i = 1; i < text.size(); ++i) {
+        if (!std::isxdigit(static_cast<unsigned char>(text[i]))) valid = false;
+      }
+    }
+    if (valid) {
+      ui_accent = text;
+    } else {
+      load_warning = "settings.json has an invalid ui_accent; using theme accent";
+      ui_accent.clear();
+    }
+  }
+  if (ReadString(root, "ui_material", &text)) {
+    if (text == "system" || text == "solid") {
+      ui_material = text;
+    } else {
+      load_warning = "settings.json has an unknown ui_material; using system";
+      ui_material = "system";
     }
   }
   return true;

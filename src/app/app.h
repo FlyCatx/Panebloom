@@ -11,6 +11,9 @@
 #include <string>
 #include <vector>
 
+#include "app/editor_document.h"
+#include "app/editor_shell.h"
+#include "app/inline_note_editor.h"
 #include "app/management_host.h"
 #include "app/management_window.h"
 #include "app/note_editor.h"
@@ -22,6 +25,7 @@
 #include "data/data.h"
 #include "desktop/desktop_layer.h"
 #include "gfx/render_device.h"
+#include "gfx/wallpaper.h"
 #include "i18n/localization.h"
 #include "plugin/supervisor.h"
 #include "window/monitor.h"
@@ -45,6 +49,13 @@ struct AppOptions {
   bool try_sandbox = false;
   bool open_manager = false;
   bool fail_content_writes = false;
+  std::filesystem::path capture_ui_dir;
+  std::filesystem::path capture_inline_note_dir;
+  std::filesystem::path test_editor_dir;
+  std::filesystem::path capture_menu_dir;
+  std::filesystem::path test_inline_note_dir;
+  std::filesystem::path test_win_d_dir;
+  std::filesystem::path test_editor_interaction_dir;
   int exit_after_ms = -1;
   bool validate_only = false;
   bool list_capabilities = false;
@@ -84,8 +95,26 @@ class App : public ManagementHost {
   bool SaveSettings(std::string* error) override;
   bool ApplyHotkey(const std::string& text, std::string* error) override;
   bool SetAutostart(bool enabled, std::string* error) override;
-  void SuspendClickThrough() override;
   void OpenNote(const std::string& note_id, bool read_only) override;
+  bool CreateNoteForWidget(const std::string& widget_id, std::string* error) override;
+  bool RestoreNoteForWidget(const std::string& widget_id, std::string* error) override;
+  bool RelinkNoteForWidget(const std::string& widget_id, const std::string& note_id,
+                           std::string* error) override;
+  bool CreateListForWidget(const std::string& widget_id, std::string* error) override;
+  bool RelinkListForWidget(const std::string& widget_id, const std::string& list_id,
+                           std::string* error) override;
+  void OpenEditorShell() override;
+  // 功能：把编辑器模板部署为桌面实例；模板文档与用户内容分离。
+  bool DeployTemplate(const editor::Document& document, std::string* error);
+  // 功能：编辑器首期闭环的真实验收：保存、重开、编译、部署、渲染和截图。
+  bool RunEditorAcceptance(const std::filesystem::path& directory, std::string* error);
+  // 功能：原位便签保存与 revision 冲突的真实验收；失败保留编辑态。
+  bool RunInlineNoteAcceptance(const std::filesystem::path& directory, std::string* error);
+  // 功能：验证 Win+D 后默认 overlay 工具窗口仍可见、未最小化。
+  bool RunWinDAcceptance(const std::filesystem::path& directory, std::string* error);
+  // 功能：在真实编辑器窗口里执行拖拽/撤销/重做/重开验收。
+  bool RunEditorInteractionAcceptance(const std::filesystem::path& directory,
+                                      std::string* error);
   void OpenDataFolder() override;
   void OpenConfigFolder() override;
   void OpenPluginFolder() override;
@@ -99,6 +128,7 @@ class App : public ManagementHost {
   std::string OsText() const override;
   std::string DataDir() const override;
   std::string ConfigDir() const override;
+  std::string WallpaperStatus() const override;
   void NotifyContentChanged() override;
   void NotifySettingsChanged() override;
 
@@ -111,6 +141,7 @@ class App : public ManagementHost {
   bool InitializeUserState();
   void SeedUserContent();
   bool LoadConfiguration(bool initial);
+  void LoadTemplates();
   bool CreateWindows();
   bool CreateWindowForWidget(const config::Widget& widget);
   void DestroyWindows();
@@ -132,8 +163,12 @@ class App : public ManagementHost {
   void HandleWidgetAction(window::WidgetWindow* window, const std::string& action);
   bool AddTaskForDate(HWND owner, const std::string& date,
                       const std::string& preferred_list_id, std::string* chosen_list_id);
-  bool AddTaskForList(HWND owner, const std::string& list_id);
-  void ShowContextMenu(POINT point);
+  bool AddTaskForList(HWND owner, const std::string& list_id,
+                      const std::string& widget_id = std::string());
+  bool PromptCreateList(HWND owner, std::string* list_id);
+  void ShowTrayMenu(POINT point);
+  void ShowWidgetContextMenu(HWND owner, const std::string& widget_id, POINT point);
+  void OpenManagerForWidget(const std::string& widget_id);
   void ToggleEditMode();
   void SetEditModeInternal(bool enabled);
   void RecheckDesktop();
@@ -144,10 +179,25 @@ class App : public ManagementHost {
   void CopyDiagnosticsToClipboard();
   void UpdateTrayTooltip();
   void RefreshScenes(bool include_clock = false);
+  // 功能：推进倒计时提醒与番茄阶段；只在状态变化时提交配置。
+  void TickTimedWidgets(int64_t now_ms);
+  // 功能：应用组件内按钮动作（番茄钟开始/暂停、跳过、重置）。失败回滚保持旧配置。
+  bool ApplyPomodoroAction(const std::string& widget_id, const std::string& action,
+                           std::string* error);
+  bool ApplyCountdownReset(const std::string& widget_id, std::string* error);
+  bool LaunchShortcut(const std::string& widget_id, const std::string& item_id,
+                      std::string* error);
+  void ShowNotification(const std::wstring& title, const std::wstring& body);
+  int64_t PomodoroDurationMs(const config::Widget& widget, const std::string& phase) const;
   void RefreshCalendarViewsForNewDay();
   void OpenManagerWindow(int page);
-  void ToggleClickThroughSuspension();
-  void RestoreClickThroughIfSuspended();
+  // 功能：在指定便签组件内部开始编辑；缺失内容走回收站/重新关联流程。
+  bool BeginInlineNote(const std::string& widget_id, std::string* error);
+  void CloseInlineNote(bool keep_draft);
+  bool InlineNoteActive() const { return inline_note_editor_ && inline_note_editor_->active(); }
+  // 功能：统一的退出入口，先处理原位便签、管理中心和编辑器草稿。
+  void RequestExit();
+  bool ConfirmDiscardOrSaveDrafts();
   bool RegisterEditHotkey(const std::string& text, std::string* error);
   void ApplyLocaleToUi();
   scene::Scene BuildSceneForWidget(const std::string& id);
@@ -172,11 +222,12 @@ class App : public ManagementHost {
   bool config_valid_ = false;
   bool content_ready_ = false;
   bool hotkey_registered_ = false;
-  bool click_through_suspended_ = false;
   UINT hotkey_modifiers_ = MOD_CONTROL | MOD_ALT | MOD_SHIFT;
   UINT hotkey_virtual_key_ = 'W';
   int exit_code_ = 0;
-  std::string version_ = "0.0.1";
+  std::string version_ = "0.0.4";
+  int64_t last_tick_wall_ms_ = 0;
+  bool fresh_data_ = false;
 
   std::filesystem::path packaged_config_dir_;
   config::AppConfig config_;
@@ -184,6 +235,7 @@ class App : public ManagementHost {
   config::RuntimeState runtime_state_;
   content::Store content_;
   std::map<std::string, uint64_t> runtime_revisions_;
+  std::map<std::string, editor::Document> templates_;
   std::map<std::string, CalendarView> calendar_views_;
   std::map<std::string, std::string> calendar_list_choice_;
   std::map<std::string, bool> window_visible_;
@@ -192,12 +244,17 @@ class App : public ManagementHost {
   std::string today_cache_;
 
   gfx::RenderDevice render_device_;
+  gfx::WallpaperBackdrop wallpaper_;
   desktop::DesktopLayer desktop_layer_;
   std::unique_ptr<plugin::Supervisor> supervisor_;
   std::unique_ptr<data::Service> data_service_;
   std::unique_ptr<config::Watcher> config_watcher_;
   std::unique_ptr<class TrayIcon> tray_;
   std::unique_ptr<ManagementWindow> management_;
+  std::unique_ptr<EditorShell> editor_shell_;
+  std::unique_ptr<InlineNoteEditor> inline_note_editor_;
+  std::map<std::string, InlineNoteDraft> inline_drafts_;
+  // 仅用于没有桌面实例的游离便签；桌面便签默认在原组件内编辑。
   std::unique_ptr<NoteEditor> note_editor_;
   std::vector<std::unique_ptr<window::WidgetWindow>> windows_;
   std::string desktop_mode_ = "overlay";

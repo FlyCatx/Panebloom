@@ -14,9 +14,29 @@ factory and one WIC factory. `CreateSurface` creates either:
   used only for click-through (`none`/`local`) modes.
 
 Each surface owns a `ScenePainter` bound to its target. ScenePainter caches
-solid brushes by 8-bit RGBA key, DirectWrite formats/layouts by text/style/size,
-and WIC-decoded D2D bitmaps by relative path + mtime. Text uses grayscale
-antialiasing so transparent panels do not produce ClearType color fringes.
+solid brushes by 8-bit RGBA key, `ui::GeometryCache` entries by width/height/
+radius, DirectWrite formats/layouts by text/style/size, and WIC-decoded D2D
+bitmaps by relative path + mtime. Both widget scenes and management surfaces use
+the same user bezier path (`0.675` handle, `0.000155` epsilon). Text uses
+grayscale antialiasing so transparent panels do not produce ClearType fringes.
+
+## Management and editor rendering
+
+`ui::Window` owns an optional `Surface` (DirectComposition) or a D2D HWND target
+fallback. The composition path uses `WS_EX_NOREDIRECTIONBITMAP`, requests a DWM
+system backdrop only when Windows 11 + transparency are available, and clips
+content to the 16 DIP bezier window path. On Windows 10 or failed DWM calls the
+management and editor backgrounds are solid; desktop widgets draw a cached wallpaper blur.
+
+Management text fields are owner-toolwindow `EDIT` windows. DirectComposition
+content covers child HWNDs, so child EDITs would be invisible; top-level owned
+EDITs preserve native IME/selection/undo/clipboard while the D2D canvas draws the
+rounded frame. Edits are repositioned on paint, move, DPI and size changes, and
+hidden on minimize/close.
+
+`WM_GETOBJECT` returns an `IAccessible` provider over the current hit map and the
+three traffic controls. It exposes child names, roles, states, screen rectangles,
+focus and default actions. `NotifyWinEvent` is emitted on focus/page changes.
 
 ## Frame policy
 
@@ -87,7 +107,7 @@ backoff and a circuit breaker. `Supervisor::DiagnosticsJson` exposes worker
 PIDs, readiness, failures and instance state.
 
 The worker/Job pair is a fault-isolation boundary, not a security sandbox; see
-[LIMITATIONS.md](LIMITATIONS.md).
+compatibility records outside the source repository.
 
 ## Desktop layer
 

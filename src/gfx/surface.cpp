@@ -1,3 +1,8 @@
+/*
+ * 功能：DirectComposition 与 layered 两种窗口表面的创建、绘制、捕获和呈现。
+ * 主要函数：CreateCompositionSurface、CreateLayeredSurface、DrawCallbackFrame。
+ * 生命周期：Surface 借用 RenderDevice；交换链、D2D 目标和 DComp visual 由本文件释放。
+ */
 #include "gfx/surface.h"
 
 #include <d2d1_1.h>
@@ -174,6 +179,31 @@ class CompositionSurface final : public Surface {
     return true;
   }
 
+  bool RenderCallbackFrame(const DrawCallback& draw, std::string* error) {
+    if (width_ == 0 || height_ == 0 || !context_ || !target_bitmap_) return true;
+    if (!draw) {
+      if (error) *error = "draw callback is empty";
+      return false;
+    }
+    context_->SetTarget(target_bitmap_.Get());
+    context_->SetDpi(dpi_, dpi_);
+    context_->BeginDraw();
+    const bool painted = draw(context_.Get(), error);
+    const HRESULT end = context_->EndDraw();
+    last_hresult_ = static_cast<long>(end);
+    if (FAILED(end)) {
+      last_ok_ = false;
+      if (error) *error = "D2D EndDraw failed: " + HresultText(static_cast<long>(end));
+      return false;
+    }
+    if (!painted) {
+      last_ok_ = false;
+      return false;
+    }
+    ++frames_;
+    return true;
+  }
+
   bool PresentFrame(std::string* error) {
     const HRESULT present = swap_->Present(0, 0);
     last_hresult_ = static_cast<long>(present);
@@ -189,6 +219,71 @@ class CompositionSurface final : public Surface {
 
   bool Draw(const scene::Scene& scene_value, std::string* error) override {
     if (!RenderFrame(scene_value, error)) return false;
+    return PresentFrame(error);
+  }
+
+  bool RenderFrameWithBackground(const DrawCallback& background,
+                                 const scene::Scene& scene_value, std::string* error) {
+    if (width_ == 0 || height_ == 0 || !context_ || !target_bitmap_) return true;
+    context_->SetTarget(target_bitmap_.Get());
+    context_->SetDpi(dpi_, dpi_);
+    context_->BeginDraw();
+    const bool painted = painter_->DrawWithBackground(scene_value, background, error);
+    const HRESULT end = context_->EndDraw();
+    last_hresult_ = static_cast<long>(end);
+    if (FAILED(end)) {
+      last_ok_ = false;
+      if (error) *error = "D2D EndDraw failed: " + HresultText(static_cast<long>(end));
+      return false;
+    }
+    if (!painted) {
+      last_ok_ = false;
+      return false;
+    }
+    ++frames_;
+    return true;
+  }
+
+  bool DrawWithBackground(const DrawCallback& background, const scene::Scene& scene_value,
+                          std::string* error) override {
+    if (!RenderFrameWithBackground(background, scene_value, error)) return false;
+    return PresentFrame(error);
+  }
+
+  bool DrawWithMaskedBackground(const scene::Scene& scene_value,
+                                const scene::Scene& background, float width, float height,
+                                float radius, std::string* error) override {
+    if (width_ == 0 || height_ == 0 || !context_ || !target_bitmap_) return true;
+    context_->SetTarget(target_bitmap_.Get());
+    context_->SetDpi(dpi_, dpi_);
+    context_->BeginDraw();
+    const bool painted =
+        painter_->DrawWithMaskedBackground(scene_value, background, width, height, radius,
+                                           error);
+    const HRESULT end = context_->EndDraw();
+    last_hresult_ = static_cast<long>(end);
+    if (FAILED(end)) {
+      last_ok_ = false;
+      if (error) *error = "D2D EndDraw failed: " + HresultText(static_cast<long>(end));
+      return false;
+    }
+    if (!painted) {
+      last_ok_ = false;
+      return false;
+    }
+    ++frames_;
+    return PresentFrame(error);
+  }
+
+  bool DrawCallbackFrame(const DrawCallback& draw, std::string* error) override {
+    if (!RenderCallbackFrame(draw, error)) return false;
+    return PresentFrame(error);
+  }
+
+  bool DrawCallbackAndCapture(const DrawCallback& draw, std::vector<uint8_t>* pixels,
+                              UINT* width, UINT* height, std::string* error) override {
+    if (!RenderCallbackFrame(draw, error)) return false;
+    if (!CaptureBackBuffer(pixels, width, height, error)) return false;
     return PresentFrame(error);
   }
 
@@ -363,7 +458,43 @@ class LayeredSurface final : public Surface {
   }
 
   bool Draw(const scene::Scene& scene_value, std::string* error) override {
+    return DrawCallbackFrame(
+        [this, &scene_value](ID2D1RenderTarget*, std::string* draw_error) {
+          return painter_->Draw(scene_value, draw_error);
+        },
+        error);
+  }
+
+  bool DrawWithBackground(const DrawCallback& background, const scene::Scene& scene_value,
+                          std::string* error) override {
+    return DrawCallbackFrame(
+        [this, &scene_value, &background](ID2D1RenderTarget* target,
+                                          std::string* draw_error) {
+          (void)target;
+          return painter_->DrawWithBackground(scene_value, background, draw_error);
+        },
+        error);
+  }
+
+  bool DrawWithMaskedBackground(const scene::Scene& scene_value,
+                                const scene::Scene& background, float width, float height,
+                                float radius, std::string* error) override {
+    return DrawCallbackFrame(
+        [this, &scene_value, &background, width, height,
+         radius](ID2D1RenderTarget* target, std::string* draw_error) {
+          (void)target;
+          return painter_->DrawWithMaskedBackground(scene_value, background, width, height,
+                                                    radius, draw_error);
+        },
+        error);
+  }
+
+  bool DrawCallbackFrame(const DrawCallback& draw, std::string* error) override {
     if (width_ == 0 || height_ == 0 || !render_target_ || !dc_) return true;
+    if (!draw) {
+      if (error) *error = "draw callback is empty";
+      return false;
+    }
     RECT rect{0, 0, static_cast<LONG>(width_), static_cast<LONG>(height_)};
     HRESULT hr = render_target_->BindDC(dc_, &rect);
     if (FAILED(hr)) {
@@ -373,7 +504,7 @@ class LayeredSurface final : public Surface {
     }
     render_target_->SetDpi(dpi_, dpi_);
     render_target_->BeginDraw();
-    const bool painted = painter_->Draw(scene_value, error);
+    const bool painted = draw(render_target_.Get(), error);
     const HRESULT end = render_target_->EndDraw();
     last_hresult_ = static_cast<long>(end);
     if (FAILED(end)) {
@@ -385,6 +516,10 @@ class LayeredSurface final : public Surface {
       last_ok_ = false;
       return false;
     }
+    return PresentLayered(error);
+  }
+
+  bool PresentLayered(std::string* error) {
     RECT window_rect{};
     GetWindowRect(hwnd_, &window_rect);
     POINT destination{window_rect.left, window_rect.top};

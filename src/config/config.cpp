@@ -121,6 +121,14 @@ bool ParseWidgetType(const std::string& name, WidgetType* type) {
     *type = WidgetType::kTodo;
   } else if (name == "calendar") {
     *type = WidgetType::kCalendar;
+  } else if (name == "countdown") {
+    *type = WidgetType::kCountdown;
+  } else if (name == "pomodoro") {
+    *type = WidgetType::kPomodoro;
+  } else if (name == "quick-launch" || name == "quick_launch") {
+    *type = WidgetType::kQuickLaunch;
+  } else if (name == "template") {
+    *type = WidgetType::kTemplate;
   } else {
     return false;
   }
@@ -138,6 +146,10 @@ const char* WidgetTypeName(WidgetType type) {
     case WidgetType::kNote: return "note";
     case WidgetType::kTodo: return "todo";
     case WidgetType::kCalendar: return "calendar";
+    case WidgetType::kCountdown: return "countdown";
+    case WidgetType::kPomodoro: return "pomodoro";
+    case WidgetType::kQuickLaunch: return "quick-launch";
+    case WidgetType::kTemplate: return "template";
   }
   return "text";
 }
@@ -606,6 +618,241 @@ bool ReadSettings(const cJSON* widget, const cJSON* settings, Widget* out,
     if (get_bool("panel", &panel)) out->panel = panel;
     double radius = out->panel_radius;
     if (get_number("radius", &radius) && radius >= 0 && radius <= 128) out->panel_radius = radius;
+  } else if (out->type == WidgetType::kCountdown) {
+    reject_unknown({"title", "target", "duration_ms", "remind", "reminded_target",
+                    "font_family", "font_size", "font_weight", "align", "color",
+                    "opacity", "radius", "panel", "padding"});
+    std::string title;
+    if (get_string("title", &title)) {
+      if (title.size() > 128) {
+        errors->push_back(MakeError("widget.json", settings_path + ".title",
+                                    "at most 128 bytes", std::to_string(title.size()),
+                                    "title too long"));
+      } else {
+        out->text = title;
+      }
+    }
+    double target = 0;
+    if (get_number("target", &target)) {
+      if (!std::isfinite(target) || target < 0 || target > 4102444800000.0) {
+        errors->push_back(MakeError("widget.json", settings_path + ".target",
+                                    "0..4102444800000 UTC ms", FormatDouble(target),
+                                    "countdown target out of range"));
+      } else {
+        out->countdown_target_unix_ms = static_cast<int64_t>(target);
+      }
+    }
+    double duration = 0;
+    if (get_number("duration_ms", &duration) && std::isfinite(duration) && duration >= 0 &&
+        duration <= 315360000000.0) {
+      out->countdown_duration_ms = static_cast<int64_t>(duration);
+    } else if (Opt(settings, "duration_ms")) {
+      errors->push_back(MakeError("widget.json", settings_path + ".duration_ms",
+                                  "0..315360000000", FormatDouble(duration),
+                                  "countdown duration out of range"));
+    }
+    get_bool("remind", &out->countdown_remind);
+    double reminded = 0;
+    if (get_number("reminded_target", &reminded) && std::isfinite(reminded) &&
+        reminded >= 0 && reminded <= 4102444800000.0) {
+      out->countdown_reminded_target = static_cast<int64_t>(reminded);
+    } else if (Opt(settings, "reminded_target")) {
+      errors->push_back(MakeError("widget.json", settings_path + ".reminded_target",
+                                  "UTC ms", FormatDouble(reminded),
+                                  "reminder marker out of range"));
+    }
+    get_string("font_family", &out->font_family);
+    double font_size = out->font_size;
+    if (get_number("font_size", &font_size) && font_size >= 6 && font_size <= 256) {
+      out->font_size = font_size;
+    }
+    std::string color;
+    if (get_string("color", &color) && !color.empty()) out->color = color;
+    bool panel = out->panel;
+    if (get_bool("panel", &panel)) out->panel = panel;
+    double radius = out->panel_radius;
+    if (get_number("radius", &radius) && radius >= 0 && radius <= 128) out->panel_radius = radius;
+  } else if (out->type == WidgetType::kPomodoro) {
+    reject_unknown({"focus_minutes", "short_minutes", "long_minutes", "rounds_before_long",
+                    "auto_start", "phase", "completed_rounds", "running", "deadline",
+                    "remaining_ms", "notified_phase", "font_family", "font_size",
+                    "font_weight", "align", "color", "opacity", "radius", "panel",
+                    "padding"});
+    const auto read_minutes = [&](const char* key, int* target, int minimum, int maximum) {
+      double value = *target;
+      if (!get_number(key, &value)) return;
+      if (!std::isfinite(value) || value < minimum || value > maximum ||
+          std::floor(value) != value) {
+        errors->push_back(MakeError("widget.json", settings_path + "." + key,
+                                    Format("%d..%d whole minutes", minimum, maximum).c_str(),
+                                    FormatDouble(value), "timer duration out of range"));
+      } else {
+        *target = static_cast<int>(value);
+      }
+    };
+    read_minutes("focus_minutes", &out->pomodoro_focus_minutes, 1, 240);
+    read_minutes("short_minutes", &out->pomodoro_short_minutes, 1, 120);
+    read_minutes("long_minutes", &out->pomodoro_long_minutes, 1, 240);
+    read_minutes("rounds_before_long", &out->pomodoro_rounds_before_long, 2, 12);
+    get_bool("auto_start", &out->pomodoro_auto_start);
+    std::string phase;
+    if (get_string("phase", &phase) && !phase.empty()) {
+      if (phase != "focus" && phase != "short" && phase != "long") {
+        errors->push_back(MakeError("widget.json", settings_path + ".phase",
+                                    "focus|short|long", phase, "invalid pomodoro phase"));
+      } else {
+        out->pomodoro_phase = phase;
+      }
+    }
+    double completed = 0;
+    if (get_number("completed_rounds", &completed) && std::isfinite(completed) &&
+        completed >= 0 && completed <= 1000000 && std::floor(completed) == completed) {
+      out->pomodoro_completed_rounds = static_cast<int>(completed);
+    } else if (Opt(settings, "completed_rounds")) {
+      errors->push_back(MakeError("widget.json", settings_path + ".completed_rounds",
+                                  "0..1000000", FormatDouble(completed),
+                                  "completed rounds out of range"));
+    }
+    get_bool("running", &out->pomodoro_running);
+    double deadline = 0;
+    if (get_number("deadline", &deadline) && std::isfinite(deadline) && deadline >= 0 &&
+        deadline <= 4102444800000.0) {
+      out->pomodoro_deadline_unix_ms = static_cast<int64_t>(deadline);
+    } else if (Opt(settings, "deadline")) {
+      errors->push_back(MakeError("widget.json", settings_path + ".deadline", "UTC ms",
+                                  FormatDouble(deadline), "deadline out of range"));
+    }
+    double remaining = 0;
+    if (get_number("remaining_ms", &remaining) && std::isfinite(remaining) && remaining >= 0 &&
+        remaining <= 604800000.0) {
+      out->pomodoro_remaining_ms = static_cast<int64_t>(remaining);
+    } else if (Opt(settings, "remaining_ms")) {
+      errors->push_back(MakeError("widget.json", settings_path + ".remaining_ms",
+                                  "0..604800000", FormatDouble(remaining),
+                                  "pomodoro remaining time out of range"));
+    }
+    std::string notified;
+    if (get_string("notified_phase", &notified) && notified.size() > 64) {
+      errors->push_back(MakeError("widget.json", settings_path + ".notified_phase",
+                                  "at most 64 bytes", std::to_string(notified.size()),
+                                  "notification marker too long"));
+    } else {
+      out->pomodoro_notified_phase = notified;
+    }
+    get_string("font_family", &out->font_family);
+    double font_size = out->font_size;
+    if (get_number("font_size", &font_size) && font_size >= 6 && font_size <= 256) {
+      out->font_size = font_size;
+    }
+    std::string color;
+    if (get_string("color", &color) && !color.empty()) out->color = color;
+    bool panel = out->panel;
+    if (get_bool("panel", &panel)) out->panel = panel;
+    double radius = out->panel_radius;
+    if (get_number("radius", &radius) && radius >= 0 && radius <= 128) out->panel_radius = radius;
+  } else if (out->type == WidgetType::kTemplate) {
+    reject_unknown({"panel", "radius", "padding"});
+    bool panel = out->panel;
+    if (get_bool("panel", &panel)) out->panel = panel;
+    double radius = out->panel_radius;
+    if (get_number("radius", &radius) && radius >= 0 && radius <= 128) out->panel_radius = radius;
+    double padding = out->padding;
+    if (get_number("padding", &padding) && padding >= 0 && padding <= 64) out->padding = padding;
+  } else if (out->type == WidgetType::kQuickLaunch) {
+    reject_unknown({"items", "font_family", "font_size", "font_weight", "align", "color",
+                    "opacity", "radius", "panel", "padding"});
+    const cJSON* items = settings ? Opt(settings, "items") : nullptr;
+    if (items) {
+      if (!cJSON_IsArray(items)) {
+        errors->push_back(MakeError("widget.json", settings_path + ".items", "array",
+                                    json::TypeName(items), "quick launch items must be an array"));
+      } else {
+        const int count = cJSON_GetArraySize(items);
+        if (count > 18) {
+          errors->push_back(MakeError("widget.json", settings_path + ".items", "0..18 items",
+                                      std::to_string(count), "too many launch items"));
+        }
+        std::set<std::string> ids;
+        for (const cJSON* item = items->child; item; item = item->next) {
+          if (!cJSON_IsObject(item)) {
+            errors->push_back(MakeError("widget.json", settings_path + ".items", "object",
+                                        json::TypeName(item), "launch item must be an object"));
+            continue;
+          }
+          LaunchItem launch;
+          std::string value;
+          if (!ReadOptionalString(item, "id", settings_path + ".items", &value, &error) ||
+              !CheckId(value)) {
+            errors->push_back(MakeError("widget.json", settings_path + ".items.id",
+                                        "stable item id", value, "invalid launch item id"));
+            continue;
+          }
+          launch.id = value;
+          if (!ids.insert(launch.id).second) {
+            errors->push_back(MakeError("widget.json", settings_path + ".items.id", "unique id",
+                                        launch.id, "duplicate launch item id"));
+            continue;
+          }
+          if (!ReadOptionalString(item, "name", settings_path + ".items", &launch.name, &error) ||
+              launch.name.empty() || launch.name.size() > 128 || !IsValidUtf8(launch.name)) {
+            errors->push_back(MakeError("widget.json", settings_path + ".items.name",
+                                        "1..128 UTF-8 bytes", launch.name,
+                                        "invalid launch item name"));
+          }
+          if (!ReadOptionalString(item, "target", settings_path + ".items", &launch.target,
+                                  &error) ||
+              launch.target.empty() || launch.target.size() > 2048) {
+            errors->push_back(MakeError("widget.json", settings_path + ".items.target",
+                                        "1..2048 bytes", launch.target,
+                                        "invalid launch target"));
+          }
+          if (!ReadOptionalString(item, "args", settings_path + ".items", &launch.arguments,
+                                  &error) ||
+              launch.arguments.size() > 1024) {
+            errors->push_back(MakeError("widget.json", settings_path + ".items.args",
+                                        "at most 1024 bytes", "", "launch arguments too long"));
+          }
+          if (!ReadOptionalString(item, "kind", settings_path + ".items", &launch.kind,
+                                  &error) ||
+              (launch.kind != "app" && launch.kind != "file" && launch.kind != "folder" &&
+               launch.kind != "url")) {
+            errors->push_back(MakeError("widget.json", settings_path + ".items.kind",
+                                        "app|file|folder|url", launch.kind,
+                                        "invalid launch item kind"));
+          }
+          if (launch.kind == "url") {
+            const std::string lowered = ToLowerAscii(launch.target);
+            if (!StartsWith(lowered, "https://") && !StartsWith(lowered, "http://")) {
+              errors->push_back(MakeError("widget.json", settings_path + ".items.target",
+                                          "http(s) URL", launch.target,
+                                          "unsupported URL scheme"));
+            }
+          }
+          if (!ReadOptionalString(item, "icon", settings_path + ".items", &launch.icon,
+                                  &error)) {
+            launch.icon = "app";
+          }
+          if (launch.icon != "app" && launch.icon != "folder" && launch.icon != "file" &&
+              launch.icon != "web" && launch.icon != "star" && launch.icon != "play") {
+            errors->push_back(MakeError("widget.json", settings_path + ".items.icon",
+                                        "app|folder|file|web|star|play", launch.icon,
+                                        "invalid launch icon"));
+          }
+          out->launches.push_back(std::move(launch));
+        }
+      }
+    }
+    get_string("font_family", &out->font_family);
+    double font_size = out->font_size;
+    if (get_number("font_size", &font_size) && font_size >= 6 && font_size <= 256) {
+      out->font_size = font_size;
+    }
+    std::string color;
+    if (get_string("color", &color) && !color.empty()) out->color = color;
+    bool panel = out->panel;
+    if (get_bool("panel", &panel)) out->panel = panel;
+    double radius = out->panel_radius;
+    if (get_number("radius", &radius) && radius >= 0 && radius <= 128) out->panel_radius = radius;
   } else if (out->type == WidgetType::kPlugin) {
     // Plugin settings are opaque and validated by the plugin's own schema.
     reject_unknown({"plugin_id", "settings"});
@@ -648,8 +895,9 @@ bool ReadWidget(const cJSON* root, const std::string& path, const std::string& f
   }
   if (!ParseWidgetType(out->type_name, &out->type)) {
     errors->push_back(MakeError(file, path + ".type",
-                                "rect|text|clock|image|data|plugin", out->type_name,
-                                "unknown widget type"));
+                                "rect|text|clock|image|data|plugin|note|todo|calendar|"
+                                "countdown|pomodoro|quick-launch|template",
+                                out->type_name, "unknown widget type"));
     return false;
   }
   if (!json::GetString(root, "id", path, &out->id, &error)) {
@@ -659,6 +907,17 @@ bool ReadWidget(const cJSON* root, const std::string& path, const std::string& f
   if (!CheckId(out->id)) {
     errors->push_back(MakeError(file, path + ".id", "[A-Za-z0-9._-]{1,64}", out->id,
                                 "invalid widget id"));
+  }
+  std::string template_id;
+  if (!ReadOptionalString(root, "template_id", path, &template_id, &error)) {
+    errors->push_back(MakeError(file, path + ".template_id", "string", "", error));
+  } else if (!template_id.empty()) {
+    if (!CheckId(template_id)) {
+      errors->push_back(MakeError(file, path + ".template_id", "[A-Za-z0-9._-]{1,64}",
+                                  template_id, "invalid template id"));
+    } else {
+      out->template_id = template_id;
+    }
   }
   std::string display_name;
   if (!ReadOptionalString(root, "display_name", path, &display_name, &error)) {
@@ -675,7 +934,10 @@ bool ReadWidget(const cJSON* root, const std::string& path, const std::string& f
       out->display_name = display_name;
     }
   }
-  if (!ReadOptionalBool(root, "click_through", path, &out->click_through, &error)) {
+  // 旧版的整组件点击穿透字段仍可读取以兼容既有配置，但不再影响输入命中，
+  // 也不会写回新配置。字段值本身不校验语义，只要求类型正确。
+  bool ignored_click_through = false;
+  if (!ReadOptionalBool(root, "click_through", path, &ignored_click_through, &error)) {
     errors->push_back(MakeError(file, path + ".click_through", "boolean", "", error));
   }
   if (!ReadOptionalBool(root, "content_readonly", path, &out->content_readonly, &error)) {
@@ -1124,6 +1386,10 @@ std::string SerializeWidget(const Widget& widget, std::string* error) {
     AppendKey(&out, "display_name");
     out += "\"" + JsonEscape(widget.display_name) + "\",\n      ";
   }
+  if (!widget.template_id.empty()) {
+    AppendKey(&out, "template_id");
+    out += "\"" + JsonEscape(widget.template_id) + "\",\n      ";
+  }
   AppendKey(&out, "monitor");
   out += "\"" + JsonEscape(widget.monitor) + "\",\n      ";
   AppendKey(&out, "anchor");
@@ -1144,8 +1410,7 @@ std::string SerializeWidget(const Widget& widget, std::string* error) {
   out += "\"" + std::string(InputModeName(widget.input)) + "\",\n      ";
   AppendKey(&out, "draggable");
   out += BoolText(widget.draggable) + ",\n      ";
-  AppendKey(&out, "click_through");
-  out += BoolText(widget.click_through) + ",\n      ";
+
   AppendKey(&out, "content_readonly");
   out += BoolText(widget.content_readonly) + ",\n      ";
   AppendKey(&out, "enabled");
@@ -1276,6 +1541,69 @@ std::string SerializeWidget(const Widget& widget, std::string* error) {
       add_color();
       break;
     case WidgetType::kCalendar:
+      add_font();
+      add_color();
+      break;
+    case WidgetType::kTemplate:
+      add_color();
+      break;
+    case WidgetType::kCountdown:
+      if (!widget.text.empty()) AppendStringSetting(&out, "title", widget.text, &first);
+      if (widget.countdown_target_unix_ms > 0) {
+        AppendNumberSetting(&out, "target",
+                            static_cast<double>(widget.countdown_target_unix_ms), &first);
+      }
+      if (widget.countdown_duration_ms > 0) {
+        AppendNumberSetting(&out, "duration_ms",
+                            static_cast<double>(widget.countdown_duration_ms), &first);
+      }
+      if (!widget.countdown_remind) AppendBoolSetting(&out, "remind", false, &first);
+      if (widget.countdown_reminded_target > 0) {
+        AppendNumberSetting(&out, "reminded_target",
+                            static_cast<double>(widget.countdown_reminded_target), &first);
+      }
+      add_font();
+      add_color();
+      break;
+    case WidgetType::kPomodoro:
+      AppendNumberSetting(&out, "focus_minutes", widget.pomodoro_focus_minutes, &first);
+      AppendNumberSetting(&out, "short_minutes", widget.pomodoro_short_minutes, &first);
+      AppendNumberSetting(&out, "long_minutes", widget.pomodoro_long_minutes, &first);
+      AppendNumberSetting(&out, "rounds_before_long", widget.pomodoro_rounds_before_long,
+                          &first);
+      if (widget.pomodoro_auto_start) AppendBoolSetting(&out, "auto_start", true, &first);
+      AppendStringSetting(&out, "phase", widget.pomodoro_phase, &first);
+      AppendNumberSetting(&out, "completed_rounds", widget.pomodoro_completed_rounds, &first);
+      if (widget.pomodoro_running) AppendBoolSetting(&out, "running", true, &first);
+      if (widget.pomodoro_deadline_unix_ms > 0) {
+        AppendNumberSetting(&out, "deadline",
+                            static_cast<double>(widget.pomodoro_deadline_unix_ms), &first);
+      }
+      if (widget.pomodoro_remaining_ms > 0) {
+        AppendNumberSetting(&out, "remaining_ms",
+                            static_cast<double>(widget.pomodoro_remaining_ms), &first);
+      }
+      if (!widget.pomodoro_notified_phase.empty()) {
+        AppendStringSetting(&out, "notified_phase", widget.pomodoro_notified_phase, &first);
+      }
+      add_font();
+      add_color();
+      break;
+    case WidgetType::kQuickLaunch:
+      if (!widget.launches.empty()) {
+        if (!first) out += ",";
+        first = false;
+        out += "\n        \"items\": [";
+        for (size_t i = 0; i < widget.launches.size(); ++i) {
+          if (i) out += ",";
+          const LaunchItem& item = widget.launches[i];
+          out += "\n          {\"id\": \"" + JsonEscape(item.id) + "\", \"name\": \"" +
+                 JsonEscape(item.name) + "\", \"target\": \"" + JsonEscape(item.target) +
+                 "\", \"args\": \"" + JsonEscape(item.arguments) + "\", \"kind\": \"" +
+                 JsonEscape(item.kind) + "\", \"icon\": \"" + JsonEscape(item.icon) + "\"}";
+        }
+        out += "\n        ]";
+      }
       add_font();
       add_color();
       break;

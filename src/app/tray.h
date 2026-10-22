@@ -16,7 +16,6 @@ enum class TrayCommand {
   kResetPlugins,
   kOpenConfig,
   kCopyDiagnostics,
-  kToggleClickThrough,
   kShowAll,
   kHideAll,
   kFindOffscreen,
@@ -34,9 +33,13 @@ class TrayIcon {
   bool Create(HWND owner, std::function<void(TrayCommand)> callback, std::string* error);
   void Destroy();
   void ShowMenu(POINT screen_point);
+  void SetContextMenuHandler(std::function<void(POINT)> handler) {
+    context_menu_ = std::move(handler);
+  }
   void UpdateTooltip(const std::wstring& tooltip);
+  // 功能：通过托盘气泡提示一次事件；托盘不可用时直接返回 false。
+  bool ShowNotification(const std::wstring& title, const std::wstring& body);
   void SetEditMode(bool enabled) { edit_mode_ = enabled; }
-  void SetClickThroughSuspended(bool suspended) { click_through_suspended_ = suspended; }
 
  private:
   static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam);
@@ -46,9 +49,9 @@ class TrayIcon {
   HICON icon_ = nullptr;
   bool added_ = false;
   std::function<void(TrayCommand)> callback_;
+  std::function<void(POINT)> context_menu_;
   std::wstring tooltip_ = L"Desktop Widget";
   bool edit_mode_ = false;
-  bool click_through_suspended_ = false;
 };
 
 }  // namespace dw::app

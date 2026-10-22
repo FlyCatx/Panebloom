@@ -94,6 +94,10 @@ class Store {
   const TaskList* FindList(const std::string& id) const;
   const Task* FindTask(const std::string& id) const;
   const TrashEntry* FindTrash(const std::string& id) const;
+  // 功能：按实体 kind（note/task/list）和原 ID 查找回收站记录，用于区分
+  // “已删除可恢复”和“永久缺失”。payload 损坏时返回 nullptr。
+  const TrashEntry* FindTrashEntity(const std::string& kind,
+                                    const std::string& entity_id) const;
 
   const TaskList* DefaultList() const;
   std::string DefaultListId() const;
@@ -116,7 +120,7 @@ class Store {
   Result MoveTask(const std::string& id, int direction);
   Result DeleteTask(const std::string& id);
 
-  Result RestoreTrash(const std::string& trash_id);
+  Result RestoreTrash(const std::string& trash_id, std::string* restored_id = nullptr);
   Result PurgeTrash(const std::string& trash_id);
   Result PurgeTrash();
   Result RetrySave();

@@ -1,5 +1,5 @@
 param(
-    [string]$Version = '0.0.1',
+    [string]$Version = '0.03',
     [string]$ArtifactsRoot = '',
     [string]$OutputRoot = '',
     [switch]$AllowDirty,
@@ -20,6 +20,11 @@ if ($git.dirty -and -not $AllowDirty) {
     throw 'the worktree is dirty; a formal release requires a clean commit (use -AllowDirty for a dev candidate)'
 }
 $effectiveVersion = if ($git.dirty) { "$Version-dirty" } else { $Version }
+# 发行模板不能携带开发机的便签/清单 ID；新数据目录应绑定本次新建的欢迎内容。
+$templateWidgets = Get-Content -LiteralPath (Join-Path $RepoRoot 'config\widget.json') -Raw
+if ($templateWidgets -match '"note_id"\s*:' -or $templateWidgets -match '"list_id"\s*:') {
+    throw 'config/widget.json must not contain developer note_id/list_id references'
+}
 $runId = New-RunId
 $releaseName = "$effectiveVersion-$($git.short)-$runId"
 $buildDir = Join-Path $ArtifactsRoot "build\release-candidate\$runId"
@@ -82,22 +87,32 @@ foreach ($required in @('desktop_widget.exe', 'plugin_worker.exe', 'config\widge
         throw "staging whitelist is missing $required"
     }
 }
+$stagedWidgets = Get-Content -LiteralPath (Join-Path $stage 'config\widget.json') -Raw
+if ($stagedWidgets -match '"note_id"\s*:' -or $stagedWidgets -match '"list_id"\s*:') {
+    throw 'staged config/widget.json contains a developer note_id/list_id reference'
+}
 
 # 4. Staging acceptance from an independent working directory and data root.
-$stagingData = Ensure-Directory (Join-Path $runtimeRoot 'staging-data')
+# Run acceptance against a copy so the staged template is never rewritten.
+$stagingDataDir = "$runtimeRoot\staging-data"
+$stagingConfig = "$runtimeRoot\staging-config"
+Ensure-Directory $stagingDataDir | Out-Null
+Ensure-Directory $stagingConfig | Out-Null
+Copy-Item -LiteralPath (Join-Path $stage 'config\theme.json') -Destination $stagingConfig -Force
+Copy-Item -LiteralPath (Join-Path $stage 'config\widget.json') -Destination $stagingConfig -Force
 $validateCode = Invoke-External -FilePath (Join-Path $stage 'desktop_widget.exe') -Arguments @(
-    '--validate', '--config', (Join-Path $stage 'config'), '--schemas', (Join-Path $stage 'schemas'),
-    '--data-dir', $stagingData
+    '--validate', '--config', $stagingConfig, '--schemas', (Join-Path $stage 'schemas'),
+    '--data-dir', $stagingDataDir
 ) -WorkingDirectory $runtimeRoot -LogPath (Join-Path $releaseDir 'staging-validate.log') -AllowFailure
 if ($validateCode -ne 0) { throw "staging --validate failed with exit code $validateCode" }
 
-$stagingDiagnostics = Join-Path $stagingData 'staging-diagnostics.json'
+$stagingDiagnostics = Join-Path $stagingDataDir 'staging-diagnostics.json'
 $stagingProcess = Start-Process -FilePath (Join-Path $stage 'desktop_widget.exe') -ArgumentList @(
-    '--config', (Join-Path $stage 'config'),
+    '--config', $stagingConfig,
     '--schemas', (Join-Path $stage 'schemas'),
     '--plugins', (Join-Path $stage 'plugins'),
     '--worker', (Join-Path $stage 'plugin_worker.exe'),
-    '--data-dir', $stagingData,
+    '--data-dir', $stagingDataDir,
     '--no-tray',
     '--exit-after', '6000',
     '--diagnostics', $stagingDiagnostics
@@ -109,13 +124,19 @@ if (-not $stagingProcess.WaitForExit(30000)) {
 if ($stagingProcess.ExitCode -ne 0) {
     throw "staging smoke test exited with $($stagingProcess.ExitCode)"
 }
-$stagingLog = Join-Path $stagingData 'logs\desktop_widget.log'
+$stagingLog = Join-Path $stagingDataDir 'logs\desktop_widget.log'
 if (-not (Test-Path -LiteralPath $stagingLog)) { throw 'staging smoke test produced no log' }
 $stagingLogText = Get-Content -LiteralPath $stagingLog -Raw
 if ($stagingLogText -notmatch 'plugin.worker.ready' -and $stagingLogText -notmatch 'plugin.worker.started') {
     Write-PackageLog 'WARNING: staging smoke log has no plugin worker startup line.'
 }
 Copy-Item -LiteralPath $stagingLog -Destination (Join-Path $releaseDir 'staging-smoke.log') -Force
+
+# 冒烟运行使用配置副本，但仍在打包前再次确认 staging 模板未被写回。
+$stagedWidgets = Get-Content -LiteralPath (Join-Path $stage 'config\widget.json') -Raw
+if ($stagedWidgets -match '"note_id"\s*:' -or $stagedWidgets -match '"list_id"\s*:') {
+    throw 'staging smoke modified config/widget.json with developer content ids'
+}
 
 # 5. Zip only the staging directory, then smoke-test the unpacked archive.
 $zip = Join-Path $releaseDir "DesktopWidget-$effectiveVersion-win64.zip"
@@ -124,15 +145,37 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
     $stage, $zip, [System.IO.Compression.CompressionLevel]::Optimal, $true)
 $zipHash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
 
+# 直接读取 ZIP 中的模板，确认归档不是被运行写回的版本。
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
+try {
+    $entry = $archive.Entries | Where-Object {
+        $_.FullName -match 'config[\\/]widget\.json$'
+    } | Select-Object -First 1
+    if (-not $entry) { throw 'archive is missing config/widget.json' }
+    $reader = New-Object System.IO.StreamReader($entry.Open())
+    try { $zipWidgets = $reader.ReadToEnd() } finally { $reader.Dispose() }
+} finally {
+    $archive.Dispose()
+}
+if ($zipWidgets -match '"note_id"\s*:' -or $zipWidgets -match '"list_id"\s*:') {
+    throw 'archive config/widget.json contains a developer note_id/list_id reference'
+}
+
 $unpackedRoot = Ensure-Directory (Join-Path $runtimeRoot 'unpacked')
 [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $unpackedRoot)
 $unpacked = Join-Path $unpackedRoot "DesktopWidget-$effectiveVersion"
 if (-not (Test-Path -LiteralPath (Join-Path $unpacked 'desktop_widget.exe'))) {
     throw 'unpacked archive does not contain desktop_widget.exe'
 }
-$unpackedData = Ensure-Directory (Join-Path $runtimeRoot 'unpacked-data')
+$unpackedData = "$runtimeRoot\unpacked-data"
+$unpackedConfig = "$runtimeRoot\unpacked-config"
+Ensure-Directory $unpackedData | Out-Null
+Ensure-Directory $unpackedConfig | Out-Null
+Copy-Item -LiteralPath (Join-Path $unpacked 'config\theme.json') -Destination $unpackedConfig -Force
+Copy-Item -LiteralPath (Join-Path $unpacked 'config\widget.json') -Destination $unpackedConfig -Force
 $unpackedProcess = Start-Process -FilePath (Join-Path $unpacked 'desktop_widget.exe') -ArgumentList @(
-    '--config', (Join-Path $unpacked 'config'),
+    '--config', $unpackedConfig,
     '--schemas', (Join-Path $unpacked 'schemas'),
     '--plugins', (Join-Path $unpacked 'plugins'),
     '--worker', (Join-Path $unpacked 'plugin_worker.exe'),
@@ -227,11 +270,21 @@ the executable contains the default widgets and theme; ``plugins`` contains the
 sample native plugin packages. The host never loads a community plugin DLL in
 process: ``plugin_worker.exe`` does.
 
+## Behavior notes
+
+- Desktop widgets draw a Gaussian-blurred copy of the system wallpaper with a
+  translucent deep blue-black scrim; the management center and editor shell stay
+  solid. No Mica, acrylic, private DWM API or live desktop capture is used.
+- Countdown, Pomodoro and quick-launch widgets are included. Property edits use
+  per-widget drafts with cancel/apply/save.
+- Plugin isolation is a process/Job fault boundary, not a security sandbox.
+
 ## Known limitations
 
-See ``docs/LIMITATIONS.md``. This build is a 0.0.1 development release; Windows 11
-24H2 and real driver-removal acceptance are BLOCKED on the build machine
-(Windows 10 22H2 build 19045).
+Windows 10 22H2 build 19045 is the primary test machine. Windows 11 24H2,
+Windows 10 1809, real GPU driver removal, screen-reader speech and IME candidate
+window acceptance were not executed on this machine and remain BLOCKED. See the
+release record and external acceptance evidence for details.
 "@
 $notes | Set-Content -LiteralPath (Join-Path $releaseDir 'release-notes.md') -Encoding UTF8
 
@@ -250,6 +303,21 @@ if (-not [string]::IsNullOrWhiteSpace($OutputRoot)) {
     Copy-Item -LiteralPath (Join-Path $releaseDir 'SHA256SUMS.txt') -Destination $distRoot -Force
     Copy-Item -LiteralPath (Join-Path $releaseDir 'metadata.json') -Destination $distRoot -Force
     Copy-Item -LiteralPath (Join-Path $releaseDir 'release-notes.md') -Destination $distRoot -Force
+    $packageInfo = @"
+Desktop Widget $effectiveVersion
+===============================
+
+Commit: $($git.full)
+Build: Release x64, MSVC $($toolchain.msvc), Windows SDK $($toolchain.windows_sdk)
+Tests: PASS (exit $testCode)
+Staging acceptance: PASS (validate 0, smoke 0)
+Unpacked archive smoke: PASS
+ZIP: DesktopWidget-$effectiveVersion-win64.zip
+ZIP SHA-256: $zipHash
+Release record: $releaseDir
+Acceptance evidence: $($ArtifactsRoot)\evidence\$runId
+"@
+    $packageInfo | Set-Content -LiteralPath (Join-Path $distRoot 'PACKAGE_INFO.txt') -Encoding UTF8
     Write-PackageLog "Dist: $distFolder"
     Write-PackageLog "Dist ZIP: $(Join-Path $distRoot (Split-Path $zip -Leaf))"
 }

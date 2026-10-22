@@ -19,7 +19,8 @@
         "required": ["id", "type", "size"],
         "properties": {
           "id": { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,64}$" },
-          "type": { "type": "string", "enum": ["rect", "text", "clock", "image", "data", "plugin", "note", "todo", "calendar"] },
+          "type": { "type": "string", "enum": ["rect", "text", "clock", "image", "data", "plugin", "note", "todo", "calendar", "countdown", "pomodoro", "quick-launch", "template"] },
+          "template_id": { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,64}$" },
           "display_name": { "type": "string", "maxLength": 128 },
           "monitor": { "type": "string", "minLength": 1, "maxLength": 128 },
           "anchor": {

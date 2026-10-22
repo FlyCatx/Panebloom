@@ -1,8 +1,10 @@
 #pragma once
 
 #include <windows.h>
+#include <d2d1.h>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -15,9 +17,32 @@ class RenderDevice;
 
 class Surface {
  public:
+  using DrawCallback = std::function<bool(ID2D1RenderTarget*, std::string*)>;
+
   virtual ~Surface() = default;
   virtual bool Resize(UINT width_px, UINT height_px, float dpi, std::string* error) = 0;
   virtual bool Draw(const scene::Scene& scene_value, std::string* error) = 0;
+  // 功能：在同一帧先绘制背景回调，再绘制场景；用于壁纸模糊背景。
+  virtual bool DrawWithBackground(const DrawCallback& background,
+                                  const scene::Scene& scene_value,
+                                  std::string* error) = 0;
+  // 功能：在圆角几何遮罩内绘制背景场景，再绘制前景场景；用于桌面组件的
+  // 模糊壁纸和蒙层，保证透明角不出现矩形溢出。
+  virtual bool DrawWithMaskedBackground(const scene::Scene& scene_value,
+                                        const scene::Scene& background, float width,
+                                        float height, float radius,
+                                        std::string* error) = 0;
+
+  // 功能：在交换链或 DIB 上执行自定义 D2D 绘制，供非场景界面复用同一后端。
+  // 线程：只在拥有窗口的 UI 线程调用；回调不得保留 target 引用。
+  virtual bool DrawCallbackFrame(const DrawCallback& draw, std::string* error) = 0;
+
+  // 功能：绘制一帧并读取 BGRA 像素，用于验收截图；成功后推进显示。
+  virtual bool DrawCallbackAndCapture(const DrawCallback& draw, std::vector<uint8_t>* pixels,
+                                      UINT* width, UINT* height, std::string* error) {
+    if (!DrawCallbackFrame(draw, error)) return false;
+    return CaptureBgra(pixels, width, height, error);
+  }
   virtual bool DrawAndCapture(const scene::Scene& scene_value, std::vector<uint8_t>* pixels,
                               UINT* width, UINT* height, std::string* error) {
     if (!Draw(scene_value, error)) return false;

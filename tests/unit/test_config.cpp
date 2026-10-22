@@ -26,7 +26,10 @@ TEST_CASE(ConfigLoadsRepositoryExample) {
   CHECK(config.FindWidget("sysmon")->type == config::WidgetType::kData);
   CHECK_EQ(config.FindWidget("sysmon")->data_layout, std::string("detailed"));
   CHECK(config.FindWidget("note-welcome")->enabled);
-  CHECK_NEAR(config.theme.surface.a, 0.850980, 0.0001);
+  // 发行模板不能携带开发机的便签/清单 ID，否则新数据目录会显示内容缺失。
+  CHECK(config.FindWidget("note-welcome")->note_id.empty());
+  CHECK(config.FindWidget("todo-main")->list_id.empty());
+  CHECK_NEAR(config.theme.surface.a, 1.0, 0.0001);
 }
 
 TEST_CASE(ConfigRejectsDuplicateAndUnknownFields) {

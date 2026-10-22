@@ -1,6 +1,7 @@
 #include "window/widget_window.h"
 
 #include <d2d1.h>
+#include <d2d1_1.h>
 #include <windowsx.h>
 
 #include <algorithm>
@@ -10,12 +11,13 @@
 #include "app/scene_builder.h"
 #include "common/log.h"
 #include "common/strings.h"
+#include "gfx/wallpaper.h"
+#include "ui/geometry.h"
 
 namespace dw::window {
 namespace {
 
 constexpr wchar_t kWindowClass[] = L"DesktopWidget.WidgetWindow";
-constexpr wchar_t kProxyClass[] = L"DesktopWidget.InputProxy";
 constexpr UINT kRenderTimerId = 1;
 constexpr UINT kRenderMessage = WM_APP + 41;
 
@@ -43,16 +45,6 @@ void WidgetWindow::RegisterWindowClasses() {
     widget_class.hbrBackground = nullptr;
     widget_class.lpszClassName = kWindowClass;
     RegisterClassExW(&widget_class);
-
-    WNDCLASSEXW proxy_class{};
-    proxy_class.cbSize = sizeof(proxy_class);
-    proxy_class.style = 0;
-    proxy_class.lpfnWndProc = ProxyProc;
-    proxy_class.hInstance = GetModuleHandleW(nullptr);
-    proxy_class.hCursor = LoadCursorW(nullptr, IDC_HAND);
-    proxy_class.hbrBackground = nullptr;
-    proxy_class.lpszClassName = kProxyClass;
-    RegisterClassExW(&proxy_class);
   });
 }
 
@@ -72,17 +64,11 @@ bool WidgetWindow::Create(gfx::RenderDevice* device, const config::Widget& widge
   dpi_ = std::max<UINT>(48, dpi);
   width_px_ = static_cast<UINT>(std::max<LONG>(1, rect.right - rect.left));
   height_px_ = static_cast<UINT>(std::max<LONG>(1, rect.bottom - rect.top));
-  const bool composition = widget_.input == config::InputMode::kDrag ||
-                           widget_.input == config::InputMode::kInteractive;
-  click_through_ = widget_.click_through || !composition;
-  DWORD ex_style = WS_EX_TOOLWINDOW;
-  if (composition) {
-    ex_style |= WS_EX_NOREDIRECTIONBITMAP;
-    if (click_through_) ex_style |= WS_EX_TRANSPARENT;
-  } else {
-    ex_style |= WS_EX_LAYERED | WS_EX_TRANSPARENT;
-    click_through_ = true;
-  }
+  // 便签使用 layered 预乘 alpha 后端，使原位输入子宿主能稳定合成在内容之上；
+  // 其余组件使用 DirectComposition。两种后端都支持圆角 alpha 和形状命中。
+  // 整组件点击穿透已取消，圆角之外的形状命中由 WM_NCHITTEST 处理。
+  layered_backend_ = false;
+  DWORD ex_style = WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP;
   if (widget_.no_activate && !edit_mode_) ex_style |= WS_EX_NOACTIVATE;
   hwnd_ = CreateWindowExW(ex_style, kWindowClass, L"", WS_POPUP, rect.left, rect.top,
                           static_cast<int>(width_px_), static_cast<int>(height_px_), nullptr,
@@ -96,17 +82,15 @@ bool WidgetWindow::Create(gfx::RenderDevice* device, const config::Widget& widge
     hwnd_ = nullptr;
     return false;
   }
-  if (widget_.input == config::InputMode::kLocal) CreateInputProxies();
   ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
   if (widget_.topmost && widget_.layer == config::LayerMode::kOverlay) {
     SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
   }
-  UpdateInputProxies();
   RequestRender(0);
   LogInfo("window.created",
           {{"widget", widget_.id},
-           {"backend", composition ? "directcomposition" : "layered"},
+           {"backend", layered_backend_ ? "layered" : "directcomposition"},
            {"width", std::to_string(width_px_)},
            {"height", std::to_string(height_px_)},
            {"dpi", std::to_string(dpi_)}});
@@ -114,9 +98,7 @@ bool WidgetWindow::Create(gfx::RenderDevice* device, const config::Widget& widge
 }
 
 bool WidgetWindow::CreateSurface(std::string* error) {
-  const bool composition = widget_.input == config::InputMode::kDrag ||
-                           widget_.input == config::InputMode::kInteractive;
-  return device_->CreateSurface(hwnd_, composition, width_px_, height_px_,
+  return device_->CreateSurface(hwnd_, !layered_backend_, width_px_, height_px_,
                                 static_cast<float>(dpi_), &surface_, error);
 }
 
@@ -130,13 +112,31 @@ void WidgetWindow::Destroy() {
   destroying_ = true;
   if (hwnd_) {
     KillTimer(hwnd_, kRenderTimerId);
-    DestroyInputProxies();
   }
   surface_.reset();
   if (hwnd_) {
     DestroyWindow(hwnd_);
     hwnd_ = nullptr;
   }
+}
+
+void WidgetWindow::SetInlineHost(HWND host) {
+  inline_host_ = host;
+  LayoutInlineHost();
+}
+
+void WidgetWindow::LayoutInlineHost() {
+  if (!hwnd_ || !IsWindow(inline_host_)) return;
+  RECT rect{};
+  if (!GetWindowRect(hwnd_, &rect)) return;
+  const int width = std::max(1, static_cast<int>(rect.right - rect.left));
+  const int height = std::max(1, static_cast<int>(rect.bottom - rect.top));
+  const bool topmost = (GetWindowLongPtrW(hwnd_, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+  SetWindowPos(inline_host_, topmost ? HWND_TOPMOST : HWND_TOP, rect.left, rect.top, width,
+               height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+  SendMessageW(inline_host_, WM_SIZE, SIZE_RESTORED, MAKELPARAM(width, height));
+  SendMessageW(inline_host_, WM_APP + 42, 0, 0);
+  InvalidateRect(inline_host_, nullptr, TRUE);
 }
 
 void WidgetWindow::SetRect(const RECT& rect, UINT dpi, bool render) {
@@ -161,7 +161,6 @@ void WidgetWindow::SetRect(const RECT& rect, UINT dpi, bool render) {
       if (callbacks_.on_surface_error) callbacks_.on_surface_error(this, surface_->last_hresult());
     }
   }
-  UpdateInputProxies();
   if (render) RequestRender(0);
 }
 
@@ -169,10 +168,6 @@ void WidgetWindow::SetTopmost(bool topmost) {
   if (!hwnd_ || desktop_attached_) return;
   SetWindowPos(hwnd_, topmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-  for (HWND proxy : proxies_) {
-    SetWindowPos(proxy, topmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
-                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-  }
 }
 
 bool WidgetWindow::AttachToDesktop(HWND parent) {
@@ -182,10 +177,8 @@ bool WidgetWindow::AttachToDesktop(HWND parent) {
   if (!SetParent(hwnd_, parent)) return false;
   desktop_attached_ = true;
   desktop_parent_ = parent;
-  for (HWND proxy : proxies_) SetParent(proxy, parent);
   SetWindowPos(hwnd_, HWND_BOTTOM, 0, 0, 0, 0,
                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-  UpdateInputProxies();
   LogInfo("window.desktop.attached", {{"widget", widget_.id}});
   return true;
 }
@@ -193,7 +186,6 @@ bool WidgetWindow::AttachToDesktop(HWND parent) {
 void WidgetWindow::DetachFromDesktop() {
   if (!hwnd_ || !desktop_attached_) return;
   SetParent(hwnd_, nullptr);
-  for (HWND proxy : proxies_) SetParent(proxy, nullptr);
   desktop_attached_ = false;
   desktop_parent_ = nullptr;
   if (widget_.topmost) SetTopmost(true);
@@ -226,31 +218,14 @@ void WidgetWindow::SetSceneProvider(std::function<scene::Scene()> provider) {
 
 void WidgetWindow::ApplyWidget(const config::Widget& widget, const config::Theme& theme) {
   if (!hwnd_) return;
-  const bool had_regions = !widget_.hit_regions.empty();
   widget_ = widget;
   theme_ = theme;
-  const bool composition = widget_.input == config::InputMode::kDrag ||
-                           widget_.input == config::InputMode::kInteractive;
-  SetClickThrough(widget_.click_through || !composition);
-  if (had_regions != widget_.hit_regions.empty() ||
-      widget_.hit_regions.size() != proxies_.size()) {
-    if (widget_.input == config::InputMode::kLocal) {
-      CreateInputProxies();
-    } else {
-      DestroyInputProxies();
-    }
-  } else {
-    UpdateInputProxies();
-  }
   RequestRender(0);
 }
 
 void WidgetWindow::SetVisible(bool visible) {
   if (!hwnd_) return;
   ShowWindow(hwnd_, visible ? SW_SHOWNOACTIVATE : SW_HIDE);
-  for (HWND proxy : proxies_) {
-    ShowWindow(proxy, visible ? SW_SHOWNOACTIVATE : SW_HIDE);
-  }
   if (visible) RequestRender(0);
 }
 
@@ -323,8 +298,43 @@ void WidgetWindow::RenderNow() {
       handle.color = accent;
       built.commands.push_back(handle);
     }
+    // 壁纸模糊先在贝塞尔圆角几何遮罩内绘制，再绘制半透明底色与前景；
+    // 透明角不会留下矩形壁纸。图片只在壁纸变化时重建。
     std::string error;
-    const bool ok = surface_->Draw(built, &error);
+    scene::Scene background_scene;
+    bool has_background = false;
+    if (wallpaper_ && widget_.panel) {
+      RECT screen_rect{};
+      if (GetWindowRect(hwnd_, &screen_rect)) {
+        std::vector<gfx::WallpaperBackdrop::Slice> slices;
+        if (wallpaper_->GetSlices(screen_rect, static_cast<float>(dpi_), &slices)) {
+          for (const auto& slice : slices) {
+            scene::Command command;
+            command.op = scene::Op::kImage;
+            command.image = slice.image;
+            command.x = slice.x;
+            command.y = slice.y;
+            command.width = slice.width;
+            command.height = slice.height;
+            command.fit = "stretch";
+            command.opacity = 1.0;
+            background_scene.commands.push_back(std::move(command));
+          }
+          has_background = !background_scene.commands.empty();
+        }
+      }
+    }
+    const double width_dip = static_cast<double>(width_px_) / DpiScale();
+    const double height_dip = static_cast<double>(height_px_) / DpiScale();
+    const float radius =
+        static_cast<float>(widget_.panel_radius >= 0.0 ? widget_.panel_radius
+                                                       : theme_.corner_radius);
+    const bool ok =
+        has_background
+            ? surface_->DrawWithMaskedBackground(built, background_scene,
+                                                 static_cast<float>(width_dip),
+                                                 static_cast<float>(height_dip), radius, &error)
+            : surface_->Draw(built, &error);
     if (!ok) {
       last_ok_ = false;
       const long hr = surface_->last_hresult();
@@ -353,7 +363,9 @@ void WidgetWindow::RenderNow() {
     } else {
       last_ok_ = true;
       render_failures_ = 0;
-      const int64_t delay = app::NextWidgetDeadlineMs(widget_, NowUnixMs());
+      const int64_t delay = scene_refresh_ms_ > 0
+                                ? scene_refresh_ms_
+                                : app::NextWidgetDeadlineMs(widget_, NowUnixMs());
       if (delay > 0) ScheduleTimer(delay);
     }
   } catch (...) {
@@ -369,83 +381,15 @@ void WidgetWindow::SetEditMode(bool edit_mode) {
   LONG_PTR ex = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
   if (edit_mode) {
     ex &= ~static_cast<LONG_PTR>(WS_EX_NOACTIVATE);
-    if (click_through_) ex &= ~static_cast<LONG_PTR>(WS_EX_TRANSPARENT);
     SetForegroundWindow(hwnd_);
     SetFocus(hwnd_);
   } else {
     if (widget_.no_activate) ex |= WS_EX_NOACTIVATE;
-    if (click_through_) ex |= WS_EX_TRANSPARENT;
   }
   SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, ex);
   SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
   RequestRender(0);
-}
-
-void WidgetWindow::ToggleClickThroughForTesting(bool enabled) {
-  if (!hwnd_ || !click_through_) return;
-  SetClickThrough(enabled);
-}
-
-void WidgetWindow::SetClickThrough(bool enabled) {
-  if (!hwnd_) return;
-  click_through_ = enabled;
-  LONG_PTR ex = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
-  if (enabled) {
-    ex |= WS_EX_TRANSPARENT;
-  } else {
-    ex &= ~static_cast<LONG_PTR>(WS_EX_TRANSPARENT);
-  }
-  SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, ex);
-  SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
-               SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-}
-
-void WidgetWindow::CreateInputProxies() {
-  DestroyInputProxies();
-  for (size_t i = 0; i < widget_.hit_regions.size(); ++i) {
-    const auto& region = widget_.hit_regions[i];
-    HWND proxy = CreateWindowExW(
-        WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, kProxyClass, L"", WS_POPUP,
-        0, 0, static_cast<int>(std::max(1.0, region.width * DpiScale())),
-        static_cast<int>(std::max(1.0, region.height * DpiScale())), nullptr, nullptr,
-        GetModuleHandleW(nullptr), this);
-    if (!proxy) continue;
-    SetWindowLongPtrW(proxy, GWLP_ID, static_cast<LONG_PTR>(i));
-    SetLayeredWindowAttributes(proxy, 0, 1, LWA_ALPHA);
-    proxies_.push_back(proxy);
-    ShowWindow(proxy, SW_SHOWNOACTIVATE);
-  }
-}
-
-void WidgetWindow::UpdateInputProxies() {
-  if (!hwnd_ || proxies_.empty()) return;
-  RECT window_rect{};
-  GetWindowRect(hwnd_, &window_rect);
-  const double scale = DpiScale();
-  for (size_t i = 0; i < proxies_.size() && i < widget_.hit_regions.size(); ++i) {
-    const auto& region = widget_.hit_regions[i];
-    const int left = window_rect.left + static_cast<int>(std::lround(region.x * scale));
-    const int top = window_rect.top + static_cast<int>(std::lround(region.y * scale));
-    const int width = static_cast<int>(std::max(1.0, region.width * scale));
-    const int height = static_cast<int>(std::max(1.0, region.height * scale));
-    if (desktop_attached_ && desktop_parent_) {
-      POINT point{left, top};
-      ScreenToClient(desktop_parent_, &point);
-      SetWindowPos(proxies_[i], nullptr, point.x, point.y, width, height,
-                   SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW);
-    } else {
-      SetWindowPos(proxies_[i], HWND_TOPMOST, left, top, width, height,
-                   SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    }
-  }
-}
-
-void WidgetWindow::DestroyInputProxies() {
-  for (HWND proxy : proxies_) {
-    if (proxy) DestroyWindow(proxy);
-  }
-  proxies_.clear();
 }
 
 void WidgetWindow::SaveMovedRect() {
@@ -485,6 +429,9 @@ LRESULT WidgetWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPAR
       EndPaint(hwnd, &paint);
       return 0;
     }
+    case WM_SIZE:
+      LayoutInlineHost();
+      return 0;
     case WM_TIMER:
       if (wparam == kRenderTimerId) {
         KillTimer(hwnd, kRenderTimerId);
@@ -496,8 +443,8 @@ LRESULT WidgetWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPAR
       RenderNow();
       return 0;
     case WM_LBUTTONDOWN: {
-      if (edit_mode_) {
-        SetFocus(hwnd);
+      if (edit_mode_ || inline_editing_) {
+        if (!inline_editing_) SetFocus(hwnd);
         return 0;
       }
       const POINT hit_point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
@@ -509,7 +456,7 @@ LRESULT WidgetWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPAR
           callbacks_.on_hit_test(this, hit_point.x / DpiScale(), hit_point.y / DpiScale())) {
         return 0;
       }
-      if (widget_.draggable) {
+      if (widget_.draggable && !inline_editing_) {
         dragging_ = true;
         GetCursorPos(&drag_start_cursor_);
         GetWindowRect(hwnd, &drag_start_rect_);
@@ -541,7 +488,6 @@ LRESULT WidgetWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPAR
         }
         SetWindowPos(hwnd, nullptr, left, top, 0, 0,
                      SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        UpdateInputProxies();
         POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
         SendPluginEvent(3, point.x / DpiScale(), point.y / DpiScale());
       }
@@ -572,9 +518,26 @@ LRESULT WidgetWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPAR
     case WM_RBUTTONUP:
       if (callbacks_.on_context_menu) callbacks_.on_context_menu(this);
       return 0;
-    case WM_NCHITTEST:
-      if (click_through_ && !edit_mode_) return HTTRANSPARENT;
+    case WM_NCHITTEST: {
+      // 圆角之外不属于组件可见区域：交给桌面图标或下层窗口处理。
+      // 这是窗口形状命中，不是整组件点击穿透。
+      if (!edit_mode_ && widget_.panel) {
+        POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+        ScreenToClient(hwnd, &point);
+        const float scale = static_cast<float>(dpi_) / 96.0f;
+        const float width_dip = static_cast<float>(width_px_) / scale;
+        const float height_dip = static_cast<float>(height_px_) / scale;
+        const float radius = widget_.panel_radius >= 0.0
+                                 ? static_cast<float>(widget_.panel_radius)
+                                 : static_cast<float>(theme_.corner_radius);
+        if (!ui::ContainsRoundedRect(width_dip, height_dip, radius,
+                                     static_cast<float>(point.x) / scale,
+                                     static_cast<float>(point.y) / scale)) {
+          return HTTRANSPARENT;
+        }
+      }
       return HTCLIENT;
+    }
     case WM_MOUSEACTIVATE:
       if (widget_.no_activate && !edit_mode_) return MA_NOACTIVATE;
       return MA_ACTIVATE;
@@ -593,12 +556,11 @@ LRESULT WidgetWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPAR
         std::string error;
         surface_->Resize(width_px_, height_px_, static_cast<float>(dpi_), &error);
       }
-      UpdateInputProxies();
+      LayoutInlineHost();
       RequestRender(0);
       return 0;
     }
     case WM_WINDOWPOSCHANGED:
-      UpdateInputProxies();
       return DefWindowProcW(hwnd, message, wparam, lparam);
     case WM_KEYDOWN:
       if (edit_mode_) {
@@ -618,50 +580,11 @@ LRESULT WidgetWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPAR
         if (dx || dy) {
           SetWindowPos(hwnd, nullptr, rect.left + dx, rect.top + dy, 0, 0,
                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-          UpdateInputProxies();
           SaveMovedRect();
         }
         return 0;
       }
       return 0;
-    default:
-      return DefWindowProcW(hwnd, message, wparam, lparam);
-  }
-}
-
-LRESULT CALLBACK WidgetWindow::ProxyProc(HWND hwnd, UINT message, WPARAM wparam,
-                                         LPARAM lparam) {
-  if (message == WM_NCCREATE) {
-    auto* create = reinterpret_cast<CREATESTRUCTW*>(lparam);
-    auto* self = static_cast<WidgetWindow*>(create->lpCreateParams);
-    SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
-  }
-  auto* self = reinterpret_cast<WidgetWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-  if (!self) return DefWindowProcW(hwnd, message, wparam, lparam);
-  return self->HandleProxy(hwnd, message, wparam, lparam);
-}
-
-LRESULT WidgetWindow::HandleProxy(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
-  switch (message) {
-    case WM_NCHITTEST:
-      return HTCLIENT;
-    case WM_ERASEBKGND:
-      return 1;
-    case WM_PAINT: {
-      PAINTSTRUCT paint{};
-      BeginPaint(hwnd, &paint);
-      EndPaint(hwnd, &paint);
-      return 0;
-    }
-    case WM_LBUTTONDOWN:
-    case WM_RBUTTONDOWN: {
-      const size_t index = static_cast<size_t>(GetWindowLongPtrW(hwnd, GWLP_ID));
-      if (index < widget_.hit_regions.size()) {
-        const std::string action = widget_.hit_regions[index].action;
-        if (callbacks_.on_action) callbacks_.on_action(this, action);
-      }
-      return 0;
-    }
     default:
       return DefWindowProcW(hwnd, message, wparam, lparam);
   }
@@ -695,6 +618,28 @@ bool WidgetWindow::last_draw_ok() const {
 
 long WidgetWindow::last_hresult() const {
   return surface_ ? surface_->last_hresult() : 0;
+}
+
+bool WidgetWindow::CaptureSceneBgra(std::vector<uint8_t>* pixels, UINT* width, UINT* height,
+                                    std::string* error) {
+  if (!surface_) {
+    if (error) *error = "no surface";
+    return false;
+  }
+  scene::Scene built;
+  if (scene_provider_) {
+    built = scene_provider_();
+  } else {
+    app::SceneContext context;
+    context.widget = &widget_;
+    context.theme = &theme_;
+    context.data_snapshot = data_.get();
+    context.plugin_scene = plugin_scene_.get();
+    context.plugin_status = plugin_status_;
+    context.now_unix_ms = NowUnixMs();
+    built = app::BuildWidgetScene(context);
+  }
+  return surface_->DrawAndCapture(built, pixels, width, height, error);
 }
 
 bool WidgetWindow::CaptureBgra(std::vector<uint8_t>* pixels, UINT* width, UINT* height,

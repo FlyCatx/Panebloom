@@ -1,19 +1,34 @@
+/*
+ * 功能：管理中心窗口的布局、自绘、输入和业务命令分发。
+ * 主要函数：Show、OnPaint、RenderDesktopPage、RenderPropertiesForTab、Activate。
+ * 资源：窗口和 D2D 目标归 ui::Window；原生文本输入子窗口由本文件同步和释放。
+ * 线程：全部工作在创建窗口的 UI 线程；业务写入只经 ManagementHost。
+ */
 #include "app/management_window.h"
 
 #include <commctrl.h>
 #include <windowsx.h>
+#include <wincodec.h>
 
 #include <algorithm>
+#include <cmath>
+#include <cstdlib>
 #include <cwchar>
-#include <mutex>
+#include <map>
+#include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
 #include "app/input_dialog.h"
 #include "app/scene_builder.h"
 #include "common/log.h"
+#include "common/path.h"
 #include "common/strings.h"
+#include "common/time_util.h"
 #include "i18n/localization.h"
+#include "ui/controls.h"
+#include "ui/geometry.h"
 #include "window/monitor.h"
 
 #pragma comment(lib, "comctl32.lib")
@@ -23,444 +38,527 @@ namespace {
 
 using i18n::S;
 using i18n::T;
+using ui::RectF;
 
-constexpr wchar_t kWindowClass[] = L"DesktopWidget.ManagementCenter";
-constexpr UINT kMsgRefreshDesktop = WM_APP + 30;
-constexpr UINT kMsgRefreshPage = WM_APP + 31;
-constexpr UINT kMsgRelanguage = WM_APP + 32;
+constexpr wchar_t kWindowClass[] = L"DesktopWidget.ManagementCenter.UI";
+constexpr UINT kMsgSyncEdits = WM_APP + 60;
+constexpr UINT kMsgEditTab = WM_APP + 61;
+constexpr UINT kMsgEditEscape = WM_APP + 62;
+constexpr UINT kMsgEditEnter = WM_APP + 63;
 
-constexpr int kNav = 3000;
-constexpr int kStatus = 3001;
-constexpr int kWidgetList = 3010;
-constexpr int kBtnAddWidget = 3011;
-constexpr int kBtnHide = 3012;
-constexpr int kBtnShow = 3013;
-constexpr int kBtnLocate = 3014;
-constexpr int kBtnRename = 3015;
-constexpr int kBtnDuplicate = 3016;
-constexpr int kBtnRemove = 3017;
-constexpr int kNameEdit = 3020;
-constexpr int kTab = 3021;
-constexpr int kApplyProps = 3022;
+constexpr int kNavBase = 100;
+constexpr int kOpenEditor = 110;
+constexpr int kAddWidget = 200;
+constexpr int kOpenEditorHeader = 201;
+constexpr int kBtnShow = 210;
+constexpr int kBtnHide = 211;
+constexpr int kBtnLocate = 212;
+constexpr int kBtnRename = 213;
+constexpr int kBtnDuplicate = 214;
+constexpr int kBtnRemove = 215;
 
-constexpr int kContentText = 3101;
-constexpr int kNoteEdit = 3102;
-constexpr int kTodoCombo = 3103;
-constexpr int kTodoNew = 3104;
-constexpr int kTodoRename = 3105;
-constexpr int kTodoDelete = 3106;
-constexpr int kTodoHideDone = 3107;
-constexpr int kClockDate = 3109;
-constexpr int kClockWeekday = 3110;
-constexpr int kClock24 = 3111;
-constexpr int kClockSeconds = 3112;
-constexpr int kDataTitle = 3113;
-constexpr int kDataLayout = 3114;
-constexpr int kImagePath = 3115;
-constexpr int kNoteDelete = 3120;
+constexpr int kPropTabBase = 300;
+constexpr int kApplyProps = 310;
+constexpr int kNoteEdit = 311;
+constexpr int kNoteDelete = 312;
+constexpr int kTodoNew = 313;
+constexpr int kTodoRename = 314;
+constexpr int kTodoDelete = 315;
+constexpr int kTodoHideDone = 316;
+constexpr int kLocateProp = 317;
 
-constexpr int kFontFamily = 3200;
-constexpr int kFontSize = 3201;
-constexpr int kTextColor = 3202;
-constexpr int kBgColor = 3203;
-constexpr int kBgOpacity = 3204;
-constexpr int kRadius = 3205;
+constexpr int kDraggable = 320;
+constexpr int kReadOnly = 321;
+constexpr int kLayerNormal = 323;
+constexpr int kLayerTopmost = 324;
+constexpr int kLayerDesktop = 325;
 
-constexpr int kMonitorCombo = 3300;
-constexpr int kAnchorCombo = 3301;
-constexpr int kOffsetX = 3302;
-constexpr int kOffsetY = 3303;
-constexpr int kWidth = 3304;
-constexpr int kHeight = 3305;
-constexpr int kLocateBtn = 3306;
+constexpr int kMonitorSelect = 330;
+constexpr int kAnchorSelect = 331;
+constexpr int kTodoSelect = 332;
+constexpr int kDataLayoutSelect = 333;
 
-constexpr int kDraggable = 3400;
-constexpr int kReadOnly = 3401;
-constexpr int kClickThrough = 3402;
+constexpr int kNameEdit = 400;
+constexpr int kFontFamilyEdit = 401;
+constexpr int kFontSizeEdit = 402;
+constexpr int kTextColorEdit = 403;
+constexpr int kBgColorEdit = 404;
+constexpr int kBgOpacityEdit = 405;
+constexpr int kRadiusEdit = 406;
+constexpr int kOffsetXEdit = 407;
+constexpr int kOffsetYEdit = 408;
+constexpr int kWidthEdit = 409;
+constexpr int kHeightEdit = 410;
+constexpr int kContentTextEdit = 411;
+constexpr int kImagePathEdit = 412;
+constexpr int kDataTitleEdit = 413;
+constexpr int kHotkeyEdit = 414;
 
-constexpr int kLayerNormal = 3500;
-constexpr int kLayerTopmost = 3501;
-constexpr int kLayerDesktop = 3502;
+constexpr int kAddTypeBase = 500;
+constexpr int kThemeBase = 600;
+constexpr int kAccentBase = 610;
+constexpr int kOpacitySlider = 630;
+constexpr int kScaleBase = 631;
+constexpr int kAlignBase = 640;
+constexpr int kAppearanceApply = 650;
+constexpr int kAppearanceReset = 651;
+constexpr int kEditMode = 652;
+constexpr int kShowAll = 653;
+constexpr int kHideAll = 654;
 
-constexpr int kAddNote = 3600;
-constexpr int kAddTodo = 3601;
-constexpr int kAddCalendar = 3602;
+constexpr int kDraftCancel = 660;
+constexpr int kDraftApply = 661;
+constexpr int kDraftSave = 662;
+constexpr int kDraftScaleBase = 670;
+constexpr int kDraftAnchorBase = 680;
+constexpr int kLaunchItemBase = 800;
+constexpr int kLaunchAddItem = 850;
+constexpr int kLaunchEditBase = 860;
+constexpr int kLaunchDeleteBase = 870;
+constexpr int kLaunchUpBase = 880;
+constexpr int kLaunchDownBase = 890;
+constexpr int kCountdownTargetEdit = 900;
+constexpr int kCountdownRemindToggle = 901;
+constexpr int kCountdownReset = 902;
+constexpr int kPomodoroFocusEdit = 910;
+constexpr int kPomodoroShortEdit = 911;
+constexpr int kPomodoroLongEdit = 912;
+constexpr int kPomodoroRoundsEdit = 913;
+constexpr int kPomodoroAutoToggle = 914;
+constexpr int kPomodoroToggle = 915;
+constexpr int kPomodoroSkip = 916;
+constexpr int kPomodoroReset = 917;
+constexpr int kNoteFix = 920;
+constexpr int kTodoFix = 921;
+constexpr int kPageScrollTrack = 930;
+constexpr int kListScrollTrack = 931;
+constexpr int kPropertyScrollTrack = 932;
 
-constexpr int kEditModeCheck = 3700;
-constexpr int kShowAllBtn = 3701;
-constexpr int kHideAllBtn = 3702;
-constexpr int kResetAppearance = 3703;
+constexpr int kExtReset = 700;
+constexpr int kExtOpen = 701;
 
-constexpr int kExtList = 3800;
-constexpr int kExtReset = 3801;
-constexpr int kExtOpen = 3802;
+constexpr int kLangBase = 710;
+constexpr int kWeekBase = 712;
+constexpr int kOpenManagerToggle = 714;
+constexpr int kAutostartToggle = 715;
+constexpr int kHotkeyApply = 716;
+constexpr int kFindOffscreen = 718;
+constexpr int kOpenData = 719;
+constexpr int kSettingsOpenAppearance = 724;
+constexpr int kSettingsOpenExtensions = 725;
+constexpr int kSettingsOpenAbout = 726;
 
-constexpr int kLangCombo = 3900;
-constexpr int kWeekCombo = 3901;
-constexpr int kOpenManager = 3902;
-constexpr int kAutostart = 3903;
-constexpr int kHotkeyEdit = 3904;
-constexpr int kHotkeyApply = 3905;
-constexpr int kSuspendClick = 3906;
-constexpr int kFindOffscreen = 3907;
-constexpr int kShowAll2 = 3908;
-constexpr int kHideAll2 = 3909;
-constexpr int kOpenData = 3910;
+constexpr int kCopyDiag = 720;
+constexpr int kExportDiag = 721;
+constexpr int kOpenConfig = 722;
+constexpr int kTrashEmpty = 723;
 
-constexpr int kCopyDiag = 4000;
-constexpr int kExportDiag = 4001;
-constexpr int kOpenConfig = 4002;
-constexpr int kTrashList = 4100;
-constexpr int kTrashRestore = 4101;
-constexpr int kTrashEmpty = 4102;
+constexpr int kPopupItemBase = 4000;
+constexpr int kWidgetRowBase = 2000;
+constexpr int kTrashRowBase = 3000;
+constexpr int kAccessibleTrafficBase = 9001;
 
-std::once_flag g_register_once;
+constexpr float kRowGap = 8.0f;
 
-std::wstring W(const char* text) { return Utf8ToUtf16(std::string(text)); }
+std::wstring W(const char* text) { return Utf8ToUtf16(std::string(text ? text : "")); }
 std::wstring WF(S id) { return W(T(id)); }
+std::wstring WFmt(S id, const std::string& value) {
+  return Utf8ToUtf16(i18n::F(id, value));
+}
+std::wstring WNumber(double value, int decimals = 0) {
+  return Utf8ToUtf16(FormatDouble(value, decimals));
+}
+
+ui::Color ColorFromPalette(const ui::Color& color, float alpha) {
+  return ui::WithAlpha(color, alpha);
+}
+
+COLORREF ToColorRef(const ui::Color& color) {
+  const auto channel = [](float value) {
+    return static_cast<BYTE>(std::lround(std::clamp(value, 0.0f, 1.0f) * 255.0f));
+  };
+  return RGB(channel(color.r), channel(color.g), channel(color.b));
+}
+
+std::string Trim(const std::string& text) { return TrimAscii(text); }
+
+bool ParseDoubleText(const std::string& text, double* value) {
+  return ParseDoubleStrict(Trim(text), value);
+}
+
+// 功能：为没有可见标签的自绘输入框提供稳定的读屏名称。
+std::wstring AccessibleFieldName(int id) {
+  switch (id) {
+    case kNameEdit: return WF(S::kPropName);
+    case kFontFamilyEdit: return WF(S::kPropFontFamily);
+    case kFontSizeEdit: return WF(S::kPropFontSize);
+    case kTextColorEdit: return WF(S::kPropTextColor);
+    case kBgColorEdit: return WF(S::kPropBgColor);
+    case kBgOpacityEdit: return WF(S::kPropBgOpacity);
+    case kRadiusEdit: return WF(S::kPropRadius);
+    case kOffsetXEdit: return WF(S::kPropOffsetX);
+    case kOffsetYEdit: return WF(S::kPropOffsetY);
+    case kWidthEdit: return WF(S::kPropWidth);
+    case kHeightEdit: return WF(S::kPropHeight);
+    case kContentTextEdit: return WF(S::kPropContent);
+    case kImagePathEdit: return WF(S::kTypeImage);
+    case kDataTitleEdit: return WF(S::kPropName);
+    case kHotkeyEdit: return WF(S::kSettingsHotkey);
+    case kMonitorSelect: return WF(S::kPropMonitor);
+    case kAnchorSelect: return WF(S::kPropAnchor);
+    case kTodoSelect: return WF(S::kPropTodoList);
+    case kDataLayoutSelect: return WF(S::kPropLayer);
+    case kCountdownTargetEdit: return WF(S::kCountdownTarget);
+    case kPomodoroFocusEdit: return WF(S::kPomodoroFocusMinutes);
+    case kPomodoroShortEdit: return WF(S::kPomodoroShortMinutes);
+    case kPomodoroLongEdit: return WF(S::kPomodoroLongMinutes);
+    case kPomodoroRoundsEdit: return WF(S::kPomodoroRoundsBeforeLong);
+    case kLaunchAddItem: return WF(S::kLaunchAdd);
+    case kOpacitySlider: return WF(S::kAppearanceOpacity);
+    case kDraggable + 100: return WF(S::kClockShowDate);
+    case kDraggable + 101: return WF(S::kClockShowWeekday);
+    case kDraggable + 102: return WF(S::kClockUse24h);
+    case kDraggable + 103: return WF(S::kClockShowSeconds);
+    default: return {};
+  }
+}
+
+// 功能：原生 EDIT 的键盘桥接，只拦截焦点遍历、取消和单行回车。
+// 线程：只在 UI 线程由窗口过程调用；不改变 IME、选择、剪贴板和撤销行为。
+LRESULT CALLBACK EditSubclassProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam,
+                                  UINT_PTR, DWORD_PTR) {
+  if (message == WM_KEYDOWN) {
+    const int id = static_cast<int>(reinterpret_cast<INT_PTR>(
+        GetPropW(hwnd, L"DesktopWidget.EditId")));
+    if (wparam == VK_TAB) {
+      PostMessageW(GetParent(hwnd), kMsgEditTab, (GetKeyState(VK_SHIFT) & 0x8000) ? 1 : 0, id);
+      return 0;
+    }
+    if (wparam == VK_ESCAPE) {
+      PostMessageW(GetParent(hwnd), kMsgEditEscape, 0, id);
+      return 0;
+    }
+    if (wparam == VK_RETURN) {
+      const bool multiline = (GetWindowLongPtrW(hwnd, GWL_STYLE) & ES_MULTILINE) != 0;
+      if (!multiline || (GetKeyState(VK_CONTROL) & 0x8000)) {
+        PostMessageW(GetParent(hwnd), kMsgEditEnter, 0, id);
+        return 0;
+      }
+    }
+  }
+  if (message == WM_NCDESTROY) RemoveWindowSubclass(hwnd, EditSubclassProc, 0);
+  return DefSubclassProc(hwnd, message, wparam, lparam);
+}
 
 }  // namespace
 
-ManagementWindow::~ManagementWindow() { Close(); }
+ManagementWindow::~ManagementWindow() = default;
 
-bool ManagementWindow::Show(HWND owner, ManagementHost* host, int page, std::string* error) {
+bool ManagementWindow::Show(HWND owner, ManagementHost* host, gfx::RenderDevice* render_device,
+                            int page, std::string* error) {
   if (!host) {
     if (error) *error = "management center requires a host";
     return false;
   }
-  host_ = host;
-  owner_ = owner;
-  if (hwnd_) {
-    if (page >= 0) {
-      page_ = std::clamp(page, 0, 5);
-    }
-    Rebuild();
-    ShowWindow(hwnd_, SW_SHOWNORMAL);
-    SetForegroundWindow(hwnd_);
+  if (ui::Window::hwnd()) {
+    host_ = host;
+    if (render_device) render_device_ = render_device;
+    if (page >= 0) SetPage(std::clamp(page, 0, 5));
+    ShowWindow(ui::Window::hwnd(), SW_SHOWNORMAL);
+    SetForegroundWindow(ui::Window::hwnd());
+    sync_pending_ = false;
+    Invalidate();
     return true;
   }
-  std::call_once(g_register_once, [] {
-    INITCOMMONCONTROLSEX controls{};
-    controls.dwSize = sizeof(controls);
-    controls.dwICC = ICC_LISTVIEW_CLASSES | ICC_TAB_CLASSES | ICC_STANDARD_CLASSES;
-    InitCommonControlsEx(&controls);
-    WNDCLASSEXW window_class{};
-    window_class.cbSize = sizeof(window_class);
-    window_class.style = CS_HREDRAW | CS_VREDRAW;
-    window_class.lpfnWndProc = WindowProc;
-    window_class.hInstance = GetModuleHandleW(nullptr);
-    window_class.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    window_class.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
-    window_class.lpszClassName = kWindowClass;
-    RegisterClassExW(&window_class);
-  });
-  dpi_ = owner ? GetDpiForWindow(owner) : GetDpiForSystem();
-  if (dpi_ == 0) dpi_ = 96;
-  LOGFONTW logfont{};
-  logfont.lfHeight = -MulDiv(10, static_cast<int>(dpi_), 72);
-  logfont.lfWeight = FW_NORMAL;
-  logfont.lfCharSet = DEFAULT_CHARSET;
-  wcscpy_s(logfont.lfFaceName, L"Microsoft YaHei UI");
-  font_ = CreateFontIndirectW(&logfont);
-  logfont.lfWeight = FW_SEMIBOLD;
-  logfont.lfHeight = -MulDiv(12, static_cast<int>(dpi_), 72);
-  title_font_ = CreateFontIndirectW(&logfont);
-
-  RECT work{};
-  SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
-  const int width =
-      std::min(Scale(1060), static_cast<int>(work.right - work.left) - Scale(40));
-  const int height =
-      std::min(Scale(740), static_cast<int>(work.bottom - work.top) - Scale(40));
-  LogInfo("management.geometry",
-          {{"dpi", std::to_string(dpi_)},
-           {"work", std::to_string(work.left) + "," + std::to_string(work.top) + "," +
-                        std::to_string(work.right) + "," + std::to_string(work.bottom)},
-           {"width", std::to_string(width)},
-           {"height", std::to_string(height)}});
+  host_ = host;
+  render_device_ = render_device;
+  ui::ThemePreference theme_preference = ui::ThemePreference::kSystem;
+  ui::ParseThemePreference(host_->Settings().ui_theme, &theme_preference);
+  ui::Window::Options options;
+  options.class_name = kWindowClass;
+  options.title = Utf8ToUtf16(std::string(T(S::kAppTitle)));
+  options.width_dip = 1080;
+  options.height_dip = 760;
+  options.min_width_dip = 800;
+  options.min_height_dip = 560;
+  options.close_hides = true;
+  options.render_device = render_device_;
+  std::string create_error;
+  if (!Create(owner, options, &create_error)) {
+    if (error) *error = create_error;
+    return false;
+  }
+  hwnd_ = ui::Window::hwnd();
+  edit_parent_ = hwnd_;
+  // Create() 期间的首次 WM_PAINT 还没有 edit_parent，不能把同步标志永久留在 true。
+  sync_pending_ = false;
   page_ = std::clamp(page < 0 ? 0 : page, 0, 5);
-  hwnd_ = CreateWindowExW(WS_EX_APPWINDOW, kWindowClass,
-                          Utf8ToUtf16(T(S::kAppTitle) + std::string(" - ") +
-                                      T(S::kNavDesktop))
-                              .c_str(),
-                          WS_OVERLAPPEDWINDOW, work.left + (work.right - work.left - width) / 2,
-                          work.top + (work.bottom - work.top - height) / 2, width, height,
-                          nullptr, nullptr, GetModuleHandleW(nullptr), this);
-  if (!hwnd_) {
-    if (error) *error = "cannot create management window: " + Win32ErrorText(GetLastError());
-    return false;
-  }
-  {
-    // The owner is a message-only window, whose DPI may not match the monitor
-    // the management center opens on. Clamp the real window to the work area so
-    // the bottom status/apply row can never sit off-screen.
-    const auto monitors = window::EnumerateMonitors();
-    const window::MonitorInfo* primary = window::ResolveMonitor("primary", monitors);
-    if (!primary && !monitors.empty()) primary = &monitors.front();
-    if (primary) {
-      RECT current{};
-      GetWindowRect(hwnd_, &current);
-      int actual_width = current.right - current.left;
-      int actual_height = current.bottom - current.top;
-      const int max_width = static_cast<int>(primary->work.right - primary->work.left) - Scale(30);
-      const int max_height = static_cast<int>(primary->work.bottom - primary->work.top) - Scale(30);
-      actual_width = std::min(actual_width, max_width);
-      actual_height = std::min(actual_height, max_height);
-      const int left = primary->work.left + (static_cast<int>(primary->work.right - primary->work.left) - actual_width) / 2;
-      const int top = primary->work.top + (static_cast<int>(primary->work.bottom - primary->work.top) - actual_height) / 2;
-      SetWindowPos(hwnd_, nullptr, left, top, actual_width, actual_height,
-                   SWP_NOZORDER | SWP_NOACTIVATE);
-      LogInfo("management.clamped",
-              {{"dpi", std::to_string(GetDpiForWindow(hwnd_))},
-               {"width", std::to_string(actual_width)},
-               {"height", std::to_string(actual_height)},
-               {"work_height", std::to_string(primary->work.bottom - primary->work.top)}});
-    }
-  }
-  if (GetDpiForWindow(hwnd_) != dpi_ && GetDpiForWindow(hwnd_) != 0) {
-    dpi_ = GetDpiForWindow(hwnd_);
-    if (font_) DeleteObject(font_);
-    if (title_font_) DeleteObject(title_font_);
-    LOGFONTW rescaled{};
-    rescaled.lfHeight = -MulDiv(10, static_cast<int>(dpi_), 72);
-    rescaled.lfWeight = FW_NORMAL;
-    rescaled.lfCharSet = DEFAULT_CHARSET;
-    wcscpy_s(rescaled.lfFaceName, L"Microsoft YaHei UI");
-    font_ = CreateFontIndirectW(&rescaled);
-    rescaled.lfWeight = FW_SEMIBOLD;
-    rescaled.lfHeight = -MulDiv(12, static_cast<int>(dpi_), 72);
-    title_font_ = CreateFontIndirectW(&rescaled);
-  }
-  nav_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
-                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY |
-                             LBS_NOINTEGRALHEIGHT,
-                         0, 0, 0, 0, hwnd_,
-                         reinterpret_cast<HMENU>(static_cast<INT_PTR>(kNav)),
-                         GetModuleHandleW(nullptr), nullptr);
-  status_ = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 0, 0,
-                            hwnd_,
-                            reinterpret_cast<HMENU>(static_cast<INT_PTR>(kStatus)),
-                            GetModuleHandleW(nullptr), nullptr);
-  if (!nav_ || !status_) {
-    if (error) *error = "cannot create management center controls";
-    DestroyWindow(hwnd_);
-    hwnd_ = nullptr;
-    return false;
-  }
-  SetControlFont(nav_);
-  SetControlFont(status_);
-  Rebuild();
+  ApplyEditFont();
+  ApplyEditColors();
+  ApplyUiThemeFromSettings();
+  RebuildFromHost();
+  SetPage(page_);
+  SetStatus(WF(S::kStatusLoaded));
   ShowWindow(hwnd_, SW_SHOWNORMAL);
   SetForegroundWindow(hwnd_);
-  LogInfo("management.open", {{"page", std::to_string(page_)}});
+  LogInfo("management.open", {{"page", std::to_string(page_)},
+                              {"backend", backend_name()},
+                              {"theme", theme().id}});
   return true;
 }
 
 void ManagementWindow::Close() {
-  if (hwnd_) {
-    DestroyWindow(hwnd_);
-    hwnd_ = nullptr;
-  }
-  if (font_) {
-    DeleteObject(font_);
-    font_ = nullptr;
-  }
-  if (title_font_) {
-    DeleteObject(title_font_);
-    title_font_ = nullptr;
-  }
+  ClosePopup();
+  Destroy();
   host_ = nullptr;
+  render_device_ = nullptr;
 }
 
-bool ManagementWindow::visible() const {
-  return hwnd_ && IsWindowVisible(hwnd_);
+bool ManagementWindow::visible() const { return ui::Window::visible(); }
+
+void ManagementWindow::FocusWidget(const std::string& id) {
+  if (!host_ || !host_->Config().FindWidget(id)) return;
+  selected_widget_id_ = id;
+  SetPage(0);
+  SelectWidget(id);
+  ShowWindow(hwnd_, SW_SHOWNORMAL);
+  SetForegroundWindow(hwnd_);
+  Invalidate();
 }
 
-int ManagementWindow::Scale(int value) const {
-  return MulDiv(value, static_cast<int>(dpi_), 96);
+void ManagementWindow::FocusContentTab() {
+  property_tab_ = 0;
+  focus_id_ = kPropTabBase;
+  Invalidate();
 }
 
-void ManagementWindow::SetControlFont(HWND control) {
-  if (control && font_) {
-    SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font_), TRUE);
+void ManagementWindow::OnDestroyed() {
+  DestroyNativeEdits();
+  if (edit_font_) {
+    DeleteObject(edit_font_);
+    edit_font_ = nullptr;
   }
-}
-
-HWND ManagementWindow::AddPageControl(HWND control, int group) {
-  if (!control) return nullptr;
-  page_controls_.push_back(control);
-  if (group >= 0 && group < 5) groups_[group].push_back(control);
-  SetControlFont(control);
-  return control;
-}
-
-HWND ManagementWindow::AddStatic(const std::wstring& text, int x, int y, int width, int height,
-                                 int id, DWORD extra_style, int group) {
-  HWND control = CreateWindowExW(
-      0, L"STATIC", text.c_str(), WS_CHILD | WS_VISIBLE | SS_LEFT | extra_style, x, y,
-      width, height, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
-      GetModuleHandleW(nullptr), nullptr);
-  return AddPageControl(control, group);
-}
-
-HWND ManagementWindow::AddButton(const std::wstring& text, int x, int y, int width, int height,
-                                 int id, int group) {
-  HWND control = CreateWindowExW(
-      0, L"BUTTON", text.c_str(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, x, y,
-      width, height, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
-      GetModuleHandleW(nullptr), nullptr);
-  return AddPageControl(control, group);
-}
-
-HWND ManagementWindow::AddEdit(const std::wstring& text, int x, int y, int width, int height,
-                               int id, DWORD style, int group) {
-  HWND control = CreateWindowExW(
-      WS_EX_CLIENTEDGE, L"EDIT", text.c_str(),
-      WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_LEFT | style, x, y, width, height, hwnd_,
-      reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), GetModuleHandleW(nullptr), nullptr);
-  return AddPageControl(control, group);
-}
-
-HWND ManagementWindow::AddCombo(int x, int y, int width, int height, int id, int group) {
-  HWND control = CreateWindowExW(
-      0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST |
-                              WS_VSCROLL,
-      x, y, width, height, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
-      GetModuleHandleW(nullptr), nullptr);
-  return AddPageControl(control, group);
-}
-
-HWND ManagementWindow::AddCheck(const std::wstring& text, int x, int y, int width, int height,
-                                int id, int group) {
-  HWND control = CreateWindowExW(
-      0, L"BUTTON", text.c_str(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, x, y,
-      width, height, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
-      GetModuleHandleW(nullptr), nullptr);
-  return AddPageControl(control, group);
-}
-
-HWND ManagementWindow::AddRadio(const std::wstring& text, int x, int y, int width, int height,
-                                int id, int group) {
-  HWND control = CreateWindowExW(
-      0, L"BUTTON", text.c_str(),
-      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTORADIOBUTTON, x, y, width, height, hwnd_,
-      reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), GetModuleHandleW(nullptr), nullptr);
-  return AddPageControl(control, group);
-}
-
-HWND ManagementWindow::AddListView(int x, int y, int width, int height, int id) {
-  HWND control = CreateWindowExW(
-      WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
-      WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
-      x, y, width, height, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
-      GetModuleHandleW(nullptr), nullptr);
-  if (control) {
-    ListView_SetExtendedListViewStyle(control, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
-    SetControlFont(control);
+  if (edit_brush_) {
+    DeleteObject(edit_brush_);
+    edit_brush_ = nullptr;
   }
-  return AddPageControl(control, -1);
+  hwnd_ = nullptr;
+  edit_parent_ = nullptr;
+  host_ = nullptr;
+  render_device_ = nullptr;
 }
 
-void ManagementWindow::AddEditLabel(const std::wstring& label, HWND edit, int x, int y,
-                                    int group) {
-  (void)edit;
-  AddStatic(label, x, y + Scale(4), Scale(96), Scale(20), 0, SS_RIGHT, group);
+void ManagementWindow::OnResize() {
+  if (!edit_parent_) return;
+  Invalidate();
 }
 
-void ManagementWindow::Rebuild() {
-  if (!hwnd_ || rebuilding_) return;
-  rebuilding_ = true;
-  DestroyPageControls();
-  RebuildNav();
-  switch (page_) {
-    case 0: BuildDesktopPage(); break;
-    case 1: BuildAddPage(); break;
-    case 2: BuildAppearancePage(); break;
-    case 3: BuildExtensionsPage(); break;
-    case 4: BuildSettingsPage(); break;
-    case 5: BuildAboutPage(); break;
-    default: break;
+void ManagementWindow::OnMinimized() {
+  for (const auto& item : edits_) ShowWindow(item.second, SW_HIDE);
+}
+
+void ManagementWindow::OnRestored() {
+  sync_pending_ = false;
+  Invalidate();
+}
+
+void ManagementWindow::OnDpiChanged() {
+  ApplyEditFont();
+  ApplyEditColors();
+  Invalidate();
+}
+
+void ManagementWindow::OnThemeChanged() {
+  ApplyEditColors();
+  ApplyEditFont();
+  Invalidate();
+}
+
+void ManagementWindow::ApplyUiThemeFromSettings() {
+  if (!host_) return;
+  ui::ThemePreference preference = ui::ThemePreference::kSystem;
+  ui::ParseThemePreference(host_->Settings().ui_theme, &preference);
+  SetTheme(preference, host_->Settings().ui_accent);
+}
+
+void ManagementWindow::RebuildFromHost() {
+  if (!host_) return;
+  widget_ids_.clear();
+  for (const auto& widget : host_->Config().widgets) widget_ids_.push_back(widget.id);
+  if (selected_widget_id_.empty() ||
+      std::find(widget_ids_.begin(), widget_ids_.end(), selected_widget_id_) ==
+          widget_ids_.end()) {
+    selected_widget_id_ = widget_ids_.empty() ? std::string() : widget_ids_.front();
   }
-  const S nav_titles[] = {S::kNavDesktop, S::kNavAdd,       S::kNavAppearance,
-                          S::kNavExtensions, S::kNavSettings, S::kNavAbout};
-  const int title_index = std::clamp(page_, 0, 5);
-  const std::wstring window_title = Utf8ToUtf16(
-      std::string(i18n::T(S::kAppTitle)) + " - " + i18n::T(nav_titles[title_index]));
-  SetWindowTextW(hwnd_, window_title.c_str());
-  Layout();
-  rebuilding_ = false;
-}
-
-void ManagementWindow::DestroyPageControls() {
-  for (HWND control : page_controls_) {
-    if (control) DestroyWindow(control);
+  for (auto it = drafts_.begin(); it != drafts_.end();) {
+    if (std::find(widget_ids_.begin(), widget_ids_.end(), it->first) == widget_ids_.end()) {
+      it = drafts_.erase(it);
+    } else {
+      ++it;
+    }
   }
-  page_controls_.clear();
-  for (auto& group : groups_) group.clear();
-  tab_ = nullptr;
-  name_edit_ = nullptr;
-  widget_list_ = nullptr;
-  todo_list_ids_.clear();
+  // 未提交草稿不因内容/配置刷新被覆盖；干净草稿跟随 host 的最新基线。
+  for (const auto& widget : host_->Config().widgets) {
+    auto& draft = drafts_[widget.id];
+    if (!draft.dirty) {
+      draft.baseline = widget;
+      draft.value = widget;
+      draft.fields.clear();
+    }
+  }
+  RebuildTodoIds();
   trash_ids_.clear();
+  for (const auto& entry : host_->Content().trash()) trash_ids_.push_back(entry.id);
+  SyncDraftProjection();
+  dirty_ = CurrentDraft() ? CurrentDraft()->dirty : false;
+  dirty_edits_.clear();
+  Invalidate();
 }
 
-void ManagementWindow::RebuildNav() {
-  if (!nav_) return;
-  const bool was_rebuilding = rebuilding_;
-  rebuilding_ = true;
-  SendMessageW(nav_, LB_RESETCONTENT, 0, 0);
-  const S items[] = {S::kNavDesktop, S::kNavAdd,     S::kNavAppearance,
-                     S::kNavExtensions, S::kNavSettings, S::kNavAbout};
-  for (const S item : items) {
-    SendMessageW(nav_, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(WF(item).c_str()));
+ManagementWindow::WidgetDraft* ManagementWindow::CurrentDraft() {
+  if (!host_ || selected_widget_id_.empty()) return nullptr;
+  auto it = drafts_.find(selected_widget_id_);
+  if (it == drafts_.end()) {
+    const config::Widget* widget = SelectedWidget();
+    if (!widget) return nullptr;
+    WidgetDraft draft;
+    draft.baseline = *widget;
+    draft.value = *widget;
+    it = drafts_.emplace(selected_widget_id_, std::move(draft)).first;
   }
-  SendMessageW(nav_, LB_SETCURSEL, static_cast<WPARAM>(page_), 0);
-  rebuilding_ = was_rebuilding;
+  return &it->second;
 }
 
-void ManagementWindow::Layout() {
-  if (!hwnd_) return;
-  RECT client{};
-  GetClientRect(hwnd_, &client);
-  const int margin = Scale(12);
-  const int nav_width = Scale(172);
-  const int status_height = Scale(24);
-  SetWindowPos(nav_, nullptr, margin, margin, nav_width,
-               client.bottom - margin * 2 - status_height - Scale(6), SWP_NOZORDER);
-  SetWindowPos(status_, nullptr, margin, client.bottom - margin - status_height,
-               client.right - margin * 2, status_height, SWP_NOZORDER);
+const ManagementWindow::WidgetDraft* ManagementWindow::CurrentDraft() const {
+  if (selected_widget_id_.empty()) return nullptr;
+  const auto it = drafts_.find(selected_widget_id_);
+  return it == drafts_.end() ? nullptr : &it->second;
 }
 
-void ManagementWindow::RebuildPage() {
-  if (!hwnd_ || rebuilding_) return;
-  rebuilding_ = true;
-  DestroyPageControls();
-  switch (page_) {
-    case 0: BuildDesktopPage(); break;
-    case 1: BuildAddPage(); break;
-    case 2: BuildAppearancePage(); break;
-    case 3: BuildExtensionsPage(); break;
-    case 4: BuildSettingsPage(); break;
-    case 5: BuildAboutPage(); break;
-    default: break;
+config::Widget* ManagementWindow::DraftWidget() {
+  WidgetDraft* draft = CurrentDraft();
+  return draft ? &draft->value : nullptr;
+}
+
+const config::Widget* ManagementWindow::DraftWidget() const {
+  const WidgetDraft* draft = CurrentDraft();
+  return draft ? &draft->value : nullptr;
+}
+
+std::string ManagementWindow::FieldValue(int id, const std::string& fallback) const {
+  const WidgetDraft* draft = CurrentDraft();
+  if (!draft) return fallback;
+  const auto it = draft->fields.find(id);
+  return it == draft->fields.end() ? fallback : it->second;
+}
+
+void ManagementWindow::MarkDraftDirty() {
+  WidgetDraft* draft = CurrentDraft();
+  if (!draft) return;
+  draft->dirty = true;
+  dirty_ = true;
+}
+
+void ManagementWindow::SyncDraftProjection() {
+  config::Widget* widget = DraftWidget();
+  if (!widget) {
+    dirty_ = false;
+    return;
   }
-  const S nav_titles[] = {S::kNavDesktop, S::kNavAdd,       S::kNavAppearance,
-                          S::kNavExtensions, S::kNavSettings, S::kNavAbout};
-  const int title_index = std::clamp(page_, 0, 5);
-  const std::wstring window_title = Utf8ToUtf16(
-      std::string(i18n::T(S::kAppTitle)) + " - " + i18n::T(nav_titles[title_index]));
-  SetWindowTextW(hwnd_, window_title.c_str());
-  Layout();
-  rebuilding_ = false;
+  EnsurePropertyState(*widget);
+  dirty_ = CurrentDraft() ? CurrentDraft()->dirty : false;
 }
 
-void ManagementWindow::SetStatus(const std::wstring& text) {
-  if (status_) SetWindowTextW(status_, text.c_str());
+bool ManagementWindow::AnyDraftDirty() const {
+  for (const auto& entry : drafts_) {
+    if (entry.second.dirty) return true;
+  }
+  return false;
 }
 
-void ManagementWindow::SetStatusError(const std::string& error) {
-  SetStatus(Utf8ToUtf16(i18n::F(S::kStatusSaveFailed, error)));
+void ManagementWindow::EnsurePropertyState(const config::Widget& widget) {
+  monitor_value_ = widget.monitor;
+  anchor_value_ = std::to_string(static_cast<int>(widget.anchor));
+  todo_list_value_ = widget.list_id;
+  data_layout_value_ = widget.data_layout;
+  opacity_value_ = widget.background_opacity >= 0 ? static_cast<float>(widget.background_opacity)
+                                                  : 1.0f;
+  scale_percent_ = 100;
+  pending_anchor_ = -1;
+  error_field_ = 0;
 }
+
+void ManagementWindow::RebuildTodoIds() {
+  todo_list_ids_.clear();
+  if (!host_) return;
+  for (const auto& list : host_->Content().lists()) todo_list_ids_.push_back(list.id);
+  if (todo_list_value_.empty() && !todo_list_ids_.empty()) todo_list_value_ = todo_list_ids_.front();
+}
+
+void ManagementWindow::SelectWidget(const std::string& id) {
+  selected_widget_id_ = id;
+  property_tab_ = std::min(property_tab_, 4);
+  property_scroll_ = 0.0f;
+  dirty_edits_.clear();
+  opacity_from_slider_ = false;
+  DestroyNativeEdits();
+  SyncDraftProjection();
+  ClosePopup();
+  Invalidate();
+}
+
+config::Widget* ManagementWindow::SelectedWidget() {
+  if (!host_ || selected_widget_id_.empty()) return nullptr;
+  for (auto& widget : const_cast<config::AppConfig&>(host_->Config()).widgets) {
+    if (widget.id == selected_widget_id_) return &widget;
+  }
+  return nullptr;
+}
+
+const config::Widget* ManagementWindow::SelectedWidget() const {
+  if (!host_ || selected_widget_id_.empty()) return nullptr;
+  for (const auto& widget : host_->Config().widgets) {
+    if (widget.id == selected_widget_id_) return &widget;
+  }
+  return nullptr;
+}
+
+bool ManagementWindow::HasWidget() const { return SelectedWidget() != nullptr; }
+
+int ManagementWindow::SelectedWidgetIndex() const {
+  if (!host_ || selected_widget_id_.empty()) return -1;
+  const auto& widgets = host_->Config().widgets;
+  for (size_t i = 0; i < widgets.size(); ++i) {
+    if (widgets[i].id == selected_widget_id_) return static_cast<int>(i);
+  }
+  return -1;
+}
+
+float ManagementWindow::Scale(float dip) const { return dip * dpi() / 96.0f; }
+
+RectF ManagementWindow::SidebarRect() const {
+  const RectF body = body_rect();
+  const float width = body.Width() < 900.0f ? tokens().sizes.sidebar_compact
+                                            : tokens().sizes.sidebar;
+  return RectF{body.left, body.top, body.left + width, body.bottom};
+}
+
+RectF ManagementWindow::ContentViewport() const {
+  const RectF body = body_rect();
+  const RectF sidebar = SidebarRect();
+  const float margin = 24.0f;
+  // 内容视口末端为滚动条槽预留固定宽度；滚动条不覆盖卡片、文字和输入框。
+  const float scroll_gutter = 14.0f;
+  const float bar_height = DraftBarVisible() ? 62.0f : 12.0f;
+  return RectF{sidebar.right + margin, body.top + 88.0f,
+               body.right - margin - scroll_gutter, body.bottom - bar_height};
+}
+
+bool ManagementWindow::DraftBarVisible() const {
+  return host_ && HasWidget() && (page_ == 0 || page_ == 2);
+}
+
+float ManagementWindow::PageWidth() const { return ContentViewport().Width(); }
 
 std::wstring ManagementWindow::TypeLabel(config::WidgetType type) const {
   switch (type) {
@@ -473,6 +571,10 @@ std::wstring ManagementWindow::TypeLabel(config::WidgetType type) const {
     case config::WidgetType::kRect: return WF(S::kTypeRect);
     case config::WidgetType::kImage: return WF(S::kTypeImage);
     case config::WidgetType::kPlugin: return WF(S::kTypePlugin);
+    case config::WidgetType::kCountdown: return WF(S::kTypeCountdown);
+    case config::WidgetType::kPomodoro: return WF(S::kTypePomodoro);
+    case config::WidgetType::kQuickLaunch: return WF(S::kTypeQuickLaunch);
+    case config::WidgetType::kTemplate: return WF(S::kTypeTemplate);
   }
   return WF(S::kTypeUnknown);
 }
@@ -482,867 +584,3178 @@ std::wstring ManagementWindow::DisplayName(const config::Widget& widget) const {
   return Utf8ToUtf16(DefaultWidgetName(widget));
 }
 
-int ManagementWindow::SelectedWidgetIndex() const {
-  if (!host_ || selected_widget_id_.empty()) return -1;
-  const auto& widgets = host_->Config().widgets;
-  for (size_t i = 0; i < widgets.size(); ++i) {
-    if (widgets[i].id == selected_widget_id_) return static_cast<int>(i);
-  }
-  return -1;
+std::wstring ManagementWindow::MonitorLabel(const std::string& monitor) const {
+  if (monitor.empty() || monitor == "primary") return WF(S::kCommonPrimaryMonitor);
+  return Utf8ToUtf16(monitor);
 }
 
-std::string ManagementWindow::SelectedWidgetId() const { return selected_widget_id_; }
+std::wstring ManagementWindow::ThemeLabel() const {
+  if (theme().preference == ui::ThemePreference::kDark) return WF(S::kThemeDark);
+  if (theme().preference == ui::ThemePreference::kLight) return WF(S::kThemeLight);
+  return WF(S::kThemeSystem);
+}
 
-std::wstring ManagementWindow::ReadWide(int id) const {
-  HWND control = GetDlgItem(hwnd_, id);
-  if (!control) return {};
-  const int length = GetWindowTextLengthW(control);
+int ManagementWindow::NavIdForPage(int page) const { return kNavBase + page; }
+
+bool ManagementWindow::IsPageNav(int id) const {
+  return id >= kNavBase && id < kNavBase + 6;
+}
+
+void ManagementWindow::SetPage(int page) {
+  const int clamped = std::clamp(page, 0, 5);
+  if (clamped != page_) {
+    ClosePopup();
+    property_scroll_ = 0.0f;
+    active_edit_id_ = 0;
+    DestroyNativeEdits();
+  }
+  page_ = clamped;
+  const S titles[] = {S::kNavDesktop, S::kNavAdd,       S::kNavAppearance,
+                      S::kNavExtensions, S::kNavSettings, S::kNavAbout};
+  SetTitle(Utf8ToUtf16(std::string(T(S::kAppTitle)) + " - " + T(titles[page_])));
+  if (hwnd_) NotifyWinEvent(EVENT_OBJECT_REORDER, hwnd_, OBJID_CLIENT, CHILDID_SELF);
+  Invalidate();
+}
+
+void ManagementWindow::OnPaint(ui::Canvas& canvas) {
+  hits_.clear();
+  focus_order_.clear();
+  desired_edits_.clear();
+  popup_rect_ = RectF{};
+  current_clip_ = body_rect();
+  const RectF body = body_rect();
+  const ui::Palette& palette = theme().palette;
+
+  RenderSidebar(canvas, body);
+  const S titles[] = {S::kNavDesktop, S::kNavAdd,       S::kNavAppearance,
+                      S::kNavExtensions, S::kNavSettings, S::kNavAbout};
+  const S subtitles[] = {S::kPageDesktopSubtitle, S::kPageAddSubtitle,
+                         S::kPageAppearanceSubtitle, S::kPageExtensionsSubtitle,
+                         S::kPageSettingsSubtitle, S::kPageAboutSubtitle};
+  RenderHeader(canvas, body, static_cast<int>(titles[page_]), static_cast<int>(subtitles[page_]),
+               page_ == 0);
+
+  const RectF viewport = ContentViewport();
+  const float max_scroll =
+      std::max(0.0f, metrics_[page_].content_height - metrics_[page_].viewport_height);
+  scroll_[page_] = std::clamp(scroll_[page_], 0.0f, max_scroll);
+  float content_height = 0.0f;
+  canvas.PushClip(viewport);
+  current_clip_ = viewport;
+  switch (page_) {
+    case 0: content_height = RenderDesktopPage(canvas, viewport, scroll_[page_]); break;
+    case 1: content_height = RenderAddPage(canvas, viewport, scroll_[page_]); break;
+    case 2: content_height = RenderAppearancePage(canvas, viewport, scroll_[page_]); break;
+    case 3: content_height = RenderExtensionsPage(canvas, viewport, scroll_[page_]); break;
+    case 4: content_height = RenderSettingsPage(canvas, viewport, scroll_[page_]); break;
+    case 5: content_height = RenderAboutPage(canvas, viewport, scroll_[page_]); break;
+    default: break;
+  }
+  current_clip_ = body;
+  canvas.PopClip();
+  metrics_[page_].content_height = content_height;
+  metrics_[page_].viewport_height = viewport.Height();
+  const float new_max =
+      std::max(0.0f, content_height - viewport.Height());
+  if (scroll_[page_] > new_max) {
+    // 内容缩短或首次测量后立即钳制，下一帧即处于合法范围，不出现底部回弹。
+    scroll_[page_] = new_max;
+    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+  }
+  if (content_height > viewport.Height()) {
+    const float visible = viewport.Height() / content_height;
+    const float travel = std::max(1.0f, content_height - viewport.Height());
+    page_track_ = RectF{viewport.right + 4.0f, viewport.top, viewport.right + 10.0f,
+                        viewport.bottom};
+    ui::DrawScrollbar(canvas, palette, page_track_, scroll_[page_] / travel, visible);
+    AddHit(kPageScrollTrack, page_track_, WF(S::kCommonScrollBar), L"scrollbar");
+  } else {
+    page_track_ = RectF{};
+  }
+
+  if (DraftBarVisible()) {
+    ShowDraftBar(canvas, viewport);
+  } else if (status_error_ && !status_.empty()) {
+    ui::TextStyle error_style = ui::CaptionStyle(tokens());
+    canvas.DrawText(Utf8ToUtf16(status_),
+                    RectF{viewport.left, body.bottom - 24.0f, viewport.right,
+                          body.bottom - 4.0f},
+                    error_style, palette.error);
+  }
+  if (popup_.owner != 0) RenderPopup(canvas);
+  if (!capture_mode_ && !sync_pending_) {
+    sync_pending_ = true;
+    if (!PostMessageW(hwnd_, kMsgSyncEdits, 0, 0)) sync_pending_ = false;
+  }
+}
+
+void ManagementWindow::RenderSidebar(ui::Canvas& canvas, const RectF& body) {
+  const ui::Palette& palette = theme().palette;
+  const RectF sidebar = SidebarRect();
+  canvas.FillRect(sidebar, palette.sidebar);
+  canvas.DrawLine(sidebar.right - 0.5f, body.top, sidebar.right - 0.5f, body.bottom,
+                  palette.divider, 1.0f);
+  const float x = sidebar.left + 20.0f;
+  const float top = body.top + 20.0f;
+  const RectF brand_icon{x, top, x + 34.0f, top + 34.0f};
+  canvas.FillRoundRect(brand_icon, 10.0f, palette.accent);
+  const float square = 7.0f;
+  const float gap = 3.0f;
+  const float origin_x = brand_icon.left + 9.0f;
+  const float origin_y = brand_icon.top + 9.0f;
+  for (int row = 0; row < 2; ++row) {
+    for (int column = 0; column < 2; ++column) {
+      canvas.FillRoundRect(RectF{origin_x + column * (square + gap),
+                                 origin_y + row * (square + gap),
+                                 origin_x + column * (square + gap) + square,
+                                 origin_y + row * (square + gap) + square},
+                           2.0f, palette.white);
+    }
+  }
+  ui::TextStyle name_style = ui::SectionStyle(tokens());
+  name_style.weight = 600;
+  canvas.DrawText(WF(S::kAppTitle), RectF{x + 44.0f, top, sidebar.right - 12.0f, top + 22.0f},
+                  name_style, palette.text);
+  ui::TextStyle caption = ui::CaptionStyle(tokens());
+  canvas.DrawText(L"v" + Utf8ToUtf16(host_ ? host_->Version() : "0.0.0"),
+                  RectF{x + 44.0f, top + 20.0f, sidebar.right - 12.0f, top + 36.0f}, caption,
+                  palette.secondary);
+
+  const float nav_x = sidebar.left + 12.0f;
+  const float nav_width = sidebar.Width() - 24.0f;
+  float nav_y = body.top + 76.0f;
+  const S nav_items[] = {S::kNavDesktop, S::kNavAdd,     S::kNavAppearance,
+                         S::kNavExtensions, S::kNavSettings, S::kNavAbout};
+  const wchar_t glyphs[] = {0xE7F4, 0xE710, 0xE790, 0xE74C, 0xE713, 0xE946};
+  for (int i = 0; i < 6; ++i) {
+    const RectF item{nav_x, nav_y, nav_x + nav_width, nav_y + 36.0f};
+    ui::ControlState state;
+    state.selected = page_ == i;
+    state.hover = hover_id_ == NavIdForPage(i);
+    state.pressed = pressed_id_ == NavIdForPage(i);
+    state.focused = focus_id_ == NavIdForPage(i);
+    ui::DrawNavItem(canvas, palette, item, glyphs[i], WF(nav_items[i]), state, 8.0f);
+    AddHit(NavIdForPage(i), item, WF(nav_items[i]), L"tab", !state.selected,
+           WF(nav_items[i]));
+    if (!state.selected) focus_order_.push_back(NavIdForPage(i));
+    nav_y += 40.0f;
+  }
+
+  const float editor_y = body.bottom - 76.0f;
+  const RectF editor_card{nav_x, editor_y, nav_x + nav_width, editor_y + 60.0f};
+  ui::DrawCard(canvas, palette, editor_card, 10.0f, hover_id_ == kOpenEditor);
+  canvas.FillRoundRect(RectF{editor_card.left + 10.0f, editor_card.top + 14.0f,
+                             editor_card.left + 34.0f, editor_card.top + 38.0f},
+                       7.0f, palette.selected);
+  canvas.DrawGlyph(0xE70F, RectF{editor_card.left + 13.0f, editor_card.top + 17.0f,
+                                editor_card.left + 31.0f, editor_card.top + 35.0f},
+                   14.0f, palette.accent);
+  ui::TextStyle editor_title = ui::BodyStyle(tokens());
+  editor_title.weight = 600;
+  canvas.DrawText(WF(S::kNavEditor),
+                  RectF{editor_card.left + 42.0f, editor_card.top + 10.0f,
+                        editor_card.right - 8.0f, editor_card.top + 32.0f},
+                  editor_title, palette.text);
+  canvas.DrawText(WF(S::kNavEditorShort),
+                  RectF{editor_card.left + 42.0f, editor_card.top + 30.0f,
+                        editor_card.right - 8.0f, editor_card.top + 48.0f},
+                  caption, palette.secondary);
+  AddHit(kOpenEditor, editor_card, WF(S::kNavEditor), L"button");
+}
+
+void ManagementWindow::RenderHeader(ui::Canvas& canvas, const RectF& body, int title_id,
+                                    int subtitle_id, bool desktop_actions) {
+  const ui::Palette& palette = theme().palette;
+  const RectF sidebar = SidebarRect();
+  const float left = sidebar.right + 24.0f;
+  float right = body.right - 24.0f;
+  if (desktop_actions) {
+    const float editor_width = 148.0f;
+    const float add_width = 112.0f;
+    const float gap = 8.0f;
+    const float total = editor_width + add_width + gap;
+    const RectF editor_rect{right - total, body.top + 22.0f, right - add_width - gap,
+                            body.top + 22.0f + 32.0f};
+    const RectF add_rect{right - add_width, body.top + 22.0f, right, body.top + 54.0f};
+    DrawActionButton(canvas, kOpenEditorHeader, editor_rect, WF(S::kEditorOpen),
+                     ui::ButtonKind::kSecondary);
+    DrawActionButton(canvas, kAddWidget, add_rect, L"+ " + WF(S::kNavAdd),
+                     ui::ButtonKind::kPrimary);
+    right -= total + 16.0f;
+  }
+  ui::TextStyle title = ui::TitleStyle(tokens());
+  canvas.DrawText(WF(static_cast<S>(title_id)),
+                  RectF{left, body.top + 20.0f, right, body.top + 50.0f}, title, palette.text);
+  ui::TextStyle subtitle = ui::CaptionStyle(tokens());
+  canvas.DrawText(WF(static_cast<S>(subtitle_id)),
+                  RectF{left, body.top + 50.0f, right, body.top + 70.0f}, subtitle,
+                  palette.secondary);
+}
+
+void ManagementWindow::ShowDraftBar(ui::Canvas& canvas, const RectF& viewport) {
+  const ui::Palette& palette = theme().palette;
+  const float top = viewport.bottom + 8.0f;
+  const RectF bar{viewport.left, top, viewport.right + 14.0f, top + 44.0f};
+  DrawCard(canvas, bar);
+  // 固定操作区只显示真实错误；已加载/已应用等常驻提示不再占用底部。
+  if (status_error_ && !status_.empty()) {
+    ui::TextStyle hint = ui::CaptionStyle(tokens());
+    hint.wrap = true;
+    canvas.DrawText(Utf8ToUtf16(status_),
+                    RectF{bar.left + 14.0f, bar.top + 4.0f, bar.right - 310.0f,
+                          bar.bottom - 4.0f},
+                    hint, palette.error);
+  }
+  const float height = 32.0f;
+  const float bottom = bar.bottom - 6.0f;
+  const RectF save{bar.right - 112.0f, bottom - height, bar.right - 14.0f, bottom};
+  const RectF apply{save.left - 8.0f - 94.0f, bottom - height, save.left - 8.0f, bottom};
+  const RectF cancel{apply.left - 8.0f - 94.0f, bottom - height, apply.left - 8.0f, bottom};
+  DrawActionButton(canvas, kDraftCancel, cancel, WF(S::kCommonCancel),
+                   ui::ButtonKind::kSecondary);
+  DrawActionButton(canvas, kDraftApply, apply, WF(S::kDraftApply),
+                   ui::ButtonKind::kSecondary,
+                   !(CurrentDraft() && CurrentDraft()->dirty));
+  DrawActionButton(canvas, kDraftSave, save, WF(S::kDraftSave),
+                   ui::ButtonKind::kPrimary);
+}
+
+void ManagementWindow::DrawSectionTitle(ui::Canvas& canvas, const RectF& rect,
+                                        const std::wstring& text,
+                                        const std::wstring& subtitle) {
+  const ui::Palette& palette = theme().palette;
+  ui::TextStyle style = ui::SectionStyle(tokens());
+  canvas.DrawText(text, RectF{rect.left, rect.top, rect.right, rect.top + 24.0f}, style,
+                  palette.text);
+  if (!subtitle.empty()) {
+    ui::TextStyle caption = ui::CaptionStyle(tokens());
+    caption.wrap = true;
+    caption.valign = ui::TextVAlign::kTop;
+    canvas.DrawText(subtitle,
+                    RectF{rect.left, rect.top + 26.0f, rect.right, rect.top + 48.0f},
+                    caption, palette.secondary);
+  }
+}
+
+void ManagementWindow::DrawLabel(ui::Canvas& canvas, const RectF& rect,
+                                 const std::wstring& text, const ui::Color& color,
+                                 bool section) {
+  ui::TextStyle style = section ? ui::SectionStyle(tokens()) : ui::BodyStyle(tokens());
+  style.wrap = true;
+  canvas.DrawText(text, rect, style, color);
+}
+
+bool ManagementWindow::DrawActionButton(ui::Canvas& canvas, int id, const RectF& rect,
+                                        const std::wstring& label, ui::ButtonKind kind,
+                                        bool disabled, const std::wstring& tooltip) {
+  const ui::Palette& palette = theme().palette;
+  ui::ControlState state;
+  state.hover = hover_id_ == id;
+  state.pressed = pressed_id_ == id;
+  state.focused = focus_id_ == id;
+  state.disabled = disabled;
+  ui::DrawButton(canvas, palette, rect, label, state, kind, tokens().radii.control);
+  AddHit(id, rect, label, L"button", !disabled, tooltip, disabled);
+  if (!disabled) focus_order_.push_back(id);
+  return !disabled;
+}
+
+void ManagementWindow::DrawCard(ui::Canvas& canvas, const RectF& rect) {
+  ui::DrawCard(canvas, theme().palette, rect, tokens().radii.card, false);
+}
+
+void ManagementWindow::AddHit(int id, const RectF& rect, const std::wstring& name,
+                              const std::wstring& role, bool focusable,
+                              const std::wstring& tooltip, bool disabled) {
+  HitTarget target;
+  target.id = id;
+  target.rect = rect;
+  target.clip = current_clip_.Width() > 0.0f ? current_clip_ : body_rect();
+  target.name = name;
+  target.role = role;
+  target.tooltip = tooltip;
+  target.focusable = focusable;
+  target.disabled = disabled;
+  hits_.push_back(std::move(target));
+}
+
+const ManagementWindow::HitTarget* ManagementWindow::HitTest(float x, float y) const {
+  if (popup_.owner != 0) {
+    if (!popup_rect_.Contains(x, y)) return nullptr;
+    for (auto it = hits_.rbegin(); it != hits_.rend(); ++it) {
+      if (it->id >= kPopupItemBase && it->rect.Contains(x, y) && it->clip.Contains(x, y)) {
+        return &*it;
+      }
+    }
+    return nullptr;
+  }
+  for (auto it = hits_.rbegin(); it != hits_.rend(); ++it) {
+    if (it->rect.Contains(x, y) && it->clip.Contains(x, y)) return &*it;
+  }
+  return nullptr;
+}
+
+void ManagementWindow::ClearHits() { hits_.clear(); }
+
+void ManagementWindow::DrawTextInput(ui::Canvas& canvas, int id, const RectF& frame,
+                                     const std::string& value, bool multiline, bool read_only,
+                                     int max_chars, bool error) {
+  const ui::Palette& palette = theme().palette;
+  const std::string effective = FieldValue(id, value);
+  ui::ControlState state;
+  state.focused = focus_id_ == id;
+  state.disabled = read_only;
+  state.error = error;
+  ui::DrawInputFrame(canvas, palette, frame, state, tokens().radii.control);
+  if (capture_mode_) {
+    ui::TextStyle style = ui::BodyStyle(tokens());
+    style.valign = multiline ? ui::TextVAlign::kTop : ui::TextVAlign::kCenter;
+    style.wrap = multiline;
+    style.ellipsis = !multiline;
+    const RectF inner = frame.Inset(1.5f);
+    canvas.DrawText(Utf8ToUtf16(effective), RectF{inner.left + 9.0f, inner.top + 2.0f,
+                                                  inner.right - 9.0f, inner.bottom - 2.0f},
+                    style, palette.text);
+  }
+  AddHit(id, frame, L"", L"edit", true);
+  focus_order_.push_back(id);
+  EditSpec spec;
+  spec.id = id;
+  spec.value = effective;
+  spec.frame = frame;
+  spec.multiline = multiline;
+  spec.read_only = read_only;
+  spec.max_chars = max_chars;
+  desired_edits_.push_back(std::move(spec));
+}
+
+void ManagementWindow::DrawSelector(ui::Canvas& canvas, int id, const RectF& frame,
+                                    const std::wstring& value, bool disabled) {
+  const ui::Palette& palette = theme().palette;
+  ui::ControlState state;
+  state.hover = hover_id_ == id;
+  state.pressed = pressed_id_ == id;
+  state.focused = focus_id_ == id;
+  state.disabled = disabled;
+  ui::DrawDropdownFrame(canvas, palette, frame, value, state, tokens().radii.control);
+  AddHit(id, frame, value, L"combobox", !disabled, L"", disabled);
+  if (!disabled) focus_order_.push_back(id);
+}
+
+void ManagementWindow::DrawSlider(ui::Canvas& canvas, int id, const RectF& track, float value) {
+  const ui::Palette& palette = theme().palette;
+  const RectF bar{track.left, track.Center().y - 2.0f, track.right, track.Center().y + 2.0f};
+  canvas.FillRoundRect(bar, 2.0f, palette.control);
+  const float width = bar.Width() * std::clamp(value, 0.0f, 1.0f);
+  if (width > 0.0f) {
+    canvas.FillRoundRect(RectF{bar.left, bar.top, bar.left + width, bar.bottom}, 2.0f,
+                         palette.accent);
+  }
+  const float knob_x = bar.left + width;
+  canvas.FillCircle(knob_x, bar.Center().y, 8.0f, palette.card);
+  canvas.FillCircle(knob_x, bar.Center().y, 6.0f, palette.accent);
+  if (focus_id_ == id) {
+    canvas.DrawFocusRing(RectF{knob_x - 10.0f, bar.Center().y - 10.0f, knob_x + 10.0f,
+                               bar.Center().y + 10.0f},
+                         10.0f, palette.focus, 2.0f);
+  }
+  AddHit(id, track.Inset(-10.0f), WF(S::kAppearanceOpacity), L"slider");
+  focus_order_.push_back(id);
+  opacity_track_ = track;
+}
+
+void ManagementWindow::DrawToggleRow(ui::Canvas& canvas, int id, const RectF& rect,
+                                     const std::wstring& label, const std::wstring& note,
+                                     bool on, bool disabled) {
+  const ui::Palette& palette = theme().palette;
+  const bool hover = hover_id_ == id;
+  if (hover && !disabled) canvas.FillRoundRect(rect, 8.0f, palette.hover);
+  if (focus_id_ == id) canvas.DrawFocusRing(rect.Inset(1.0f), 8.0f, palette.focus, 2.0f);
+  ui::TextStyle body = ui::BodyStyle(tokens());
+  if (note.empty()) {
+    // 单行开关文案与右侧开关共用同一条垂直中心线。
+    canvas.DrawText(label, RectF{rect.left + 8.0f, rect.top, rect.right - 60.0f, rect.bottom},
+                    body, disabled ? palette.disabled : palette.text);
+  } else {
+    const float block_top = rect.Center().y - 20.0f;
+    canvas.DrawText(label,
+                    RectF{rect.left + 8.0f, block_top, rect.right - 60.0f, block_top + 24.0f},
+                    body, disabled ? palette.disabled : palette.text);
+    ui::TextStyle caption = ui::CaptionStyle(tokens());
+    caption.wrap = true;
+    caption.valign = ui::TextVAlign::kTop;
+    canvas.DrawText(note,
+                    RectF{rect.left + 8.0f, block_top + 24.0f, rect.right - 60.0f,
+                          rect.bottom - 2.0f},
+                    caption, palette.secondary);
+  }
+  ui::ControlState state;
+  state.hover = hover;
+  state.pressed = pressed_id_ == id;
+  state.focused = focus_id_ == id;
+  state.disabled = disabled;
+  const RectF toggle_rect{rect.right - 48.0f, rect.Center().y - 11.0f, rect.right - 10.0f,
+                          rect.Center().y + 11.0f};
+  ui::DrawToggle(canvas, palette, toggle_rect, on, state);
+  AddHit(id, rect, label, L"checkbox", !disabled, L"", disabled);
+  if (!disabled) focus_order_.push_back(id);
+}
+
+void ManagementWindow::DrawChoiceRow(ui::Canvas& canvas, int id, const RectF& rect,
+                                     const std::wstring& label,
+                                     const std::vector<std::wstring>& choices, int selected,
+                                     bool disabled) {
+  const ui::Palette& palette = theme().palette;
+  ui::TextStyle body = ui::BodyStyle(tokens());
+  canvas.DrawText(label, RectF{rect.left, rect.top, rect.right, rect.top + 24.0f}, body,
+                  disabled ? palette.disabled : palette.text);
+  const float segment_top = rect.top + (label.empty() ? 4.0f : 24.0f);
+  const float total_width = rect.Width();
+  const float gap = 4.0f;
+  const float width = (total_width - gap * static_cast<float>(choices.size() - 1)) /
+                      static_cast<float>(choices.size());
+  for (size_t i = 0; i < choices.size(); ++i) {
+    const int choice_id = id + static_cast<int>(i);
+    const RectF item{rect.left + static_cast<float>(i) * (width + gap), segment_top,
+                     rect.left + static_cast<float>(i) * (width + gap) + width,
+                     segment_top + 24.0f};
+    ui::ControlState state;
+    state.selected = static_cast<int>(i) == selected;
+    state.hover = hover_id_ == choice_id;
+    state.pressed = pressed_id_ == choice_id;
+    state.focused = focus_id_ == choice_id;
+    state.disabled = disabled;
+    if (state.selected) {
+      canvas.FillRoundRect(item, 7.0f, palette.selected);
+      canvas.StrokeRoundRect(item, 7.0f, palette.accent, 1.0f);
+    } else {
+      ui::DrawButton(canvas, palette, item, choices[i], state, ui::ButtonKind::kSecondary,
+                     tokens().radii.control);
+    }
+    if (state.selected) {
+      ui::TextStyle choice_style = ui::BodyStyle(tokens());
+      choice_style.align = ui::TextAlign::kCenter;
+      choice_style.weight = 600;
+      canvas.DrawText(choices[i],
+                      RectF{item.left + 8.0f, item.top, item.right - 8.0f, item.bottom},
+                      choice_style, disabled ? palette.disabled : palette.accent);
+    }
+    AddHit(choice_id, item, choices[i], L"radio", !disabled, L"", disabled);
+    if (!disabled) focus_order_.push_back(choice_id);
+  }
+}
+
+void ManagementWindow::SetStatus(const std::wstring& text, bool error) {
+  status_ = Utf16ToUtf8(text);
+  status_error_ = error;
+  Invalidate();
+}
+
+void ManagementWindow::SetStatusError(const std::string& error) {
+  SetStatus(Utf8ToUtf16(i18n::F(S::kStatusSaveFailed, error)), true);
+}
+
+float ManagementWindow::RenderDesktopPage(ui::Canvas& canvas, const RectF& viewport,
+                                          float scroll) {
+  (void)scroll;
+  const ui::Palette& palette = theme().palette;
+  const float width = viewport.Width();
+  const float list_width = std::clamp(width * 0.44f, 250.0f, 390.0f);
+  const RectF list_card{viewport.left, viewport.top, viewport.left + list_width,
+                        viewport.bottom};
+  DrawCard(canvas, list_card);
+
+  ui::TextStyle section = ui::SectionStyle(tokens());
+  canvas.DrawText(WF(S::kNavDesktop),
+                  RectF{list_card.left + 16.0f, list_card.top + 12.0f,
+                        list_card.right - 16.0f, list_card.top + 36.0f},
+                  section, palette.text);
+  ui::TextStyle caption = ui::CaptionStyle(tokens());
+  caption.align = ui::TextAlign::kRight;
+  canvas.DrawText(Utf8ToUtf16(i18n::F(S::kDeskCount, std::to_string(widget_ids_.size()))),
+                  RectF{list_card.left + 16.0f, list_card.top + 14.0f,
+                        list_card.right - 16.0f, list_card.top + 34.0f},
+                  caption, palette.secondary);
+
+  const float actions_height = 70.0f;
+  const RectF rows_area{list_card.left + 8.0f, list_card.top + 42.0f, list_card.right - 22.0f,
+                        list_card.bottom - actions_height - 8.0f};
+  if (widget_ids_.empty()) {
+    ui::TextStyle empty = ui::BodyStyle(tokens());
+    empty.wrap = true;
+    empty.align = ui::TextAlign::kCenter;
+    canvas.DrawText(WF(S::kDeskEmpty),
+                    RectF{rows_area.left + 12.0f, rows_area.top + 30.0f,
+                          rows_area.right - 12.0f, rows_area.top + 120.0f},
+                    empty, palette.secondary);
+  } else {
+    const float row_height = viewport.Height() < 500.0f ? 48.0f : 54.0f;
+    const float visible_height = rows_area.Height();
+    const float total_height = static_cast<float>(widget_ids_.size()) * (row_height + 4.0f);
+    const float max_list_scroll = std::max(0.0f, total_height - visible_height);
+    list_scroll_ = std::clamp(list_scroll_, 0.0f, max_list_scroll);
+    canvas.PushClip(rows_area);
+    for (size_t i = 0; i < widget_ids_.size(); ++i) {
+      const float top = rows_area.top + static_cast<float>(i) * (row_height + 4.0f) - list_scroll_;
+      if (top + row_height < rows_area.top || top > rows_area.bottom) continue;
+      const config::Widget* widget = nullptr;
+      for (const auto& candidate : host_->Config().widgets) {
+        if (candidate.id == widget_ids_[i]) {
+          widget = &candidate;
+          break;
+        }
+      }
+      if (!widget) continue;
+      const bool selected = widget->id == selected_widget_id_;
+      const RectF row{rows_area.left, top, rows_area.right, top + row_height};
+      const bool hover = hover_id_ == kWidgetRowBase + static_cast<int>(i);
+      canvas.FillRoundRect(row, 8.0f,
+                           selected ? palette.selected
+                                    : (hover ? palette.hover : WithAlpha(palette.control, 0.0f)));
+      // 选中态保留蓝色描边框，不使用左侧竖线；hover 与键盘焦点独立绘制。
+      if (selected) {
+        canvas.StrokeRoundRect(row, 8.0f, WithAlpha(palette.accent, 0.85f), 1.5f);
+      }
+      const RectF icon{row.left + 12.0f, row.Center().y - 14.0f, row.left + 40.0f,
+                       row.Center().y + 14.0f};
+      canvas.FillRoundRect(icon, 8.0f,
+                           selected ? WithAlpha(palette.accent, 0.20f) : palette.control);
+      const wchar_t glyph = [&]() {
+        switch (widget->type) {
+          case config::WidgetType::kNote: return L'\uE70F';
+          case config::WidgetType::kTodo: return L'\uE73A';
+          case config::WidgetType::kCalendar: return L'\uE787';
+          case config::WidgetType::kClock: return L'\uE823';
+          case config::WidgetType::kData: return L'\uE9D9';
+          default: return L'\uE7C3';
+        }
+      }();
+      canvas.DrawGlyph(glyph, icon, 15.0f, selected ? palette.accent : palette.secondary);
+      ui::TextStyle name = ui::BodyStyle(tokens());
+      name.weight = selected ? 600 : 400;
+      canvas.DrawText(DisplayName(*widget),
+                      RectF{row.left + 50.0f, row.top + 8.0f, row.right - 70.0f,
+                            row.top + 29.0f},
+                      name, palette.text);
+      std::wstring detail = TypeLabel(widget->type) + L" · " +
+                            MonitorLabel(widget->monitor);
+      if (!host_->IsWidgetVisible(widget->id)) detail += L" · " + WF(S::kDeskStatusHidden);
+      ui::TextStyle detail_style = ui::CaptionStyle(tokens());
+      canvas.DrawText(detail,
+                      RectF{row.left + 50.0f, row.top + 28.0f, row.right - 24.0f,
+                            row.bottom - 4.0f},
+                      detail_style, palette.secondary);
+      const bool visible = host_->IsWidgetVisible(widget->id);
+      const ui::Color dot = visible ? palette.success : palette.secondary;
+      canvas.FillCircle(row.right - 18.0f, row.top + 18.0f, 3.5f, dot);
+      AddHit(kWidgetRowBase + static_cast<int>(i), row, DisplayName(*widget), L"listitem");
+      focus_order_.push_back(kWidgetRowBase + static_cast<int>(i));
+    }
+    canvas.PopClip();
+    list_extent_ = total_height;
+    if (total_height > visible_height) {
+      const float fraction = visible_height / total_height;
+      list_track_ = RectF{list_card.right - 12.0f, rows_area.top,
+                          list_card.right - 6.0f, rows_area.bottom};
+      ui::DrawScrollbar(canvas, palette, list_track_,
+                        max_list_scroll > 0.0f ? list_scroll_ / max_list_scroll : 0.0f,
+                        fraction);
+      AddHit(kListScrollTrack, list_track_, WF(S::kCommonScrollBar), L"scrollbar");
+    } else {
+      list_track_ = RectF{};
+    }
+  }
+
+  const bool has_selection = HasWidget();
+  const float actions_top = list_card.bottom - actions_height + 4.0f;
+  const float button_gap = 6.0f;
+  const float button_width = (list_card.Width() - 24.0f - button_gap * 2.0f) / 3.0f;
+  const struct {
+    int id;
+    S label;
+  } action_buttons[] = {{kBtnShow, S::kBtnShow},   {kBtnHide, S::kBtnHide},
+                        {kBtnLocate, S::kBtnLocate}, {kBtnRename, S::kBtnRename},
+                        {kBtnDuplicate, S::kBtnDuplicate}, {kBtnRemove, S::kBtnRemove}};
+  for (int i = 0; i < 6; ++i) {
+    const int row = i / 3;
+    const int column = i % 3;
+    const RectF button{list_card.left + 12.0f + column * (button_width + button_gap),
+                       actions_top + row * 32.0f,
+                       list_card.left + 12.0f + column * (button_width + button_gap) +
+                           button_width,
+                       actions_top + row * 32.0f + 28.0f};
+    DrawActionButton(canvas, action_buttons[i].id, button, WF(action_buttons[i].label),
+                     action_buttons[i].id == kBtnRemove ? ui::ButtonKind::kDanger
+                                                        : ui::ButtonKind::kSecondary,
+                     !has_selection);
+  }
+
+  const float panel_left = list_card.right + kRowGap;
+  const RectF panel{panel_left, viewport.top, viewport.right, viewport.bottom};
+  DrawCard(canvas, panel);
+  RenderDesktopProperties(canvas, panel);
+  return viewport.Height();
+}
+
+void ManagementWindow::RenderDesktopProperties(ui::Canvas& canvas, const RectF& panel) {
+  const ui::Palette& palette = theme().palette;
+  const config::Widget* widget = DraftWidget();
+  ui::TextStyle section = ui::SectionStyle(tokens());
+  canvas.DrawText(WF(S::kPropPanelTitle),
+                  RectF{panel.left + 16.0f, panel.top + 12.0f, panel.right - 16.0f,
+                        panel.top + 36.0f},
+                  section, palette.text);
+  if (!widget) {
+    ui::TextStyle hint = ui::BodyStyle(tokens());
+    hint.wrap = true;
+    hint.align = ui::TextAlign::kCenter;
+    canvas.DrawText(WF(S::kDeskSelectHint),
+                    RectF{panel.left + 24.0f, panel.top + 80.0f, panel.right - 24.0f,
+                          panel.top + 150.0f},
+                    hint, palette.secondary);
+    return;
+  }
+
+  ui::TextStyle label = ui::CaptionStyle(tokens());
+  canvas.DrawText(WF(S::kPropName), RectF{panel.left + 16.0f, panel.top + 42.0f,
+                                          panel.left + 68.0f, panel.top + 64.0f},
+                  label, palette.secondary);
+  DrawTextInput(canvas, kNameEdit,
+                RectF{panel.left + 70.0f, panel.top + 42.0f, panel.right - 16.0f,
+                      panel.top + 72.0f},
+                DisplayName(*widget).empty() ? Utf16ToUtf8(DisplayName(*widget))
+                                             : Utf16ToUtf8(DisplayName(*widget)),
+                false, false, 120, error_field_ == kNameEdit);
+
+  const float tabs_top = panel.top + 82.0f;
+  const float gap = 4.0f;
+  const float tab_width = (panel.Width() - 32.0f - gap * 4.0f) / 5.0f;
+  const S tabs[] = {S::kPropContentTab, S::kPropAppearanceTab, S::kPropPositionTab,
+                    S::kPropInteractionTab, S::kPropLayerTab};
+  for (int i = 0; i < 5; ++i) {
+    const int id = kPropTabBase + i;
+    const RectF tab{panel.left + 16.0f + i * (tab_width + gap), tabs_top,
+                    panel.left + 16.0f + i * (tab_width + gap) + tab_width,
+                    tabs_top + 30.0f};
+    ui::ControlState state;
+    state.selected = property_tab_ == i;
+    state.hover = hover_id_ == id;
+    state.pressed = pressed_id_ == id;
+    state.focused = focus_id_ == id;
+    if (state.selected) {
+      canvas.FillRoundRect(tab, 7.0f, palette.selected);
+      canvas.StrokeRoundRect(tab, 7.0f, WithAlpha(palette.accent, 0.75f), 1.0f);
+      ui::TextStyle tab_style = ui::CaptionStyle(tokens());
+      tab_style.align = ui::TextAlign::kCenter;
+      tab_style.weight = 600;
+      canvas.DrawText(WF(tabs[i]), tab.Inset(4.0f), tab_style, palette.accent);
+    } else {
+      ui::DrawTab(canvas, palette, tab, WF(tabs[i]), state, 7.0f);
+    }
+    AddHit(id, tab, WF(tabs[i]), L"tab");
+    focus_order_.push_back(id);
+  }
+
+  const RectF form{panel.left + 16.0f, tabs_top + 40.0f, panel.right - 26.0f,
+                   panel.bottom - 12.0f};
+  property_form_ = form;
+  canvas.PushClip(form);
+  current_clip_ = form;
+  const float extent = RenderPropertiesForTab(canvas, form, property_tab_, *widget);
+  current_clip_ = body_rect();
+  canvas.PopClip();
+  property_extent_ = extent;
+  const float max_scroll = std::max(0.0f, extent - form.Height());
+  if (property_scroll_ > max_scroll) {
+    property_scroll_ = max_scroll;
+    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+  }
+  if (extent > form.Height()) {
+    property_track_ = RectF{form.right + 4.0f, form.top, form.right + 10.0f, form.bottom};
+    ui::DrawScrollbar(canvas, theme().palette, property_track_,
+                      property_scroll_ / std::max(1.0f, max_scroll),
+                      form.Height() / extent);
+    AddHit(kPropertyScrollTrack, property_track_, WF(S::kCommonScrollBar), L"scrollbar");
+  } else {
+    property_scroll_ = 0.0f;
+    property_track_ = RectF{};
+  }
+}
+
+float ManagementWindow::RenderPropertiesForTab(ui::Canvas& canvas, const RectF& area, int tab,
+                                               const config::Widget& widget) {
+  const ui::Palette& palette = theme().palette;
+  const float row_height = 38.0f;
+  float y = area.top - property_scroll_;
+  const auto field = [&](const std::wstring& label, int id, const std::string& value,
+                         bool multiline = false) {
+    ui::TextStyle caption = ui::CaptionStyle(tokens());
+    canvas.DrawText(label, RectF{area.left, y + 6.0f, area.left + 88.0f, y + 30.0f}, caption,
+                    palette.secondary);
+    const float height = multiline ? 88.0f : 32.0f;
+    DrawTextInput(canvas, id,
+                  RectF{area.left + 92.0f, y, area.right, y + height}, value, multiline, false,
+                  0, error_field_ == id);
+    y += height + 6.0f;
+  };
+  const auto two_fields = [&](const std::wstring& left_label, int left_id,
+                              const std::string& left_value, const std::wstring& right_label,
+                              int right_id, const std::string& right_value) {
+    ui::TextStyle caption = ui::CaptionStyle(tokens());
+    const float half = (area.Width() - 8.0f) / 2.0f;
+    canvas.DrawText(left_label, RectF{area.left, y + 6.0f, area.left + 66.0f, y + 30.0f},
+                    caption, palette.secondary);
+    DrawTextInput(canvas, left_id,
+                  RectF{area.left + 70.0f, y, area.left + half - 4.0f, y + 32.0f},
+                  left_value, false, false, 0, error_field_ == left_id);
+    canvas.DrawText(right_label,
+                    RectF{area.left + half + 4.0f, y + 6.0f, area.left + half + 70.0f,
+                          y + 30.0f},
+                    caption, palette.secondary);
+    DrawTextInput(canvas, right_id,
+                  RectF{area.left + half + 74.0f, y, area.right, y + 32.0f}, right_value,
+                  false, false, 0, error_field_ == right_id);
+    y += row_height;
+  };
+
+  switch (tab) {
+    case 0: {
+      switch (widget.type) {
+        case config::WidgetType::kNote: {
+          const content::Note* note = host_->Content().FindNote(widget.note_id);
+          if (!note) {
+            const bool trashed =
+                host_->Content().FindTrashEntity("note", widget.note_id) != nullptr;
+            const std::wstring message =
+                Utf8ToUtf16(i18n::T(trashed ? S::kNoteInTrash : S::kNoteMissingBody));
+            ui::TextStyle preview_style = ui::BodyStyle(tokens());
+            preview_style.wrap = true;
+            preview_style.valign = ui::TextVAlign::kTop;
+            canvas.FillRoundRect(RectF{area.left, y, area.right, y + 92.0f}, 8.0f,
+                                 palette.control);
+            canvas.DrawText(message,
+                            RectF{area.left + 10.0f, y + 8.0f, area.right - 10.0f,
+                                  y + 84.0f},
+                            preview_style, palette.warning);
+            y += 100.0f;
+            DrawActionButton(canvas, kNoteFix,
+                             RectF{area.left, y, area.right, y + 30.0f},
+                             WF(trashed ? S::kNoteRestoreAction : S::kNoteCreateNew),
+                             ui::ButtonKind::kPrimary);
+            y += 38.0f;
+            break;
+          }
+          std::wstring preview = Utf8ToUtf16(note->body);
+          if (preview.empty()) preview = WF(S::kPropNotePreviewEmpty);
+          ui::TextStyle preview_style = ui::BodyStyle(tokens());
+          preview_style.wrap = true;
+          preview_style.ellipsis = true;
+          preview_style.valign = ui::TextVAlign::kTop;
+          canvas.FillRoundRect(RectF{area.left, y, area.right, y + 92.0f}, 8.0f,
+                               palette.control);
+          canvas.DrawText(preview,
+                          RectF{area.left + 10.0f, y + 8.0f, area.right - 10.0f,
+                                y + 84.0f},
+                          preview_style, palette.secondary);
+          y += 100.0f;
+          const float note_button = (area.Width() - 8.0f) / 2.0f;
+          DrawActionButton(canvas, kNoteEdit,
+                           RectF{area.left, y, area.left + note_button, y + 30.0f},
+                           WF(S::kPropNoteEdit), ui::ButtonKind::kSecondary);
+          DrawActionButton(canvas, kNoteDelete,
+                           RectF{area.left + note_button + 8.0f, y, area.right, y + 30.0f},
+                           WF(S::kPropNoteDelete), ui::ButtonKind::kDanger);
+          y += 38.0f;
+          break;
+        }
+        case config::WidgetType::kTodo: {
+          ui::TextStyle caption = ui::CaptionStyle(tokens());
+          canvas.DrawText(WF(S::kPropTodoList),
+                          RectF{area.left, y + 6.0f, area.left + 88.0f, y + 30.0f}, caption,
+                          palette.secondary);
+          const content::TaskList* list = host_->Content().FindList(todo_list_value_);
+          DrawSelector(canvas, kTodoSelect,
+                       RectF{area.left + 92.0f, y, area.right, y + 32.0f},
+                       list ? Utf8ToUtf16(list->name) : WF(S::kCommonNone));
+          y += row_height;
+          if (!list) {
+            ui::TextStyle missing = ui::CaptionStyle(tokens());
+            missing.wrap = true;
+            canvas.DrawText(WF(S::kTodoListMissingHint),
+                            RectF{area.left, y, area.right, y + 32.0f}, missing,
+                            palette.warning);
+            y += 36.0f;
+            DrawActionButton(canvas, kTodoFix,
+                             RectF{area.left, y, area.right, y + 30.0f},
+                             WF(S::kTodoListMissingAction), ui::ButtonKind::kPrimary);
+            y += 38.0f;
+          }
+          const float todo_button = (area.Width() - 12.0f) / 3.0f;
+          DrawActionButton(canvas, kTodoNew,
+                           RectF{area.left, y, area.left + todo_button, y + 28.0f},
+                           WF(S::kBtnNewList), ui::ButtonKind::kSecondary);
+          DrawActionButton(canvas, kTodoRename,
+                           RectF{area.left + todo_button + 6.0f, y,
+                                 area.left + todo_button * 2.0f + 6.0f, y + 28.0f},
+                           WF(S::kBtnRename), ui::ButtonKind::kSecondary, !list);
+          DrawActionButton(canvas, kTodoDelete,
+                           RectF{area.left + todo_button * 2.0f + 12.0f, y, area.right,
+                                 y + 28.0f},
+                           WF(S::kCommonDelete), ui::ButtonKind::kDanger, !list);
+          y += 36.0f;
+          DrawToggleRow(canvas, kTodoHideDone,
+                        RectF{area.left, y, area.right, y + 52.0f},
+                        WF(S::kPropTodoHideDone), L"", widget.hide_done);
+          y += 56.0f;
+          break;
+        }
+        case config::WidgetType::kCalendar:
+          break;
+        case config::WidgetType::kCountdown: {
+          field(WF(S::kPropName), kDataTitleEdit, widget.text);
+          field(WF(S::kCountdownTarget), kCountdownTargetEdit,
+                widget.countdown_target_unix_ms > 0
+                    ? FormatLocalDateTimeMs(widget.countdown_target_unix_ms, false)
+                    : std::string());
+          DrawToggleRow(canvas, kCountdownRemindToggle,
+                        RectF{area.left, y, area.right, y + 40.0f},
+                        WF(S::kCountdownRemind), L"", widget.countdown_remind);
+          y += 44.0f;
+          DrawActionButton(canvas, kCountdownReset,
+                           RectF{area.left, y, area.left + 160.0f, y + 30.0f},
+                           WF(S::kCountdownReset), ui::ButtonKind::kSecondary);
+          y += 38.0f;
+          ui::TextStyle hint = ui::CaptionStyle(tokens());
+          hint.wrap = true;
+          canvas.DrawText(WF(S::kCountdownEditHint),
+                          RectF{area.left, y, area.right, y + 48.0f}, hint,
+                          palette.secondary);
+          y += 56.0f;
+          break;
+        }
+        case config::WidgetType::kPomodoro: {
+          two_fields(WF(S::kPomodoroFocusMinutes), kPomodoroFocusEdit,
+                     std::to_string(widget.pomodoro_focus_minutes),
+                     WF(S::kPomodoroShortMinutes), kPomodoroShortEdit,
+                     std::to_string(widget.pomodoro_short_minutes));
+          two_fields(WF(S::kPomodoroLongMinutes), kPomodoroLongEdit,
+                     std::to_string(widget.pomodoro_long_minutes),
+                     WF(S::kPomodoroRoundsBeforeLong), kPomodoroRoundsEdit,
+                     std::to_string(widget.pomodoro_rounds_before_long));
+          DrawToggleRow(canvas, kPomodoroAutoToggle,
+                        RectF{area.left, y, area.right, y + 40.0f},
+                        WF(S::kPomodoroAutoStart), L"", widget.pomodoro_auto_start);
+          y += 44.0f;
+          const float pomodoro_button = (area.Width() - 12.0f) / 3.0f;
+          DrawActionButton(canvas, kPomodoroToggle,
+                           RectF{area.left, y, area.left + pomodoro_button, y + 30.0f},
+                           WF(widget.pomodoro_running ? S::kPomodoroPause : S::kPomodoroStart),
+                           ui::ButtonKind::kPrimary);
+          DrawActionButton(canvas, kPomodoroSkip,
+                           RectF{area.left + pomodoro_button + 6.0f, y,
+                                 area.left + pomodoro_button * 2.0f + 6.0f, y + 30.0f},
+                           WF(S::kPomodoroSkip), ui::ButtonKind::kSecondary);
+          DrawActionButton(canvas, kPomodoroReset,
+                           RectF{area.left + pomodoro_button * 2.0f + 12.0f, y, area.right,
+                                 y + 30.0f},
+                           WF(S::kPomodoroReset), ui::ButtonKind::kSecondary);
+          y += 38.0f;
+          ui::TextStyle phase = ui::CaptionStyle(tokens());
+          phase.wrap = true;
+          canvas.DrawText(
+              Utf8ToUtf16(i18n::F(S::kPomodoroRounds,
+                                   std::to_string(widget.pomodoro_completed_rounds + 1))),
+              RectF{area.left, y, area.right, y + 28.0f}, phase, palette.secondary);
+          y += 36.0f;
+          break;
+        }
+        case config::WidgetType::kQuickLaunch: {
+          if (widget.launches.empty()) {
+            ui::TextStyle hint = ui::CaptionStyle(tokens());
+            hint.wrap = true;
+            canvas.DrawText(WF(S::kLaunchEmpty),
+                            RectF{area.left, y, area.right, y + 44.0f}, hint,
+                            palette.secondary);
+            y += 50.0f;
+          }
+          const float row = 34.0f;
+          const float small_button = 40.0f;
+          for (size_t index = 0; index < widget.launches.size(); ++index) {
+            const auto& item = widget.launches[index];
+            const float buttons_width = small_button * 4.0f + 18.0f;
+            canvas.DrawText(Utf8ToUtf16(item.name),
+                            RectF{area.left, y, std::max(area.left + 20.0f,
+                                                        area.right - buttons_width),
+                                  y + row},
+                            ui::BodyStyle(tokens()), palette.text);
+            const int base = static_cast<int>(index);
+            DrawActionButton(canvas, kLaunchEditBase + base,
+                             RectF{area.right - buttons_width, y,
+                                   area.right - buttons_width + small_button, y + 28.0f},
+                             WF(S::kLaunchItemEdit), ui::ButtonKind::kSecondary);
+            DrawActionButton(canvas, kLaunchDeleteBase + base,
+                             RectF{area.right - buttons_width + small_button + 4.0f, y,
+                                   area.right - buttons_width + small_button * 2.0f + 4.0f,
+                                   y + 28.0f},
+                             WF(S::kLaunchItemDelete), ui::ButtonKind::kDanger);
+            DrawActionButton(canvas, kLaunchUpBase + base,
+                             RectF{area.right - buttons_width + small_button * 2.0f + 8.0f, y,
+                                   area.right - buttons_width + small_button * 3.0f + 8.0f,
+                                   y + 28.0f},
+                             L"↑", ui::ButtonKind::kSecondary);
+            DrawActionButton(canvas, kLaunchDownBase + base,
+                             RectF{area.right - buttons_width + small_button * 3.0f + 12.0f,
+                                   y,
+                                   area.right - buttons_width + small_button * 4.0f + 12.0f,
+                                   y + 28.0f},
+                             L"↓", ui::ButtonKind::kSecondary);
+            y += row + 2.0f;
+          }
+          DrawActionButton(canvas, kLaunchAddItem,
+                           RectF{area.left, y, area.left + 170.0f, y + 30.0f},
+                           WF(S::kLaunchAdd), ui::ButtonKind::kPrimary);
+          y += 38.0f;
+          break;
+        }
+        case config::WidgetType::kClock: {
+          DrawToggleRow(canvas, kDraggable + 100,
+                        RectF{area.left, y, area.right, y + 34.0f}, WF(S::kClockShowDate),
+                        L"", widget.clock_show_date);
+          y += 36.0f;
+          DrawToggleRow(canvas, kDraggable + 101,
+                        RectF{area.left, y, area.right, y + 34.0f},
+                        WF(S::kClockShowWeekday), L"", widget.clock_show_weekday);
+          y += 36.0f;
+          DrawToggleRow(canvas, kDraggable + 102,
+                        RectF{area.left, y, area.right, y + 34.0f}, WF(S::kClockUse24h),
+                        L"", widget.clock_24h);
+          y += 36.0f;
+          DrawToggleRow(canvas, kDraggable + 103,
+                        RectF{area.left, y, area.right, y + 34.0f},
+                        WF(S::kClockShowSeconds), L"", widget.clock_show_seconds);
+          y += 40.0f;
+          break;
+        }
+        case config::WidgetType::kData: {
+          field(WF(S::kPropName), kDataTitleEdit, widget.text);
+          ui::TextStyle caption = ui::CaptionStyle(tokens());
+          canvas.DrawText(WF(S::kPropAppearance),
+                          RectF{area.left, y + 6.0f, area.left + 88.0f, y + 30.0f}, caption,
+                          palette.secondary);
+          const bool detailed = data_layout_value_ == "detailed";
+          DrawSelector(canvas, kDataLayoutSelect,
+                       RectF{area.left + 92.0f, y, area.right, y + 32.0f},
+                       detailed ? WF(S::kDataDetailed) : WF(S::kDataCompact));
+          y += row_height;
+          break;
+        }
+        case config::WidgetType::kText: {
+          ui::TextStyle caption = ui::CaptionStyle(tokens());
+          canvas.DrawText(WF(S::kPropContent),
+                          RectF{area.left, y, area.right, y + 22.0f}, caption,
+                          palette.secondary);
+          y += 24.0f;
+          DrawTextInput(canvas, kContentTextEdit,
+                        RectF{area.left, y, area.right, y + 120.0f}, widget.text, true);
+          y += 128.0f;
+          break;
+        }
+        case config::WidgetType::kImage:
+          field(WF(S::kTypeImage), kImagePathEdit, widget.image);
+          break;
+        case config::WidgetType::kPlugin:
+          canvas.DrawText(WF(S::kTypePlugin) + L": " + Utf8ToUtf16(widget.plugin_id),
+                          RectF{area.left, y, area.right, y + 30.0f},
+                          ui::BodyStyle(tokens()), palette.secondary);
+          y += 38.0f;
+          break;
+        default:
+          canvas.DrawText(WF(S::kPropNothing),
+                          RectF{area.left, y, area.right, y + 30.0f},
+                          ui::BodyStyle(tokens()), palette.secondary);
+          y += 38.0f;
+          break;
+      }
+      break;
+    }
+    case 1: {
+      field(WF(S::kPropFontFamily), kFontFamilyEdit, widget.font_family);
+      field(WF(S::kPropFontSize), kFontSizeEdit,
+            widget.font_size > 0 ? FormatDouble(widget.font_size, 2) : std::string());
+      field(WF(S::kPropTextColor), kTextColorEdit, widget.text_color);
+      field(WF(S::kPropBgColor), kBgColorEdit, widget.background_color);
+      field(WF(S::kPropBgOpacity), kBgOpacityEdit,
+            widget.background_opacity >= 0 ? FormatDouble(widget.background_opacity, 2)
+                                           : std::string());
+      field(WF(S::kPropRadius), kRadiusEdit,
+            widget.panel_radius >= 0 ? FormatDouble(widget.panel_radius, 2) : std::string());
+      break;
+    }
+    case 2: {
+      ui::TextStyle caption = ui::CaptionStyle(tokens());
+      canvas.DrawText(WF(S::kPropMonitor),
+                      RectF{area.left, y + 6.0f, area.left + 88.0f, y + 30.0f}, caption,
+                      palette.secondary);
+      DrawSelector(canvas, kMonitorSelect,
+                   RectF{area.left + 92.0f, y, area.right, y + 32.0f},
+                   MonitorLabel(monitor_value_));
+      y += row_height;
+      const int anchor_index = pending_anchor_ >= 0
+                                   ? pending_anchor_
+                                   : std::clamp(static_cast<int>(widget.anchor), 0, 8);
+      const S anchors[] = {S::kAnchorTopLeft, S::kAnchorTopCenter, S::kAnchorTopRight,
+                           S::kAnchorCenterLeft, S::kAnchorCenter, S::kAnchorCenterRight,
+                           S::kAnchorBottomLeft, S::kAnchorBottomCenter,
+                           S::kAnchorBottomRight};
+      canvas.DrawText(WF(S::kPropAnchor),
+                      RectF{area.left, y + 6.0f, area.left + 88.0f, y + 30.0f}, caption,
+                      palette.secondary);
+      DrawSelector(canvas, kAnchorSelect,
+                   RectF{area.left + 92.0f, y, area.right, y + 32.0f},
+                   WF(anchors[anchor_index]));
+      y += row_height;
+      two_fields(WF(S::kPropOffsetX), kOffsetXEdit, FormatDouble(widget.offset_x, 2),
+                 WF(S::kPropOffsetY), kOffsetYEdit, FormatDouble(widget.offset_y, 2));
+      two_fields(WF(S::kPropWidth), kWidthEdit, FormatDouble(widget.width, 2),
+                 WF(S::kPropHeight), kHeightEdit, FormatDouble(widget.height, 2));
+      DrawActionButton(canvas, kLocateProp,
+                       RectF{area.left, y, area.left + 110.0f, y + 28.0f},
+                       WF(S::kBtnLocate), ui::ButtonKind::kSecondary);
+      y += 36.0f;
+      break;
+    }
+    case 3: {
+      DrawToggleRow(canvas, kDraggable, RectF{area.left, y, area.right, y + 34.0f},
+                    WF(S::kPropDraggable), L"", widget.draggable);
+      y += 36.0f;
+      DrawToggleRow(canvas, kReadOnly, RectF{area.left, y, area.right, y + 34.0f},
+                    WF(S::kPropReadOnly), L"", widget.content_readonly);
+      y += 40.0f;
+      break;
+    }
+    case 4: {
+      const struct {
+        int id;
+        S label;
+        bool selected;
+      } layers[] = {
+          {kLayerNormal, S::kPropLayerOverlay,
+           widget.layer == config::LayerMode::kOverlay && !widget.topmost},
+          {kLayerTopmost, S::kPropLayerTopmost,
+           widget.layer == config::LayerMode::kOverlay && widget.topmost},
+          {kLayerDesktop, S::kPropLayerDesktop, widget.layer == config::LayerMode::kDesktop}};
+      for (const auto& layer : layers) {
+        const RectF row{area.left, y, area.right, y + 40.0f};
+        if (hover_id_ == layer.id) canvas.FillRoundRect(row, 7.0f, palette.hover);
+        ui::ControlState state;
+        state.hover = hover_id_ == layer.id;
+        state.focused = focus_id_ == layer.id;
+        ui::DrawRadio(canvas, palette,
+                      RectF{row.left + 8.0f, row.Center().y - 9.0f, row.left + 26.0f,
+                            row.Center().y + 9.0f},
+                      layer.selected, state);
+        ui::TextStyle body = ui::BodyStyle(tokens());
+        canvas.DrawText(WF(layer.label),
+                        RectF{row.left + 34.0f, row.top, row.right - 8.0f, row.bottom}, body,
+                        palette.text);
+        AddHit(layer.id, row, WF(layer.label), L"radio");
+        focus_order_.push_back(layer.id);
+        y += 40.0f;
+      }
+      break;
+    }
+    default: break;
+  }
+  return y + property_scroll_ - area.top;
+}
+
+float ManagementWindow::RenderAddPage(ui::Canvas& canvas, const RectF& viewport, float scroll) {
+  const ui::Palette& palette = theme().palette;
+  const float width = viewport.Width();
+  const float gap = 14.0f;
+  const int columns = width >= 760.0f ? 3 : 2;
+  const float card_width = (width - gap * (columns - 1)) / columns;
+  const float card_height = 184.0f;
+  const struct {
+    S title;
+    S description;
+    config::WidgetType type;
+    wchar_t glyph;
+  } cards[] = {
+      {S::kAddNoteTitle, S::kAddNoteDesc, config::WidgetType::kNote, 0xE70F},
+      {S::kAddTodoTitle, S::kAddTodoDesc, config::WidgetType::kTodo, 0xE73A},
+      {S::kAddCalendarTitle, S::kAddCalendarDesc, config::WidgetType::kCalendar, 0xE787},
+      {S::kTypeClock, S::kAddClockDesc, config::WidgetType::kClock, 0xE823},
+      {S::kTypeData, S::kAddDataDesc, config::WidgetType::kData, 0xE9D9},
+      {S::kTypeCountdown, S::kAddCountdownDesc, config::WidgetType::kCountdown, 0xE916},
+      {S::kTypePomodoro, S::kAddPomodoroDesc, config::WidgetType::kPomodoro, 0xE916},
+      {S::kTypeQuickLaunch, S::kAddQuickLaunchDesc, config::WidgetType::kQuickLaunch,
+       0xE774},
+  };
+  float y = viewport.top - scroll;
+  int index = 0;
+  for (const auto& card : cards) {
+    const int column = index % columns;
+    const int row = index / columns;
+    const RectF rect{viewport.left + column * (card_width + gap), y + row * (card_height + gap),
+                     viewport.left + column * (card_width + gap) + card_width,
+                     y + row * (card_height + gap) + card_height};
+    ui::DrawCard(canvas, palette, rect, tokens().radii.card, false);
+    const RectF icon{rect.left + 16.0f, rect.top + 16.0f, rect.left + 48.0f,
+                     rect.top + 48.0f};
+    canvas.FillRoundRect(icon, 10.0f, palette.selected);
+    canvas.DrawGlyph(card.glyph, icon, 18.0f, palette.accent);
+    ui::TextStyle title = ui::SectionStyle(tokens());
+    canvas.DrawText(WF(card.title),
+                    RectF{rect.left + 58.0f, rect.top + 16.0f, rect.right - 12.0f,
+                          rect.top + 40.0f},
+                    title, palette.text);
+    ui::TextStyle desc = ui::CaptionStyle(tokens());
+    desc.wrap = true;
+    desc.valign = ui::TextVAlign::kTop;
+    canvas.DrawText(WF(card.description),
+                    RectF{rect.left + 16.0f, rect.top + 56.0f, rect.right - 16.0f,
+                          rect.top + 118.0f},
+                    desc, palette.secondary);
+    DrawActionButton(canvas, kAddTypeBase + index,
+                     RectF{rect.left + 16.0f, rect.bottom - 46.0f, rect.right - 16.0f,
+                           rect.bottom - 16.0f},
+                     L"+ " + WF(S::kAddToDesktop), ui::ButtonKind::kPrimary);
+    ++index;
+  }
+  const int rows = (static_cast<int>(sizeof(cards) / sizeof(cards[0])) + columns - 1) / columns;
+  y += rows * (card_height + gap) + 4.0f;
+  const RectF hint{viewport.left, y, viewport.right, y + 84.0f};
+  canvas.FillRoundRect(hint, 10.0f, palette.control);
+  ui::TextStyle note = ui::BodyStyle(tokens());
+  note.wrap = true;
+  canvas.DrawText(WF(S::kAddDeferred),
+                  RectF{hint.left + 14.0f, hint.top + 10.0f, hint.right - 14.0f,
+                        hint.top + 36.0f},
+                  note, palette.text);
+  canvas.DrawText(WF(S::kAddCommunityHint),
+                  RectF{hint.left + 14.0f, hint.top + 40.0f, hint.right - 14.0f,
+                        hint.bottom - 8.0f},
+                  ui::CaptionStyle(tokens()), palette.secondary);
+  return (y + 84.0f) - viewport.top + scroll;
+}
+
+float ManagementWindow::RenderAppearancePage(ui::Canvas& canvas, const RectF& viewport,
+                                             float scroll) {
+  const ui::Palette& palette = theme().palette;
+  float y = viewport.top - scroll;
+  const float card_gap = 12.0f;
+
+  const RectF theme_card{viewport.left, y, viewport.right, y + 104.0f};
+  DrawCard(canvas, theme_card);
+  DrawSectionTitle(canvas,
+                   RectF{theme_card.left + 16.0f, theme_card.top + 12.0f,
+                         theme_card.right - 16.0f, theme_card.top + 56.0f},
+                   WFmt(S::kAppearanceTheme, Utf16ToUtf8(ThemeLabel())), L"");
+  const int theme_index = host_->Settings().ui_theme == "dark"
+                              ? 1
+                              : (host_->Settings().ui_theme == "light" ? 2 : 0);
+  DrawChoiceRow(canvas, kThemeBase,
+                RectF{theme_card.left + 16.0f, theme_card.top + 44.0f,
+                      theme_card.right - 16.0f, theme_card.top + 94.0f},
+                L"", {WF(S::kThemeSystem), WF(S::kThemeDark), WF(S::kThemeLight)}, theme_index);
+  y += theme_card.Height() + card_gap;
+
+  const RectF accent_card{viewport.left, y, viewport.right, y + 110.0f};
+  DrawCard(canvas, accent_card);
+  ui::TextStyle section = ui::SectionStyle(tokens());
+  canvas.DrawText(WF(S::kAppearanceAccent),
+                  RectF{accent_card.left + 16.0f, accent_card.top + 12.0f,
+                        accent_card.right - 16.0f, accent_card.top + 36.0f},
+                  section, palette.text);
+  const char* accents[] = {"", "#0A84FF", "#8E5CFF", "#FF4D8D", "#FF9F0A", "#30D158", "#8E8E93"};
+  const float swatch_y = accent_card.top + 62.0f;
+  for (int i = 0; i < 7; ++i) {
+    const float center_x = accent_card.left + 34.0f + i * 38.0f;
+    const RectF hit{center_x - 16.0f, swatch_y - 16.0f, center_x + 16.0f, swatch_y + 16.0f};
+    ui::Color color;
+    if (i == 0) {
+      color = palette.secondary;
+    } else {
+      ui::ParseColor(accents[i], &color);
+    }
+    const bool selected = host_->Settings().ui_accent == accents[i];
+    canvas.FillCircle(center_x, swatch_y, 13.0f, color);
+    if (selected) {
+      canvas.DrawFocusRing(RectF{center_x - 15.0f, swatch_y - 15.0f, center_x + 15.0f,
+                                 swatch_y + 15.0f},
+                           15.0f, palette.focus, 2.0f);
+      canvas.DrawCheck(RectF{center_x - 5.0f, swatch_y - 5.0f, center_x + 5.0f,
+                             swatch_y + 5.0f},
+                       palette.white, 1.8f);
+    }
+    AddHit(kAccentBase + i, hit,
+           i == 0 ? WF(S::kAccentSystem) : Utf8ToUtf16(accents[i]), L"radio");
+    focus_order_.push_back(kAccentBase + i);
+  }
+  y += accent_card.Height() + card_gap;
+
+  ui::TextStyle caption = ui::CaptionStyle(tokens());
+  caption.wrap = true;
+  const bool selected = HasWidget();
+  const RectF widget_card{viewport.left, y, viewport.right, y + 286.0f};
+  DrawCard(canvas, widget_card);
+  DrawSectionTitle(canvas,
+                   RectF{widget_card.left + 16.0f, widget_card.top + 12.0f,
+                         widget_card.right - 16.0f, widget_card.top + 56.0f},
+                   WF(S::kAppearanceWidgetTitle),
+                   selected && DraftWidget() ? DisplayName(*DraftWidget())
+                                             : WF(S::kAppearanceNoSelection));
+  const float control_left = widget_card.left + 16.0f;
+  const float control_right = widget_card.right - 16.0f;
+  canvas.DrawText(WF(S::kAppearanceOpacity),
+                  RectF{control_left, widget_card.top + 64.0f, control_left + 90.0f,
+                        widget_card.top + 88.0f},
+                  caption, selected ? palette.secondary : palette.disabled);
+  canvas.DrawText(std::to_wstring(static_cast<int>(std::lround(opacity_value_ * 100.0f))) +
+                      L"%",
+                  RectF{control_right - 54.0f, widget_card.top + 64.0f, control_right,
+                        widget_card.top + 88.0f},
+                  caption, selected ? palette.secondary : palette.disabled);
+  const RectF slider_track{control_left + 96.0f, widget_card.top + 76.0f,
+                           control_right - 62.0f, widget_card.top + 92.0f};
+  if (selected) {
+    DrawSlider(canvas, kOpacitySlider, slider_track, opacity_value_);
+  } else {
+    canvas.FillRoundRect(RectF{slider_track.left, slider_track.Center().y - 2.0f,
+                               slider_track.right, slider_track.Center().y + 2.0f},
+                         2.0f, palette.control);
+    canvas.FillCircle(slider_track.left + slider_track.Width() * opacity_value_,
+                      slider_track.Center().y, 6.0f, palette.disabled);
+  }
+
+  const int scale_index = scale_percent_ == 75 ? 0 : (scale_percent_ == 125 ? 2
+                                                       : (scale_percent_ == 150 ? 3 : 1));
+  DrawChoiceRow(canvas, kScaleBase,
+                RectF{control_left, widget_card.top + 100.0f, control_right,
+                      widget_card.top + 148.0f},
+                WF(S::kAppearanceScale), {L"75%", L"100%", L"125%", L"150%"}, scale_index,
+                !selected);
+
+  canvas.DrawText(WF(S::kAppearanceAlign),
+                  RectF{control_left, widget_card.top + 154.0f, control_left + 160.0f,
+                        widget_card.top + 178.0f},
+                  caption, selected ? palette.secondary : palette.disabled);
+  const int anchor = pending_anchor_ >= 0
+                         ? pending_anchor_
+                         : (selected && DraftWidget()
+                                ? static_cast<int>(DraftWidget()->anchor)
+                                : 4);
+  const float grid_left = control_left + 100.0f;
+  for (int row = 0; row < 3; ++row) {
+    for (int column = 0; column < 3; ++column) {
+      const int index = row * 3 + column;
+      const RectF cell{grid_left + column * 28.0f, widget_card.top + 154.0f + row * 24.0f,
+                       grid_left + column * 28.0f + 24.0f,
+                       widget_card.top + 154.0f + row * 24.0f + 20.0f};
+      ui::ControlState state;
+      state.selected = index == anchor;
+      state.hover = hover_id_ == kAlignBase + index;
+      state.disabled = !selected;
+      canvas.FillRoundRect(cell, 5.0f,
+                           state.selected ? palette.selected
+                                          : (state.hover ? palette.hover : palette.control));
+      canvas.StrokeRoundRect(cell, 5.0f,
+                             state.selected ? palette.accent : palette.divider, 1.0f);
+      if (state.selected) {
+        canvas.FillCircle(cell.Center().x, cell.Center().y, 3.0f,
+                          selected ? palette.accent : palette.disabled);
+      }
+      AddHit(kAlignBase + index, cell, WF(S::kAppearanceAlign), L"radio", selected, L"",
+             !selected);
+      if (selected) focus_order_.push_back(kAlignBase + index);
+    }
+  }
+  DrawActionButton(canvas, kAppearanceReset,
+                   RectF{control_left, widget_card.top + 232.0f, control_left + 220.0f,
+                         widget_card.top + 264.0f},
+                   WF(S::kPropResetAppearance), ui::ButtonKind::kSecondary, !selected);
+  y += widget_card.Height() + card_gap;
+
+  const RectF layout_card{viewport.left, y, viewport.right, y + 128.0f};
+  DrawCard(canvas, layout_card);
+  DrawToggleRow(canvas, kEditMode,
+                RectF{layout_card.left + 16.0f, layout_card.top + 10.0f,
+                      layout_card.right - 16.0f, layout_card.top + 62.0f},
+                WF(S::kAppearanceEditMode), WF(S::kEditModeNote), host_->IsEditMode());
+  DrawActionButton(canvas, kShowAll,
+                   RectF{layout_card.left + 16.0f, layout_card.top + 78.0f,
+                         layout_card.left + 164.0f, layout_card.top + 108.0f},
+                   WF(S::kAppearanceShowAll), ui::ButtonKind::kSecondary);
+  DrawActionButton(canvas, kHideAll,
+                   RectF{layout_card.left + 172.0f, layout_card.top + 78.0f,
+                         layout_card.left + 320.0f, layout_card.top + 108.0f},
+                   WF(S::kAppearanceHideAll), ui::ButtonKind::kSecondary);
+  y += layout_card.Height();
+  return y - viewport.top + scroll;
+}
+
+float ManagementWindow::RenderExtensionsPage(ui::Canvas& canvas, const RectF& viewport,
+                                             float scroll) {
+  const ui::Palette& palette = theme().palette;
+  float y = viewport.top - scroll;
+  ui::TextStyle hint = ui::BodyStyle(tokens());
+  hint.wrap = true;
+  canvas.DrawText(WF(S::kExtHint),
+                  RectF{viewport.left, y, viewport.right, y + 48.0f}, hint,
+                  palette.secondary);
+  y += 56.0f;
+  const auto plugins = host_->Plugins();
+  const float row_height = 44.0f;
+  const float table_height = 44.0f + std::max(1, static_cast<int>(plugins.size())) * row_height;
+  const RectF table{viewport.left, y, viewport.right, y + table_height};
+  DrawCard(canvas, table);
+  canvas.FillRoundRect(RectF{table.left, table.top, table.right, table.top + 36.0f}, 8.0f,
+                       palette.control);
+  const float columns[] = {0.36f, 0.16f, 0.20f, 0.28f};
+  const S headers[] = {S::kExtColumnsName, S::kExtColumnsVersion, S::kExtColumnsStatus,
+                       S::kExtColumnsCapability};
+  float x = table.left + 14.0f;
+  for (int i = 0; i < 4; ++i) {
+    ui::TextStyle head = ui::CaptionStyle(tokens());
+    head.weight = 600;
+    canvas.DrawText(WF(headers[i]),
+                    RectF{x, table.top + 8.0f, x + table.Width() * columns[i] - 8.0f,
+                          table.top + 30.0f},
+                    head, palette.secondary);
+    x += table.Width() * columns[i];
+  }
+  if (plugins.empty()) {
+    ui::TextStyle empty = ui::BodyStyle(tokens());
+    empty.align = ui::TextAlign::kCenter;
+    canvas.DrawText(WF(S::kExtNone),
+                    RectF{table.left, table.top + 50.0f, table.right, table.bottom - 12.0f},
+                    empty, palette.secondary);
+  } else {
+    float row_y = table.top + 38.0f;
+    for (const auto& plugin : plugins) {
+      ui::TextStyle body = ui::BodyStyle(tokens());
+      canvas.DrawText(Utf8ToUtf16(plugin.id),
+                      RectF{table.left + 14.0f, row_y + 6.0f,
+                            table.left + 14.0f + table.Width() * columns[0] - 8.0f,
+                            row_y + 32.0f},
+                      body, palette.text);
+      canvas.DrawText(Utf8ToUtf16(plugin.version),
+                      RectF{table.left + 14.0f + table.Width() * columns[0], row_y + 6.0f,
+                            table.left + 14.0f + table.Width() * (columns[0] + columns[1]) - 8.0f,
+                            row_y + 32.0f},
+                      ui::CaptionStyle(tokens()), palette.secondary);
+      const bool ready = plugin.status.find("故障") == std::string::npos &&
+                         plugin.status.find("Fault") == std::string::npos &&
+                         plugin.status.find("error") == std::string::npos;
+      canvas.FillCircle(table.left + 14.0f + table.Width() * (columns[0] + columns[1]) + 8.0f,
+                        row_y + 20.0f, 3.5f, ready ? palette.success : palette.error);
+      canvas.DrawText(Utf8ToUtf16(plugin.status),
+                      RectF{table.left + 14.0f + table.Width() * (columns[0] + columns[1]) + 18.0f,
+                            row_y + 6.0f,
+                            table.left + 14.0f + table.Width() * (columns[0] + columns[1] + columns[2]) -
+                                8.0f,
+                            row_y + 32.0f},
+                      ui::CaptionStyle(tokens()), palette.secondary);
+      canvas.DrawText(Utf8ToUtf16(plugin.capability),
+                      RectF{table.left + 14.0f + table.Width() * (columns[0] + columns[1] + columns[2]),
+                            row_y + 6.0f, table.right - 14.0f, row_y + 32.0f},
+                      ui::CaptionStyle(tokens()), palette.secondary);
+      canvas.DrawLine(table.left + 14.0f, row_y + row_height - 1.0f, table.right - 14.0f,
+                      row_y + row_height - 1.0f, palette.divider, 1.0f);
+      row_y += row_height;
+    }
+  }
+  y += table_height + 12.0f;
+  DrawActionButton(canvas, kExtReset,
+                   RectF{viewport.left, y, viewport.left + 150.0f, y + 30.0f},
+                   WF(S::kExtReset), ui::ButtonKind::kSecondary);
+  DrawActionButton(canvas, kExtOpen,
+                   RectF{viewport.left + 158.0f, y, viewport.left + 316.0f, y + 30.0f},
+                   WF(S::kExtOpenFolder), ui::ButtonKind::kSecondary);
+  y += 38.0f;
+  ui::TextStyle isolation = ui::CaptionStyle(tokens());
+  isolation.wrap = true;
+  canvas.DrawText(WF(S::kExtIsolation),
+                  RectF{viewport.left, y, viewport.right, y + 52.0f}, isolation,
+                  palette.secondary);
+  return y + 52.0f - viewport.top + scroll;
+}
+
+float ManagementWindow::RenderSettingsPage(ui::Canvas& canvas, const RectF& viewport,
+                                           float scroll) {
+  const ui::Palette& palette = theme().palette;
+  float y = viewport.top - scroll;
+  const float card_gap = 12.0f;
+
+  ui::TextStyle caption = ui::CaptionStyle(tokens());
+  const RectF general{viewport.left, y, viewport.right, y + 330.0f};
+  DrawCard(canvas, general);
+  DrawSectionTitle(canvas,
+                   RectF{general.left + 16.0f, general.top + 12.0f,
+                         general.right - 16.0f, general.top + 60.0f},
+                   WF(S::kSettingsSectionGeneralStartup), WF(S::kSettingsLanguageNote));
+  const int language = i18n::CurrentLocale() == i18n::Locale::kEnUS ? 1 : 0;
+  DrawChoiceRow(canvas, kLangBase,
+                RectF{general.left + 16.0f, general.top + 64.0f, general.right - 16.0f,
+                      general.top + 112.0f},
+                WF(S::kSettingsLanguage),
+                {W(i18n::LocaleNativeName(i18n::Locale::kZhCN)),
+                 W(i18n::LocaleNativeName(i18n::Locale::kEnUS))},
+                language);
+  const int week = host_->Settings().week_start == calendar::WeekStart::kSunday ? 1 : 0;
+  DrawChoiceRow(canvas, kWeekBase,
+                RectF{general.left + 16.0f, general.top + 120.0f, general.right - 16.0f,
+                      general.top + 168.0f},
+                WF(S::kSettingsWeekStart), {WF(S::kSettingsMonday), WF(S::kSettingsSunday)},
+                week);
+  DrawToggleRow(canvas, kOpenManagerToggle,
+                RectF{general.left + 16.0f, general.top + 178.0f, general.right - 16.0f,
+                      general.top + 228.0f},
+                WF(S::kSettingsOpenManager), L"", host_->Settings().open_manager_on_start);
+  DrawToggleRow(canvas, kAutostartToggle,
+                RectF{general.left + 16.0f, general.top + 232.0f, general.right - 16.0f,
+                      general.top + 294.0f},
+                WF(S::kSettingsAutostart), WF(S::kSettingsAutostartNote),
+                host_->Settings().autostart);
+  y += general.Height() + card_gap;
+
+  const RectF appearance{viewport.left, y, viewport.right, y + 130.0f};
+  DrawCard(canvas, appearance);
+  DrawSectionTitle(canvas,
+                   RectF{appearance.left + 16.0f, appearance.top + 12.0f,
+                         appearance.right - 16.0f, appearance.top + 60.0f},
+                   WF(S::kSettingsSectionAppearance), WF(S::kPageAppearanceSubtitle));
+  DrawActionButton(canvas, kSettingsOpenAppearance,
+                   RectF{appearance.left + 16.0f, appearance.top + 70.0f,
+                         appearance.left + 206.0f, appearance.top + 102.0f},
+                   WF(S::kNavAppearance), ui::ButtonKind::kSecondary);
+  y += appearance.Height() + card_gap;
+
+  const RectF desktop{viewport.left, y, viewport.right, y + 212.0f};
+  DrawCard(canvas, desktop);
+  DrawSectionTitle(canvas,
+                   RectF{desktop.left + 16.0f, desktop.top + 12.0f,
+                         desktop.right - 16.0f, desktop.top + 60.0f},
+                   WF(S::kSettingsSectionDesktop), WF(S::kEditModeNote));
+  DrawToggleRow(canvas, kEditMode,
+                RectF{desktop.left + 16.0f, desktop.top + 64.0f, desktop.right - 16.0f,
+                      desktop.top + 112.0f},
+                WF(S::kAppearanceEditMode), L"", host_->IsEditMode());
+  DrawActionButton(canvas, kFindOffscreen,
+                   RectF{desktop.left + 16.0f, desktop.top + 120.0f,
+                         desktop.left + 216.0f, desktop.top + 152.0f},
+                   WF(S::kSettingsFindOffscreen), ui::ButtonKind::kSecondary);
+  DrawActionButton(canvas, kShowAll,
+                   RectF{desktop.left + 16.0f, desktop.top + 160.0f,
+                         desktop.left + 166.0f, desktop.top + 190.0f},
+                   WF(S::kAppearanceShowAll), ui::ButtonKind::kSecondary);
+  DrawActionButton(canvas, kHideAll,
+                   RectF{desktop.left + 174.0f, desktop.top + 160.0f,
+                         desktop.left + 324.0f, desktop.top + 190.0f},
+                   WF(S::kAppearanceHideAll), ui::ButtonKind::kSecondary);
+  y += desktop.Height() + card_gap;
+
+  const RectF shortcut{viewport.left, y, viewport.right, y + 128.0f};
+  DrawCard(canvas, shortcut);
+  DrawSectionTitle(canvas,
+                   RectF{shortcut.left + 16.0f, shortcut.top + 12.0f,
+                         shortcut.right - 16.0f, shortcut.top + 60.0f},
+                   WF(S::kSettingsSectionShortcut), WF(S::kSettingsHotkeyHint));
+  canvas.DrawText(WF(S::kSettingsHotkey),
+                  RectF{shortcut.left + 16.0f, shortcut.top + 68.0f,
+                        shortcut.left + 152.0f, shortcut.top + 94.0f},
+                  caption, palette.secondary);
+  DrawTextInput(canvas, kHotkeyEdit,
+                RectF{shortcut.left + 156.0f, shortcut.top + 64.0f,
+                      shortcut.right - 150.0f, shortcut.top + 96.0f},
+                host_->Settings().edit_shortcut);
+  DrawActionButton(canvas, kHotkeyApply,
+                   RectF{shortcut.right - 142.0f, shortcut.top + 64.0f,
+                         shortcut.right - 16.0f, shortcut.top + 96.0f},
+                   WF(S::kSettingsApplyHotkey), ui::ButtonKind::kPrimary);
+  y += shortcut.Height() + card_gap;
+
+  const RectF data{viewport.left, y, viewport.right, y + 190.0f};
+  DrawCard(canvas, data);
+  DrawSectionTitle(canvas,
+                   RectF{data.left + 16.0f, data.top + 12.0f, data.right - 16.0f,
+                         data.top + 54.0f},
+                   WF(S::kSettingsSectionData), WF(S::kSettingsDataDir));
+  ui::TextStyle path_style = ui::CaptionStyle(tokens());
+  path_style.ellipsis = true;
+  canvas.DrawText(Utf8ToUtf16(host_->DataDir()),
+                  RectF{data.left + 16.0f, data.top + 56.0f, data.right - 16.0f,
+                        data.top + 80.0f},
+                  path_style, palette.secondary);
+  DrawActionButton(canvas, kOpenData,
+                   RectF{data.left + 16.0f, data.top + 88.0f, data.left + 190.0f,
+                         data.top + 118.0f},
+                   WF(S::kSettingsOpenData), ui::ButtonKind::kSecondary);
+  DrawActionButton(canvas, kOpenConfig,
+                   RectF{data.left + 198.0f, data.top + 88.0f, data.left + 382.0f,
+                         data.top + 118.0f},
+                   WF(S::kAboutOpenConfig), ui::ButtonKind::kSecondary);
+  ui::TextStyle data_note = ui::CaptionStyle(tokens());
+  data_note.wrap = true;
+  canvas.DrawText(WF(S::kSettingsDataDir),
+                  RectF{data.left + 16.0f, data.top + 126.0f, data.right - 16.0f,
+                        data.top + 166.0f},
+                  data_note, palette.secondary);
+  y += data.Height() + card_gap;
+
+  const RectF extension{viewport.left, y, viewport.right, y + 128.0f};
+  DrawCard(canvas, extension);
+  DrawSectionTitle(canvas,
+                   RectF{extension.left + 16.0f, extension.top + 12.0f,
+                         extension.right - 16.0f, extension.top + 60.0f},
+                   WF(S::kSettingsSectionExtensionAbout), WF(S::kPageExtensionsSubtitle));
+  DrawActionButton(canvas, kExtReset,
+                   RectF{extension.left + 16.0f, extension.top + 68.0f,
+                         extension.left + 176.0f, extension.top + 100.0f},
+                   WF(S::kExtReset), ui::ButtonKind::kSecondary);
+  DrawActionButton(canvas, kExtOpen,
+                   RectF{extension.left + 184.0f, extension.top + 68.0f,
+                         extension.left + 344.0f, extension.top + 100.0f},
+                   WF(S::kExtOpenFolder), ui::ButtonKind::kSecondary);
+  DrawActionButton(canvas, kSettingsOpenExtensions,
+                   RectF{extension.left + 352.0f, extension.top + 68.0f,
+                         extension.left + 512.0f, extension.top + 100.0f},
+                   WF(S::kNavExtensions), ui::ButtonKind::kSecondary);
+  y += extension.Height() + card_gap;
+
+  const RectF about{viewport.left, y, viewport.right, y + 128.0f};
+  DrawCard(canvas, about);
+  DrawSectionTitle(canvas,
+                   RectF{about.left + 16.0f, about.top + 12.0f, about.right - 16.0f,
+                         about.top + 60.0f},
+                   WF(S::kSettingsSectionAboutDiag), WF(S::kPageAboutSubtitle));
+  DrawActionButton(canvas, kCopyDiag,
+                   RectF{about.left + 16.0f, about.top + 68.0f, about.left + 176.0f,
+                         about.top + 100.0f},
+                   WF(S::kAboutCopyDiag), ui::ButtonKind::kSecondary);
+  DrawActionButton(canvas, kExportDiag,
+                   RectF{about.left + 184.0f, about.top + 68.0f, about.left + 344.0f,
+                         about.top + 100.0f},
+                   WF(S::kAboutExportDiag), ui::ButtonKind::kSecondary);
+  DrawActionButton(canvas, kSettingsOpenAbout,
+                   RectF{about.left + 352.0f, about.top + 68.0f, about.left + 512.0f,
+                         about.top + 100.0f},
+                   WF(S::kMenuAboutDiagnostics), ui::ButtonKind::kSecondary);
+  y += about.Height();
+  return y - viewport.top + scroll;
+}
+
+float ManagementWindow::RenderAboutPage(ui::Canvas& canvas, const RectF& viewport,
+                                        float scroll) {
+  const ui::Palette& palette = theme().palette;
+  float y = viewport.top - scroll;
+  const RectF info{viewport.left, y, viewport.right, y + 372.0f};
+  DrawCard(canvas, info);
+  DrawSectionTitle(canvas,
+                   RectF{info.left + 16.0f, info.top + 12.0f, info.right - 16.0f,
+                         info.top + 54.0f},
+                   WF(S::kNavAbout), WF(S::kPageAboutSubtitle));
+  const struct {
+    S label;
+    std::string value;
+  } rows[] = {
+      {S::kAboutVersion, host_->Version()},
+      {S::kAboutCommit, host_->Commit()},
+      {S::kAboutBuild, host_->BuildType()},
+      {S::kAboutOs, host_->OsText()},
+      {S::kAboutBackend, backend_name()},
+      {S::kAboutTheme, std::string(theme().id)},
+      {S::kWallpaperStatus, host_->WallpaperStatus()},
+      {S::kAboutDataDir, host_->DataDir()},
+      {S::kAboutConfigDir, host_->ConfigDir()},
+  };
+  float row_y = info.top + 60.0f;
+  for (const auto& row : rows) {
+    ui::TextStyle label = ui::CaptionStyle(tokens());
+    canvas.DrawText(WF(row.label),
+                    RectF{info.left + 16.0f, row_y, info.left + 132.0f, row_y + 22.0f},
+                    label, palette.secondary);
+    ui::TextStyle value = ui::BodyStyle(tokens());
+    value.ellipsis = true;
+    canvas.DrawText(Utf8ToUtf16(row.value),
+                    RectF{info.left + 136.0f, row_y, info.right - 16.0f, row_y + 22.0f},
+                    value, palette.text);
+    row_y += 24.0f;
+  }
+  DrawActionButton(canvas, kCopyDiag,
+                   RectF{info.left + 16.0f, info.bottom - 46.0f, info.left + 166.0f,
+                         info.bottom - 14.0f},
+                   WF(S::kAboutCopyDiag), ui::ButtonKind::kSecondary);
+  DrawActionButton(canvas, kExportDiag,
+                   RectF{info.left + 174.0f, info.bottom - 46.0f, info.left + 324.0f,
+                         info.bottom - 14.0f},
+                   WF(S::kAboutExportDiag), ui::ButtonKind::kSecondary);
+  DrawActionButton(canvas, kOpenConfig,
+                   RectF{info.left + 332.0f, info.bottom - 46.0f, info.left + 482.0f,
+                         info.bottom - 14.0f},
+                   WF(S::kAboutOpenConfig), ui::ButtonKind::kSecondary);
+  y += info.Height() + 12.0f;
+
+  const RectF deferred{viewport.left, y, viewport.right, y + 112.0f};
+  DrawCard(canvas, deferred);
+  DrawSectionTitle(canvas,
+                   RectF{deferred.left + 16.0f, deferred.top + 10.0f,
+                         deferred.right - 16.0f, deferred.top + 58.0f},
+                   WF(S::kAboutLimitations), WF(S::kAddDeferred));
+  ui::TextStyle deferred_style = ui::CaptionStyle(tokens());
+  deferred_style.wrap = true;
+  canvas.DrawText(WF(S::kAboutDeferred),
+                  RectF{deferred.left + 16.0f, deferred.top + 60.0f,
+                        deferred.right - 16.0f, deferred.bottom - 8.0f},
+                  deferred_style, palette.secondary);
+  y += deferred.Height() + 12.0f;
+
+  const auto& trash = host_->Content().trash();
+  const float trash_height = 92.0f + std::max(1, static_cast<int>(trash.size())) * 42.0f;
+  const RectF trash_card{viewport.left, y, viewport.right, y + trash_height};
+  DrawCard(canvas, trash_card);
+  DrawSectionTitle(canvas,
+                   RectF{trash_card.left + 16.0f, trash_card.top + 10.0f,
+                         trash_card.right - 16.0f, trash_card.top + 58.0f},
+                   WF(S::kTrashTitle),
+                   std::to_wstring(trash.size()) + L" " + WF(S::kTrashEmptyHint));
+  float trash_y = trash_card.top + 60.0f;
+  if (trash.empty()) {
+    ui::TextStyle empty = ui::BodyStyle(tokens());
+    canvas.DrawText(WF(S::kTrashEmptyHint),
+                    RectF{trash_card.left + 16.0f, trash_y, trash_card.right - 16.0f,
+                          trash_y + 34.0f},
+                    empty, palette.secondary);
+  } else {
+    for (size_t i = 0; i < trash.size(); ++i) {
+      const auto& entry = trash[i];
+      std::wstring kind = entry.kind == "note" ? WF(S::kTypeNote) : WF(S::kTypeTodo);
+      canvas.DrawText(L"[" + kind + L"] " + Utf8ToUtf16(entry.title),
+                      RectF{trash_card.left + 16.0f, trash_y + 4.0f,
+                            trash_card.right - 110.0f, trash_y + 30.0f},
+                      ui::BodyStyle(tokens()), palette.text);
+      const RectF restore{trash_card.right - 100.0f, trash_y + 2.0f, trash_card.right - 16.0f,
+                          trash_y + 30.0f};
+      DrawActionButton(canvas, kTrashRowBase + static_cast<int>(i), restore,
+                       WF(S::kCommonRestore), ui::ButtonKind::kSecondary);
+      canvas.DrawLine(trash_card.left + 16.0f, trash_y + 36.0f, trash_card.right - 16.0f,
+                      trash_y + 36.0f, palette.divider, 1.0f);
+      trash_y += 42.0f;
+    }
+  }
+  DrawActionButton(canvas, kTrashEmpty,
+                   RectF{trash_card.left + 16.0f, trash_card.bottom - 34.0f,
+                         trash_card.left + 176.0f, trash_card.bottom - 8.0f},
+                   WF(S::kTrashEmpty), ui::ButtonKind::kDanger);
+  y += trash_card.Height();
+  return y - viewport.top + scroll;
+}
+
+void ManagementWindow::SyncNativeEdits() {
+  if (!edit_parent_ || capture_mode_) return;
+  syncing_edits_ = true;
+  // 只让当前活动字段拥有输入宿主；切换字段时销毁旧宿主，文字已由
+  // EN_CHANGE 写入组件草稿，不会因宿主销毁而丢失。
+  const EditSpec* active = nullptr;
+  if (active_edit_id_ != 0 && !capture_mode_) {
+    for (const auto& spec : desired_edits_) {
+      if (spec.id == active_edit_id_) {
+        active = &spec;
+        break;
+      }
+    }
+  }
+  if (!active) {
+    for (const auto& item : edits_) {
+      if (item.second) DestroyWindow(item.second);
+    }
+    edits_.clear();
+    dirty_edits_.clear();
+    syncing_edits_ = false;
+    return;
+  }
+  auto it = edits_.find(active->id);
+  HWND edit = it == edits_.end() ? nullptr : it->second;
+  if (!edit) {
+    // DirectComposition 内容会覆盖子 HWND；文本内核使用所有者窗口承载的
+    // 无边框顶层 EDIT，保留 IME/选择/撤销，但同一时刻只存在一个宿主。
+    DWORD style = WS_POPUP | WS_VISIBLE | ES_LEFT | ES_AUTOHSCROLL;
+    if (active->multiline) {
+      style |= ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL;
+    }
+    if (active->read_only) style |= ES_READONLY;
+    edit = CreateWindowExW(WS_EX_TOOLWINDOW, L"EDIT", Utf8ToUtf16(active->value).c_str(),
+                           style, 0, 0, 10, 10, edit_parent_, nullptr,
+                           GetModuleHandleW(nullptr), nullptr);
+    if (edit) {
+      SetWindowLongPtrW(edit, GWLP_ID, static_cast<LONG_PTR>(active->id));
+      SetPropW(edit, L"DesktopWidget.EditId",
+               reinterpret_cast<HANDLE>(static_cast<INT_PTR>(active->id)));
+      LONG_PTR edit_style = GetWindowLongPtrW(edit, GWL_STYLE);
+      edit_style &= ~(WS_BORDER | WS_DLGFRAME | WS_CAPTION | WS_THICKFRAME);
+      SetWindowLongPtrW(edit, GWL_STYLE, edit_style);
+      SetWindowLongPtrW(edit, GWL_EXSTYLE, WS_EX_TOOLWINDOW);
+    }
+    if (!edit) {
+      LogWarn("management.edit.create_failed",
+              {{"id", std::to_string(active->id)}, {"error", Win32ErrorText(GetLastError())}});
+      syncing_edits_ = false;
+      return;
+    }
+    edits_[active->id] = edit;
+    SetWindowSubclass(edit, EditSubclassProc, 0, 0);
+    SendMessageW(edit, WM_SETFONT, reinterpret_cast<WPARAM>(edit_font_), TRUE);
+    SendMessageW(edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(2, 2));
+    if (active->max_chars > 0) SendMessageW(edit, EM_SETLIMITTEXT, active->max_chars, 0);
+  }
+  for (auto other = edits_.begin(); other != edits_.end();) {
+    if (other->first != active->id) {
+      dirty_edits_.erase(other->first);
+      DestroyWindow(other->second);
+      other = edits_.erase(other);
+    } else {
+      ++other;
+    }
+  }
+  const float inset_x = 10.0f;
+  const float top_pad = active->multiline ? 6.0f : 5.0f;
+  POINT origin{};
+  ClientToScreen(hwnd_, &origin);
+  const int x =
+      origin.x + static_cast<int>(std::lround(Scale(active->frame.left + inset_x)));
+  const int y =
+      origin.y + static_cast<int>(std::lround(Scale(active->frame.top + top_pad)));
+  const int width = std::max(
+      10, static_cast<int>(std::lround(Scale(active->frame.Width() - inset_x * 2.0f))));
+  const int height = std::max(
+      10, static_cast<int>(std::lround(Scale(active->frame.Height() - top_pad * 2.0f))));
+  SetWindowPos(edit, HWND_TOP, x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+  const bool focused = GetFocus() == edit;
+  if (!focused && dirty_edits_.find(active->id) == dirty_edits_.end()) {
+    const std::wstring desired = Utf8ToUtf16(active->value);
+    const int length = GetWindowTextLengthW(edit);
+    std::wstring current(static_cast<size_t>(std::max(0, length)) + 1, L'\0');
+    if (length > 0) GetWindowTextW(edit, current.data(), length + 1);
+    current.resize(static_cast<size_t>(std::max(0, length)));
+    if (current != desired) SetWindowTextW(edit, desired.c_str());
+  }
+  EnableWindow(edit, active->read_only ? FALSE : TRUE);
+  ShowWindow(edit, SW_SHOWNA);
+  syncing_edits_ = false;
+}
+
+void ManagementWindow::DestroyNativeEdits() {
+  syncing_edits_ = true;
+  for (const auto& item : edits_) {
+    if (item.second) DestroyWindow(item.second);
+  }
+  edits_.clear();
+  dirty_edits_.clear();
+  active_edit_id_ = 0;
+  syncing_edits_ = false;
+}
+
+void ManagementWindow::ApplyEditFont() {
+  if (!edit_parent_) return;
+  if (edit_font_) DeleteObject(edit_font_);
+  LOGFONTW logfont{};
+  const int size = static_cast<int>(std::lround(tokens().typography.body.size));
+  logfont.lfHeight = -MulDiv(size, static_cast<int>(dpi()), 96);
+  logfont.lfWeight = FW_NORMAL;
+  logfont.lfCharSet = DEFAULT_CHARSET;
+  const std::wstring family =
+      i18n::CurrentLocale() == i18n::Locale::kEnUS
+          ? Utf8ToUtf16(tokens().typography.latin_family)
+          : Utf8ToUtf16(tokens().typography.cjk_family);
+  wcsncpy_s(logfont.lfFaceName, family.c_str(), _TRUNCATE);
+  edit_font_ = CreateFontIndirectW(&logfont);
+  for (const auto& item : edits_) {
+    SendMessageW(item.second, WM_SETFONT, reinterpret_cast<WPARAM>(edit_font_), TRUE);
+  }
+}
+
+void ManagementWindow::ApplyEditColors() {
+  if (!edit_parent_) return;
+  if (edit_brush_) DeleteObject(edit_brush_);
+  const ui::Color& control = theme().palette.control;
+  edit_brush_ = CreateSolidBrush(ToColorRef(control));
+  edit_text_color_ = ToColorRef(theme().palette.text);
+  for (const auto& item : edits_) {
+    InvalidateRect(item.second, nullptr, TRUE);
+  }
+}
+
+void ManagementWindow::FocusId(int id) {
+  focus_id_ = id;
+  active_edit_id_ = id;
+  auto it = edits_.find(id);
+  if (it == edits_.end()) {
+    SyncNativeEdits();
+    it = edits_.find(id);
+  }
+  if (it != edits_.end()) {
+    ShowWindow(it->second, SW_SHOWNA);
+    SetFocus(it->second);
+    SendMessageW(it->second, EM_SETSEL, 0, -1);
+  } else {
+    SetFocus(hwnd_);
+  }
+  NotifyAccessibleFocus(id);
+  Invalidate();
+}
+
+void ManagementWindow::FocusNext(bool reverse, int from_id) {
+  if (focus_order_.empty()) return;
+  int current = from_id > 0 ? from_id : focus_id_;
+  auto it = std::find(focus_order_.begin(), focus_order_.end(), current);
+  int index = 0;
+  if (it != focus_order_.end()) {
+    index = static_cast<int>(it - focus_order_.begin());
+    index = reverse ? (index - 1 + static_cast<int>(focus_order_.size())) %
+                          static_cast<int>(focus_order_.size())
+                    : (index + 1) % static_cast<int>(focus_order_.size());
+  } else {
+    index = reverse ? static_cast<int>(focus_order_.size()) - 1 : 0;
+  }
+  FocusId(focus_order_[static_cast<size_t>(index)]);
+}
+
+void ManagementWindow::NotifyAccessibleFocus(int action_id) {
+  int child = CHILDID_SELF;
+  const int count = AccessibleChildCount();
+  for (int i = 0; i < count; ++i) {
+    ui::AccessibleNode node;
+    if (AccessibleChild(i, &node) && node.action_id == action_id) {
+      child = node.child_id;
+      break;
+    }
+  }
+  NotifyWinEvent(EVENT_OBJECT_FOCUS, hwnd_, OBJID_CLIENT, child);
+}
+
+void ManagementWindow::HandleEditTab(int id, bool reverse) { FocusNext(reverse, id); }
+
+void ManagementWindow::HandleEditEscape(int id) {
+  (void)id;
+  if (popup_.owner != 0) {
+    ClosePopup();
+  } else {
+    SetFocus(hwnd_);
+    focus_id_ = 0;
+    Invalidate();
+  }
+}
+
+void ManagementWindow::HandleEditEnter(int id) {
+  if (id == kHotkeyEdit) {
+    ApplyHotkey();
+    return;
+  }
+  FocusNext(false, id);
+}
+
+std::string ManagementWindow::ReadEdit(int id) const {
+  auto it = edits_.find(id);
+  if (it == edits_.end() || !it->second) return {};
+  const int length = GetWindowTextLengthW(it->second);
   if (length <= 0) return {};
   std::vector<wchar_t> buffer(static_cast<size_t>(length) + 1, L'\0');
-  GetWindowTextW(control, buffer.data(), length + 1);
-  return std::wstring(buffer.data(), static_cast<size_t>(length));
+  GetWindowTextW(it->second, buffer.data(), length + 1);
+  return Utf16ToUtf8(std::wstring(buffer.data(), static_cast<size_t>(length)));
 }
 
-std::string ManagementWindow::ReadUtf8(int id) const { return Utf16ToUtf8(ReadWide(id)); }
+void ManagementWindow::OpenPopup(int owner, const RectF& anchor, std::vector<PopupEntry> entries,
+                                 int selected, std::function<void(const std::string&)> on_select) {
+  if (entries.empty()) return;
+  popup_.owner = owner;
+  popup_.anchor = anchor;
+  popup_.entries = std::move(entries);
+  popup_.selected = std::clamp(selected, 0, static_cast<int>(popup_.entries.size()) - 1);
+  popup_.hot = popup_.selected;
+  popup_.scroll = 0.0f;
+  popup_.on_select = std::move(on_select);
+  popup_rect_ = RectF{};
+  Invalidate();
+}
 
-bool ManagementWindow::ReadNumberField(int id, double* value, std::string* error) const {
-  const std::string text = TrimAscii(ReadUtf8(id));
-  if (!ParseDoubleStrict(text, value)) {
-    if (error) *error = i18n::F(S::kPropInvalidNumber, text.empty() ? "?" : text);
+void ManagementWindow::ClosePopup() {
+  popup_ = PopupState{};
+  popup_rect_ = RectF{};
+  Invalidate();
+}
+
+void ManagementWindow::SelectPopupValue(const std::string& value) {
+  const auto callback = popup_.on_select;
+  ClosePopup();
+  if (callback) callback(value);
+  Invalidate();
+}
+
+std::wstring ManagementWindow::PopupValue(const PopupState& popup) const {
+  if (popup.selected < 0 || popup.selected >= static_cast<int>(popup.entries.size())) return {};
+  return popup.entries[static_cast<size_t>(popup.selected)].label;
+}
+
+void ManagementWindow::RenderPopup(ui::Canvas& canvas) {
+  if (popup_.owner == 0 || popup_.entries.empty()) return;
+  const ui::Palette& palette = theme().palette;
+  const float width = std::max(180.0f, popup_.anchor.Width());
+  const float item_height = 32.0f;
+  const float max_height = 9.0f * item_height + 8.0f;
+  const float height = std::min(max_height, popup_.entries.size() * item_height + 8.0f);
+  float left = popup_.anchor.left;
+  float top = popup_.anchor.bottom + 4.0f;
+  if (left + width > body_rect().right - 8.0f) left = body_rect().right - width - 8.0f;
+  if (top + height > body_rect().bottom - 36.0f) top = popup_.anchor.top - height - 4.0f;
+  top = std::max(body_rect().top + 48.0f, top);
+  popup_rect_ = RectF{left, top, left + width, top + height};
+  canvas.FillRoundRect(popup_rect_.Offset(0.0f, 3.0f), tokens().radii.menu,
+                       ui::WithAlpha(palette.shadow, 0.45f));
+  canvas.FillRoundRect(popup_rect_, tokens().radii.menu, palette.card);
+  canvas.StrokeRoundRect(popup_rect_, tokens().radii.menu, palette.border, 1.0f);
+  const int visible = static_cast<int>((height - 8.0f) / item_height);
+  const int first = std::clamp(static_cast<int>(popup_.scroll / item_height), 0,
+                              std::max(0, static_cast<int>(popup_.entries.size()) - visible));
+  current_clip_ = popup_rect_;
+  for (int row = 0; row < visible; ++row) {
+    const int index = first + row;
+    if (index >= static_cast<int>(popup_.entries.size())) break;
+    const RectF item{popup_rect_.left + 4.0f, popup_rect_.top + 4.0f + row * item_height,
+                     popup_rect_.right - 4.0f,
+                     popup_rect_.top + 4.0f + row * item_height + item_height};
+    const bool hot = index == popup_.hot;
+    if (hot) canvas.FillRoundRect(item, 7.0f, palette.hover);
+    ui::TextStyle style = ui::BodyStyle(tokens());
+    canvas.DrawText(popup_.entries[static_cast<size_t>(index)].label,
+                    RectF{item.left + 10.0f, item.top, item.right - 30.0f, item.bottom}, style,
+                    palette.text);
+    if (popup_.entries[static_cast<size_t>(index)].checked) {
+      canvas.DrawCheck(RectF{item.right - 22.0f, item.Center().y - 7.0f, item.right - 8.0f,
+                             item.Center().y + 7.0f},
+                       palette.accent, 2.0f);
+    }
+    AddHit(kPopupItemBase + index, item, popup_.entries[static_cast<size_t>(index)].label,
+           L"menuitem");
+    focus_order_.push_back(kPopupItemBase + index);
+  }
+  if (popup_.entries.size() > static_cast<size_t>(visible)) {
+    ui::DrawScrollbar(canvas, palette,
+                      RectF{popup_rect_.right - 4.0f, popup_rect_.top + 4.0f,
+                            popup_rect_.right - 1.0f, popup_rect_.bottom - 4.0f},
+                      0.0f, static_cast<float>(visible) / popup_.entries.size());
+  }
+  current_clip_ = body_rect();
+}
+
+void ManagementWindow::UpdateScrollDrag(float y) {
+  const auto fraction = [&](const RectF& track) {
+    if (track.Height() <= 1.0f) return 0.0f;
+    return std::clamp((y - track.top) / track.Height(), 0.0f, 1.0f);
+  };
+  if (scroll_drag_ == kPageScrollTrack) {
+    const float max_scroll =
+        std::max(0.0f, metrics_[page_].content_height - metrics_[page_].viewport_height);
+    scroll_[page_] = fraction(page_track_) * max_scroll;
+  } else if (scroll_drag_ == kListScrollTrack) {
+    const float max_scroll = std::max(0.0f, list_extent_ - list_track_.Height());
+    list_scroll_ = fraction(list_track_) * max_scroll;
+  } else if (scroll_drag_ == kPropertyScrollTrack) {
+    const float max_scroll = std::max(0.0f, property_extent_ - property_form_.Height());
+    property_scroll_ = fraction(property_track_) * max_scroll;
+  }
+  Invalidate();
+}
+
+void ManagementWindow::OnMouseMove(float x, float y, bool down) {
+  last_mouse_ = RectF{x, y, x, y};
+  if (down && scroll_drag_ != 0) {
+    UpdateScrollDrag(y);
+    return;
+  }
+  const HitTarget* target = HitTest(x, y);
+  const int id = target ? target->id : 0;
+  if (id != hover_id_) {
+    hover_id_ = id;
+    Invalidate();
+  }
+  if (slider_drag_id_ == kOpacitySlider && down) {
+    const float fraction = std::clamp(
+        (x - opacity_track_.left) / std::max(1.0f, opacity_track_.Width()), 0.0f, 1.0f);
+    opacity_value_ = fraction;
+    opacity_from_slider_ = true;
+    if (config::Widget* widget = DraftWidget()) widget->background_opacity = fraction;
+    MarkDraftDirty();
+    Invalidate();
+  }
+}
+
+bool ManagementWindow::OnMouseDown(float x, float y, int button) {
+  if (button != 0) return false;
+  last_mouse_ = RectF{x, y, x, y};
+  if (popup_.owner != 0) {
+    const HitTarget* target = HitTest(x, y);
+    if (target && target->id >= kPopupItemBase) {
+      const int index = target->id - kPopupItemBase;
+      if (index >= 0 && index < static_cast<int>(popup_.entries.size())) {
+        popup_.selected = index;
+        SelectPopupValue(popup_.entries[static_cast<size_t>(index)].value);
+      }
+    } else {
+      ClosePopup();
+    }
+    return true;
+  }
+  const HitTarget* target = HitTest(x, y);
+  if (!target) {
+    focus_id_ = 0;
+    active_edit_id_ = 0;
+    SyncNativeEdits();
+    SetFocus(hwnd_);
+    Invalidate();
+    return true;
+  }
+  if (target->disabled) return true;
+  if (target->role == L"edit") {
+    FocusId(target->id);
+    return true;
+  }
+  if (active_edit_id_ != 0) {
+    active_edit_id_ = 0;
+    SyncNativeEdits();
+  }
+  if (target->id == kPageScrollTrack || target->id == kListScrollTrack ||
+      target->id == kPropertyScrollTrack) {
+    scroll_drag_ = target->id;
+    SetCapture(hwnd_);
+    UpdateScrollDrag(y);
+    return true;
+  }
+  focus_id_ = target->id;
+  pressed_id_ = target->id;
+  SetCapture(hwnd_);
+  if (target->id == kOpacitySlider) {
+    slider_drag_id_ = kOpacitySlider;
+    const float fraction = std::clamp(
+        (x - opacity_track_.left) / std::max(1.0f, opacity_track_.Width()), 0.0f, 1.0f);
+    opacity_value_ = fraction;
+    opacity_from_slider_ = true;
+    if (config::Widget* widget = DraftWidget()) widget->background_opacity = fraction;
+    MarkDraftDirty();
+  }
+  Invalidate();
+  return true;
+}
+
+void ManagementWindow::OnMouseUp(float x, float y, int button) {
+  (void)button;
+  const int pressed = pressed_id_;
+  pressed_id_ = 0;
+  slider_drag_id_ = 0;
+  scroll_drag_ = 0;
+  if (GetCapture() == hwnd_) ReleaseCapture();
+  if (pressed != 0) {
+    const HitTarget* target = HitTest(x, y);
+    if (target && target->id == pressed && !target->disabled) Activate(pressed);
+  }
+  Invalidate();
+}
+
+void ManagementWindow::OnMouseDoubleClick(float x, float y) {
+  (void)y;
+  const HitTarget* target = HitTest(x, y);
+  if (!target) return;
+  if (target->id >= kWidgetRowBase && target->id < kWidgetRowBase + 200) {
+    const int index = target->id - kWidgetRowBase;
+    if (index >= 0 && index < static_cast<int>(widget_ids_.size())) {
+      SelectWidget(widget_ids_[static_cast<size_t>(index)]);
+      const config::Widget* widget = SelectedWidget();
+      if (widget && widget->type == config::WidgetType::kNote && !widget->note_id.empty()) {
+        host_->OpenNote(widget->note_id, widget->content_readonly);
+      }
+    }
+  }
+}
+
+void ManagementWindow::OnMouseWheel(float x, float y, int delta) {
+  (void)y;
+  if (popup_.owner != 0) {
+    const float step = static_cast<float>(delta) / WHEEL_DELTA * 32.0f;
+    popup_.scroll = std::max(0.0f, popup_.scroll - step);
+    popup_.hot = std::clamp(
+        static_cast<int>((popup_.scroll + 4.0f) / 32.0f), 0,
+        static_cast<int>(popup_.entries.size()) - 1);
+    Invalidate();
+    return;
+  }
+  if (page_ == 0) {
+    const RectF viewport = ContentViewport();
+    const float list_width = std::clamp(viewport.Width() * 0.44f, 250.0f, 390.0f);
+    if (property_extent_ > property_form_.Height() && x >= property_form_.left - 8.0f &&
+        x <= property_track_.right + 4.0f && y >= property_form_.top &&
+        y <= property_form_.bottom) {
+      const float max_scroll = std::max(0.0f, property_extent_ - property_form_.Height());
+      property_scroll_ = std::clamp(
+          property_scroll_ - static_cast<float>(delta) / WHEEL_DELTA * 48.0f, 0.0f,
+          max_scroll);
+      Invalidate();
+      return;
+    }
+    if (x >= viewport.left && x <= viewport.left + list_width) {
+      const float visible = std::max(1.0f, list_track_.Height() > 0.0f
+                                                ? list_track_.Height()
+                                                : viewport.Height() - 120.0f);
+      const float max_scroll = std::max(0.0f, list_extent_ - visible);
+      list_scroll_ = std::clamp(
+          list_scroll_ - static_cast<float>(delta) / WHEEL_DELTA * 48.0f, 0.0f, max_scroll);
+      Invalidate();
+      return;
+    }
+    return;
+  }
+  const float max_scroll =
+      std::max(0.0f, metrics_[page_].content_height - metrics_[page_].viewport_height);
+  scroll_[page_] = std::clamp(
+      scroll_[page_] - static_cast<float>(delta) / WHEEL_DELTA * 56.0f, 0.0f, max_scroll);
+  Invalidate();
+}
+
+bool ManagementWindow::OnKeyDown(UINT virtual_key, UINT repeat_count, UINT flags) {
+  (void)repeat_count;
+  if (popup_.owner != 0) {
+    if (virtual_key == VK_ESCAPE) {
+      ClosePopup();
+      return true;
+    }
+    if (virtual_key == VK_UP || virtual_key == VK_DOWN) {
+      const int count = static_cast<int>(popup_.entries.size());
+      popup_.hot = std::clamp(popup_.hot + (virtual_key == VK_DOWN ? 1 : -1), 0, count - 1);
+      const float visible_top = popup_.scroll / 32.0f;
+      if (popup_.hot < static_cast<int>(visible_top)) {
+        popup_.scroll = popup_.hot * 32.0f;
+      } else if (popup_.hot >= static_cast<int>(visible_top) + 8) {
+        popup_.scroll = (popup_.hot - 7) * 32.0f;
+      }
+      Invalidate();
+      return true;
+    }
+    if (virtual_key == VK_RETURN || virtual_key == VK_SPACE) {
+      if (popup_.hot >= 0 && popup_.hot < static_cast<int>(popup_.entries.size())) {
+        popup_.selected = popup_.hot;
+        SelectPopupValue(popup_.entries[static_cast<size_t>(popup_.hot)].value);
+      }
+      return true;
+    }
     return false;
+  }
+  if (virtual_key == VK_TAB) {
+    FocusNext((GetKeyState(VK_SHIFT) & 0x8000) != 0);
+    return true;
+  }
+  if (virtual_key == VK_ESCAPE) {
+    SetFocus(hwnd_);
+    focus_id_ = 0;
+    Invalidate();
+    return true;
+  }
+  if ((flags & (1u << 29)) != 0 && (GetKeyState(VK_CONTROL) & 0x8000)) {
+    if (virtual_key == VK_TAB) {
+      SetPage((page_ + 1) % 6);
+      return true;
+    }
+  }
+  if (virtual_key == VK_PRIOR || virtual_key == VK_NEXT || virtual_key == VK_HOME ||
+      virtual_key == VK_END) {
+    const float max_scroll =
+        std::max(0.0f, metrics_[page_].content_height - metrics_[page_].viewport_height);
+    if (virtual_key == VK_HOME) {
+      scroll_[page_] = 0.0f;
+    } else if (virtual_key == VK_END) {
+      scroll_[page_] = max_scroll;
+    } else {
+      const float direction = virtual_key == VK_PRIOR ? -1.0f : 1.0f;
+      scroll_[page_] =
+          std::clamp(scroll_[page_] + direction * 280.0f, 0.0f, max_scroll);
+    }
+    Invalidate();
+    return true;
+  }
+  if ((virtual_key == VK_UP || virtual_key == VK_DOWN) && property_extent_ >
+      property_form_.Height()) {
+    const float max_scroll = std::max(0.0f, property_extent_ - property_form_.Height());
+    property_scroll_ = std::clamp(
+        property_scroll_ + (virtual_key == VK_DOWN ? 32.0f : -32.0f), 0.0f, max_scroll);
+    Invalidate();
+    return true;
+  }
+  if (focus_id_ == kOpacitySlider &&
+      (virtual_key == VK_LEFT || virtual_key == VK_RIGHT)) {
+    opacity_value_ = std::clamp(opacity_value_ + (virtual_key == VK_RIGHT ? 0.05f : -0.05f),
+                                0.0f, 1.0f);
+    opacity_from_slider_ = true;
+    if (config::Widget* widget = DraftWidget()) widget->background_opacity = opacity_value_;
+    MarkDraftDirty();
+    Invalidate();
+    return true;
+  }
+  if (virtual_key == VK_SPACE || virtual_key == VK_RETURN) {
+    if (focus_id_ > 0) {
+      Activate(focus_id_);
+      return true;
+    }
+  }
+  return false;
+}
+
+bool ManagementWindow::WantsHandCursor(float x, float y) {
+  const HitTarget* target = HitTest(x, y);
+  return target && !target->disabled;
+}
+
+bool ManagementWindow::OnClose() {
+  ClosePopup();
+  pressed_id_ = 0;
+  focus_id_ = 0;
+  scroll_drag_ = 0;
+  if (AnyDraftDirty()) {
+    const int answer = MessageBoxW(
+        hwnd_,
+        WF(S::kDraftDiscardText).c_str(), WF(S::kDraftDiscardTitle).c_str(),
+        MB_YESNOCANCEL | MB_ICONQUESTION);
+    if (answer == IDCANCEL) return true;
+    if (answer == IDYES) {
+      std::string error;
+      if (!CommitAllDrafts(&error)) {
+        SetStatusError(error);
+        return true;
+      }
+    } else {
+      drafts_.clear();
+      dirty_ = false;
+      dirty_edits_.clear();
+    }
+  }
+  for (const auto& item : edits_) ShowWindow(item.second, SW_HIDE);
+  ShowWindow(hwnd_, SW_HIDE);
+  return true;
+}
+
+LRESULT ManagementWindow::OnMessage(UINT message, WPARAM wparam, LPARAM lparam) {
+  if (message == kMsgSyncEdits) {
+    sync_pending_ = false;
+    SyncNativeEdits();
+    return 0;
+  }
+  if (message == kMsgEditTab) {
+    HandleEditTab(static_cast<int>(lparam), wparam != 0);
+    return 0;
+  }
+  if (message == kMsgEditEscape) {
+    HandleEditEscape(static_cast<int>(lparam));
+    return 0;
+  }
+  if (message == kMsgEditEnter) {
+    HandleEditEnter(static_cast<int>(lparam));
+    return 0;
+  }
+  if (message == WM_COMMAND) {
+    int id = LOWORD(wparam);
+    const int code = HIWORD(wparam);
+    const HWND source = reinterpret_cast<HWND>(lparam);
+    if (source) {
+      for (const auto& entry : edits_) {
+        if (entry.second == source) {
+          id = entry.first;
+          break;
+        }
+      }
+    }
+    if (code == EN_CHANGE && edits_.count(id) && !syncing_edits_) {
+      WidgetDraft* draft = CurrentDraft();
+      if (draft) {
+        draft->fields[id] = ReadEdit(id);
+        MarkDraftDirty();
+      }
+      dirty_edits_.insert(id);
+      Invalidate();
+      return 0;
+    }
+    if (code == EN_SETFOCUS && edits_.count(id)) {
+      focus_id_ = id;
+      NotifyAccessibleFocus(id);
+      Invalidate();
+      return 0;
+    }
+    if (code == EN_KILLFOCUS && edits_.count(id)) {
+      Invalidate();
+      return 0;
+    }
+    return 0;
+  }
+  if (message == WM_CTLCOLOREDIT) {
+    HDC dc = reinterpret_cast<HDC>(wparam);
+    SetTextColor(dc, edit_text_color_);
+    SetBkColor(dc, ToColorRef(theme().palette.control));
+    if (edit_brush_) return reinterpret_cast<LRESULT>(edit_brush_);
+    return 0;
+  }
+  if (message == WM_SETTINGCHANGE || message == WM_SYSCOLORCHANGE ||
+      message == WM_THEMECHANGED) {
+    ApplyUiThemeFromSettings();
+    Invalidate();
+    return 0;
+  }
+  if (message == WM_MOVE || message == WM_SHOWWINDOW) {
+    if (IsWindowVisible(hwnd_)) SyncNativeEdits();
+    return 0;
+  }
+  return 0;
+}
+
+void ManagementWindow::Activate(int id) {
+  if (IsPageNav(id)) {
+    SetPage(id - kNavBase);
+    return;
+  }
+  if (id >= kPopupItemBase) {
+    const int index = id - kPopupItemBase;
+    if (index >= 0 && index < static_cast<int>(popup_.entries.size())) {
+      popup_.selected = index;
+      SelectPopupValue(popup_.entries[static_cast<size_t>(index)].value);
+    }
+    return;
+  }
+  if (id >= kWidgetRowBase && id < kWidgetRowBase + 200) {
+    const int index = id - kWidgetRowBase;
+    if (index >= 0 && index < static_cast<int>(widget_ids_.size())) {
+      SelectWidget(widget_ids_[static_cast<size_t>(index)]);
+    }
+    return;
+  }
+  if (id >= kTrashRowBase && id < kTrashRowBase + 200) {
+    const int index = id - kTrashRowBase;
+    if (index >= 0 && index < static_cast<int>(trash_ids_.size())) {
+      RestoreTrash(trash_ids_[static_cast<size_t>(index)]);
+    }
+    return;
+  }
+  if (id >= kPropTabBase && id < kPropTabBase + 5) {
+    property_tab_ = id - kPropTabBase;
+    // 切换标签不销毁草稿：字段原始值保存在 WidgetDraft.fields 中。
+    Invalidate();
+    return;
+  }
+  if (id >= kAddTypeBase && id < kAddTypeBase + 8) {
+    const config::WidgetType types[] = {config::WidgetType::kNote, config::WidgetType::kTodo,
+                                        config::WidgetType::kCalendar,
+                                        config::WidgetType::kClock, config::WidgetType::kData,
+                                        config::WidgetType::kCountdown,
+                                        config::WidgetType::kPomodoro,
+                                        config::WidgetType::kQuickLaunch};
+    AddWidget(types[id - kAddTypeBase]);
+    return;
+  }
+  if (id >= kThemeBase && id < kThemeBase + 3) {
+    const char* themes[] = {"system", "dark", "light"};
+    SaveUiTheme(themes[id - kThemeBase], host_->Settings().ui_accent);
+    return;
+  }
+  if (id >= kAccentBase && id < kAccentBase + 7) {
+    const char* accents[] = {"", "#0A84FF", "#8E5CFF", "#FF4D8D", "#FF9F0A", "#30D158",
+                             "#8E8E93"};
+    SaveUiTheme(host_->Settings().ui_theme, accents[id - kAccentBase]);
+    return;
+  }
+  if (id >= kScaleBase && id < kScaleBase + 4) {
+    config::Widget* widget = DraftWidget();
+    if (!widget) return;
+    const double scale = static_cast<double>((id == kScaleBase)     ? 75
+                                             : (id == kScaleBase + 1) ? 100
+                                             : (id == kScaleBase + 2) ? 125
+                                                                      : 150) /
+                         100.0;
+    widget->width = std::clamp(widget->width * scale, 16.0, 4096.0);
+    widget->height = std::clamp(widget->height * scale, 16.0, 4096.0);
+    MarkDraftDirty();
+    Invalidate();
+    return;
+  }
+  if (id >= kAlignBase && id < kAlignBase + 9) {
+    config::Widget* widget = DraftWidget();
+    if (!widget) return;
+    widget->anchor = static_cast<config::Anchor>(id - kAlignBase);
+    pending_anchor_ = id - kAlignBase;
+    MarkDraftDirty();
+    Invalidate();
+    return;
+  }
+  if (id >= kLangBase && id < kLangBase + 2) {
+    SetLanguage(id == kLangBase ? i18n::Locale::kZhCN : i18n::Locale::kEnUS);
+    return;
+  }
+  if (id >= kWeekBase && id < kWeekBase + 2) {
+    SetWeekStart(id == kWeekBase ? calendar::WeekStart::kMonday
+                                 : calendar::WeekStart::kSunday);
+    return;
+  }
+  switch (id) {
+    case kOpenEditor:
+    case kOpenEditorHeader: OpenEditorShell(); return;
+    case kAddWidget: SetPage(1); return;
+    case kBtnShow:
+    case kBtnHide: {
+      if (!HasWidget()) {
+        SetStatus(WF(S::kStatusSelectWidget), true);
+        return;
+      }
+      std::string error;
+      if (!host_->SetWidgetVisible(selected_widget_id_, id == kBtnShow, &error)) {
+        SetStatusError(error);
+      } else {
+        SetStatus(WF(S::kStatusApplied));
+      }
+      Invalidate();
+      return;
+    }
+    case kBtnLocate:
+      if (HasWidget()) host_->LocateWidget(selected_widget_id_);
+      return;
+    case kBtnRename: FocusId(kNameEdit); return;
+    case kBtnDuplicate: DuplicateSelectedWidget(); return;
+    case kBtnRemove: DeleteSelectedWidget(); return;
+    case kApplyProps: ApplyDraft(false); return;
+    case kDraftCancel: CancelDraft(); return;
+    case kDraftApply: ApplyDraft(false); return;
+    case kDraftSave: ApplyDraft(true); return;
+    case kNoteEdit: {
+      const config::Widget* widget = SelectedWidget();
+      if (widget && !widget->note_id.empty()) {
+        host_->OpenNote(widget->note_id, widget->content_readonly);
+      }
+      return;
+    }
+    case kNoteDelete: {
+      const config::Widget* widget = SelectedWidget();
+      if (!widget || widget->note_id.empty()) return;
+      const content::Note* note = host_->Content().FindNote(widget->note_id);
+      if (!note) return;
+      const std::wstring message =
+          Utf8ToUtf16(i18n::F(S::kDlgDeleteNoteConfirm,
+                              note->title.empty() ? std::string(T(S::kTypeNote)) : note->title));
+      if (MessageBoxW(hwnd_, message.c_str(), WF(S::kDlgDeleteTitle).c_str(),
+                      MB_YESNO | MB_ICONQUESTION) != IDYES) {
+        return;
+      }
+      const content::Result result = host_->Content().DeleteNote(widget->note_id);
+      if (!result.ok() && !result.save_failed()) {
+        SetStatusError(result.message);
+        return;
+      }
+      host_->NotifyContentChanged();
+      SetStatus(WF(S::kStatusApplied), false);
+      RebuildFromHost();
+      return;
+    }
+    case kTodoNew: AddTodoList(); return;
+    case kTodoRename: RenameTodoList(); return;
+    case kTodoDelete: DeleteTodoList(); return;
+    case kTodoHideDone: {
+      config::Widget* widget = DraftWidget();
+      if (!widget) return;
+      widget->hide_done = !widget->hide_done;
+      MarkDraftDirty();
+      Invalidate();
+      return;
+    }
+    case kDraggable:
+    case kReadOnly: {
+      config::Widget* widget = DraftWidget();
+      if (!widget) return;
+      if (id == kDraggable) widget->draggable = !widget->draggable;
+      if (id == kReadOnly) widget->content_readonly = !widget->content_readonly;
+      MarkDraftDirty();
+      Invalidate();
+      return;
+    }
+    case kLayerNormal:
+    case kLayerTopmost:
+    case kLayerDesktop: {
+      config::Widget* widget = DraftWidget();
+      if (!widget) return;
+      if (id == kLayerDesktop) {
+        widget->layer = config::LayerMode::kDesktop;
+        widget->topmost = false;
+      } else {
+        widget->layer = config::LayerMode::kOverlay;
+        widget->topmost = id == kLayerTopmost;
+      }
+      MarkDraftDirty();
+      Invalidate();
+      return;
+    }
+    case kDraggable + 100:
+    case kDraggable + 101:
+    case kDraggable + 102:
+    case kDraggable + 103: {
+      config::Widget* widget = DraftWidget();
+      if (!widget) return;
+      if (id == kDraggable + 100) widget->clock_show_date = !widget->clock_show_date;
+      if (id == kDraggable + 101) widget->clock_show_weekday = !widget->clock_show_weekday;
+      if (id == kDraggable + 102) widget->clock_24h = !widget->clock_24h;
+      if (id == kDraggable + 103) widget->clock_show_seconds = !widget->clock_show_seconds;
+      MarkDraftDirty();
+      Invalidate();
+      return;
+    }
+    case kPomodoroAutoToggle:
+    case kCountdownRemindToggle: {
+      config::Widget* widget = DraftWidget();
+      if (!widget) return;
+      if (id == kPomodoroAutoToggle) {
+        widget->pomodoro_auto_start = !widget->pomodoro_auto_start;
+      } else {
+        widget->countdown_remind = !widget->countdown_remind;
+      }
+      MarkDraftDirty();
+      Invalidate();
+      return;
+    }
+    case kPomodoroToggle:
+    case kPomodoroSkip:
+    case kPomodoroReset: {
+      const config::Widget* widget = DraftWidget();
+      if (!widget) return;
+      std::string error;
+      const std::string action = id == kPomodoroToggle
+                                     ? "toggle"
+                                     : (id == kPomodoroSkip ? "skip" : "reset");
+      if (!host_->ApplyPomodoroAction(widget->id, action, &error)) SetStatusError(error);
+      else SetStatus(WF(S::kStatusApplied));
+      return;
+    }
+    case kCountdownReset: {
+      const config::Widget* widget = DraftWidget();
+      if (!widget) return;
+      std::string error;
+      if (!host_->ApplyCountdownReset(widget->id, &error)) SetStatusError(error);
+      else SetStatus(WF(S::kStatusApplied));
+      return;
+    }
+    case kNoteFix: {
+      const config::Widget* widget = DraftWidget();
+      if (!widget) return;
+      std::string error;
+      if (host_->Content().FindTrashEntity("note", widget->note_id)) {
+        if (!host_->RestoreNoteForWidget(widget->id, &error)) SetStatusError(error);
+      } else if (!host_->CreateNoteForWidget(widget->id, &error)) {
+        SetStatusError(error);
+      } else {
+        SetStatus(WF(S::kStatusApplied));
+      }
+      return;
+    }
+    case kTodoFix: {
+      const config::Widget* widget = DraftWidget();
+      if (!widget) return;
+      std::string error;
+      if (!host_->CreateListForWidget(widget->id, &error)) SetStatusError(error);
+      else SetStatus(WF(S::kStatusApplied));
+      return;
+    }
+    case kLaunchAddItem: {
+      config::Widget* widget = DraftWidget();
+      if (!widget) return;
+      std::vector<InputField> fields;
+      fields.push_back({WF(S::kLaunchName), L"", false, {}});
+      fields.push_back({WF(S::kLaunchTarget), L"", false, {}});
+      fields.push_back({WF(S::kLaunchArgs), L"", false, {}});
+      fields.push_back({WF(S::kLaunchKind), WF(S::kLaunchKindFile), false,
+                        {WF(S::kLaunchKindApp), WF(S::kLaunchKindFile),
+                         WF(S::kLaunchKindFolder), WF(S::kLaunchKindUrl)}});
+      fields.push_back({WF(S::kLaunchIcon), WF(S::kLaunchIconApp), false,
+                        {WF(S::kLaunchIconApp), WF(S::kLaunchIconFolder),
+                         WF(S::kLaunchIconFile), WF(S::kLaunchIconWeb),
+                         WF(S::kLaunchIconStar), WF(S::kLaunchIconPlay)}});
+      if (!ShowInputDialog(hwnd_, WF(S::kLaunchAddTitle), &fields)) return;
+      config::LaunchItem item;
+      item.id = "launch-" + RandomHex(4);
+      item.name = TrimAscii(Utf16ToUtf8(fields[0].value));
+      item.target = TrimAscii(Utf16ToUtf8(fields[1].value));
+      item.arguments = Utf16ToUtf8(fields[2].value);
+      item.kind = "file";
+      if (fields[3].value == WF(S::kLaunchKindApp)) item.kind = "app";
+      if (fields[3].value == WF(S::kLaunchKindFolder)) item.kind = "folder";
+      if (fields[3].value == WF(S::kLaunchKindUrl)) item.kind = "url";
+      item.icon = "app";
+      if (fields[4].value == WF(S::kLaunchIconFolder)) item.icon = "folder";
+      if (fields[4].value == WF(S::kLaunchIconFile)) item.icon = "file";
+      if (fields[4].value == WF(S::kLaunchIconWeb)) item.icon = "web";
+      if (fields[4].value == WF(S::kLaunchIconStar)) item.icon = "star";
+      if (fields[4].value == WF(S::kLaunchIconPlay)) item.icon = "play";
+      if (item.name.empty()) {
+        SetStatus(WF(S::kLaunchNameEmpty), true);
+        return;
+      }
+      if (item.target.empty()) {
+        SetStatus(WF(S::kLaunchTargetEmpty), true);
+        return;
+      }
+      if (item.kind == "url") {
+        const std::string lowered = ToLowerAscii(item.target);
+        if (!StartsWith(lowered, "http://") && !StartsWith(lowered, "https://")) {
+          SetStatus(WF(S::kLaunchUrlScheme), true);
+          return;
+        }
+      }
+      widget->launches.push_back(std::move(item));
+      MarkDraftDirty();
+      Invalidate();
+      return;
+    }
+    case kLaunchEditBase:
+    case kLaunchDeleteBase:
+    case kLaunchUpBase:
+    case kLaunchDownBase: {
+      config::Widget* widget = DraftWidget();
+      if (!widget) return;
+      int base = kLaunchEditBase;
+      if (id >= kLaunchDeleteBase && id < kLaunchDeleteBase + 200) base = kLaunchDeleteBase;
+      if (id >= kLaunchUpBase && id < kLaunchUpBase + 200) base = kLaunchUpBase;
+      if (id >= kLaunchDownBase && id < kLaunchDownBase + 200) base = kLaunchDownBase;
+      const int index = id - base;
+      if (index < 0 || index >= static_cast<int>(widget->launches.size())) return;
+      if (base == kLaunchDeleteBase) {
+        widget->launches.erase(widget->launches.begin() + index);
+        MarkDraftDirty();
+      } else if (base == kLaunchEditBase) {
+        config::LaunchItem& item = widget->launches[static_cast<size_t>(index)];
+        std::vector<InputField> fields;
+        fields.push_back({WF(S::kLaunchName), Utf8ToUtf16(item.name), false, {}});
+        fields.push_back({WF(S::kLaunchTarget), Utf8ToUtf16(item.target), false, {}});
+        fields.push_back({WF(S::kLaunchArgs), Utf8ToUtf16(item.arguments), false, {}});
+        const std::wstring kinds[] = {WF(S::kLaunchKindApp), WF(S::kLaunchKindFile),
+                                      WF(S::kLaunchKindFolder), WF(S::kLaunchKindUrl)};
+        const wchar_t* kind_values[] = {L"app", L"file", L"folder", L"url"};
+        std::wstring current_kind = kinds[1];
+        for (int k = 0; k < 4; ++k) {
+          if (item.kind == Utf16ToUtf8(kind_values[k])) current_kind = kinds[k];
+        }
+        fields.push_back({WF(S::kLaunchKind), current_kind, false,
+                          {kinds[0], kinds[1], kinds[2], kinds[3]}});
+        const std::wstring icons[] = {WF(S::kLaunchIconApp), WF(S::kLaunchIconFolder),
+                                      WF(S::kLaunchIconFile), WF(S::kLaunchIconWeb),
+                                      WF(S::kLaunchIconStar), WF(S::kLaunchIconPlay)};
+        const wchar_t* icon_values[] = {L"app", L"folder", L"file", L"web", L"star", L"play"};
+        std::wstring current_icon = icons[0];
+        for (int k = 0; k < 6; ++k) {
+          if (item.icon == Utf16ToUtf8(icon_values[k])) current_icon = icons[k];
+        }
+        fields.push_back({WF(S::kLaunchIcon), current_icon, false,
+                          {icons[0], icons[1], icons[2], icons[3], icons[4], icons[5]}});
+        if (!ShowInputDialog(hwnd_, WF(S::kLaunchEditTitle), &fields)) return;
+        const std::string name = TrimAscii(Utf16ToUtf8(fields[0].value));
+        const std::string target = TrimAscii(Utf16ToUtf8(fields[1].value));
+        if (name.empty()) {
+          SetStatus(WF(S::kLaunchNameEmpty), true);
+          return;
+        }
+        if (target.empty()) {
+          SetStatus(WF(S::kLaunchTargetEmpty), true);
+          return;
+        }
+        item.name = name;
+        item.target = target;
+        item.arguments = Utf16ToUtf8(fields[2].value);
+        item.kind = "file";
+        if (fields[3].value == kinds[0]) item.kind = "app";
+        if (fields[3].value == kinds[2]) item.kind = "folder";
+        if (fields[3].value == kinds[3]) item.kind = "url";
+        if (item.kind == "url") {
+          const std::string lowered = ToLowerAscii(item.target);
+          if (!StartsWith(lowered, "http://") && !StartsWith(lowered, "https://")) {
+            SetStatus(WF(S::kLaunchUrlScheme), true);
+            return;
+          }
+        }
+        item.icon = "app";
+        if (fields[4].value == icons[1]) item.icon = "folder";
+        if (fields[4].value == icons[2]) item.icon = "file";
+        if (fields[4].value == icons[3]) item.icon = "web";
+        if (fields[4].value == icons[4]) item.icon = "star";
+        if (fields[4].value == icons[5]) item.icon = "play";
+        MarkDraftDirty();
+      } else if (base == kLaunchUpBase && index > 0) {
+        std::swap(widget->launches[static_cast<size_t>(index)],
+                  widget->launches[static_cast<size_t>(index - 1)]);
+        MarkDraftDirty();
+      } else if (base == kLaunchDownBase &&
+                 index + 1 < static_cast<int>(widget->launches.size())) {
+        std::swap(widget->launches[static_cast<size_t>(index)],
+                  widget->launches[static_cast<size_t>(index + 1)]);
+        MarkDraftDirty();
+      }
+      Invalidate();
+      return;
+    }
+    case kMonitorSelect: {
+      std::vector<PopupEntry> entries;
+      entries.push_back({WF(S::kCommonPrimaryMonitor), "primary",
+                         monitor_value_ == "primary" || monitor_value_.empty()});
+      const auto monitors = window::EnumerateMonitors();
+      for (const auto& monitor : monitors) {
+        if (monitor.primary) continue;
+        entries.push_back({monitor.device_name, Utf16ToUtf8(monitor.device_name),
+                           monitor_value_ == Utf16ToUtf8(monitor.device_name)});
+      }
+      OpenPopup(id, HitTest(0, 0) ? RectF{} : RectF{}, entries, 0, [this](const std::string& value) {
+        monitor_value_ = value.empty() ? "primary" : value;
+        if (config::Widget* widget = DraftWidget()) widget->monitor = monitor_value_;
+        MarkDraftDirty();
+        Invalidate();
+      });
+      // 使用当前命中区作为弹层锚点。
+      for (const auto& hit : hits_) {
+        if (hit.id == id) popup_.anchor = hit.rect;
+      }
+      return;
+    }
+    case kAnchorSelect: {
+      const S anchors[] = {S::kAnchorTopLeft, S::kAnchorTopCenter, S::kAnchorTopRight,
+                           S::kAnchorCenterLeft, S::kAnchorCenter, S::kAnchorCenterRight,
+                           S::kAnchorBottomLeft, S::kAnchorBottomCenter,
+                           S::kAnchorBottomRight};
+      std::vector<PopupEntry> entries;
+      const int current = pending_anchor_ >= 0
+                              ? pending_anchor_
+                              : (HasWidget() ? static_cast<int>(SelectedWidget()->anchor) : 4);
+      for (int i = 0; i < 9; ++i) {
+        entries.push_back({WF(anchors[i]), std::to_string(i), i == current});
+      }
+      OpenPopup(id, RectF{}, entries, current, [this](const std::string& value) {
+        pending_anchor_ = std::atoi(value.c_str());
+        if (config::Widget* widget = DraftWidget()) {
+          widget->anchor = static_cast<config::Anchor>(pending_anchor_);
+        }
+        MarkDraftDirty();
+        Invalidate();
+      });
+      for (const auto& hit : hits_) {
+        if (hit.id == id) popup_.anchor = hit.rect;
+      }
+      return;
+    }
+    case kTodoSelect: {
+      std::vector<PopupEntry> entries;
+      for (const auto& list : host_->Content().lists()) {
+        entries.push_back({Utf8ToUtf16(list.name), list.id, list.id == todo_list_value_});
+      }
+      OpenPopup(id, RectF{}, entries, 0, [this](const std::string& value) {
+        todo_list_value_ = value;
+        if (config::Widget* widget = DraftWidget()) widget->list_id = value;
+        MarkDraftDirty();
+        Invalidate();
+      });
+      for (const auto& hit : hits_) {
+        if (hit.id == id) popup_.anchor = hit.rect;
+      }
+      return;
+    }
+    case kDataLayoutSelect: {
+      std::vector<PopupEntry> entries = {
+          {WF(S::kDataCompact), "compact", data_layout_value_ != "detailed"},
+          {WF(S::kDataDetailed), "detailed", data_layout_value_ == "detailed"}};
+      OpenPopup(id, RectF{}, entries, data_layout_value_ == "detailed" ? 1 : 0,
+                [this](const std::string& value) {
+                  data_layout_value_ = value;
+                  if (config::Widget* widget = DraftWidget()) widget->data_layout = value;
+                  MarkDraftDirty();
+                  Invalidate();
+                });
+      for (const auto& hit : hits_) {
+        if (hit.id == id) popup_.anchor = hit.rect;
+      }
+      return;
+    }
+    case kLocateProp:
+      if (HasWidget()) host_->LocateWidget(selected_widget_id_);
+      return;
+    case kAppearanceApply: ApplyDraft(false); return;
+    case kAppearanceReset: ResetDraftAppearance(); return;
+    case kEditMode: ToggleEditMode(); return;
+    case kShowAll: SetAllVisibility(true); return;
+    case kHideAll: SetAllVisibility(false); return;
+    case kExtReset: host_->ResetPluginCircuits(); SetStatus(WF(S::kStatusApplied)); return;
+    case kExtOpen: host_->OpenPluginFolder(); return;
+    case kOpenManagerToggle:
+      SaveOpenManager(!host_->Settings().open_manager_on_start);
+      return;
+    case kAutostartToggle: SetAutostart(!host_->Settings().autostart); return;
+    case kHotkeyApply: ApplyHotkey(); return;
+    case kFindOffscreen: {
+      std::string error;
+      if (!host_->FindOffscreen(&error)) SetStatusError(error);
+      else SetStatus(WF(S::kStatusApplied));
+      return;
+    }
+    case kOpenData: host_->OpenDataFolder(); return;
+    case kCopyDiag: CopyDiagnostics(); return;
+    case kExportDiag: ExportDiagnostics(); return;
+    case kOpenConfig: host_->OpenConfigFolder(); return;
+    case kSettingsOpenAppearance: SetPage(2); return;
+    case kSettingsOpenExtensions: SetPage(3); return;
+    case kSettingsOpenAbout: SetPage(5); return;
+    case kTrashEmpty: EmptyTrash(); return;
+    default: break;
+  }
+  SetStatus(WF(S::kStatusLoaded));
+}
+
+bool ManagementWindow::CommitDraft(WidgetDraft& draft, std::string* error) {
+  config::Widget widget = draft.value;
+  error_field_ = 0;
+  const auto read_field = [&](int id, std::string* value) {
+    // EN_CHANGE 已把用户输入写入草稿字段；优先使用它，避免焦点/重绘把
+    // 原生 EDIT 恢复为旧值时丢失尚未提交的文字。
+    const auto stored = draft.fields.find(id);
+    if (stored != draft.fields.end()) {
+      *value = stored->second;
+      return true;
+    }
+    const auto live = edits_.find(id);
+    if (live != edits_.end()) {
+      *value = ReadEdit(id);
+      return true;
+    }
+    return false;
+  };
+  const auto fail = [&](int field, const std::string& message) {
+    error_field_ = field;
+    if (error) *error = message;
+    return false;
+  };
+
+  std::string name;
+  if (read_field(kNameEdit, &name)) {
+    if (name.size() > 128) return fail(kNameEdit, i18n::T(i18n::S::kPropName));
+    widget.display_name = Trim(name);
+  }
+  std::string text;
+  if (read_field(kContentTextEdit, &text)) widget.text = text;
+  if (read_field(kDataTitleEdit, &text)) widget.text = text;
+  if (read_field(kImagePathEdit, &text)) widget.image = Trim(text);
+  if (read_field(kFontFamilyEdit, &text)) widget.font_family = Trim(text);
+  if (read_field(kFontSizeEdit, &text)) {
+    text = Trim(text);
+    if (text.empty()) {
+      widget.font_size = 0;
+    } else {
+      double size = 0;
+      if (!ParseDoubleText(text, &size) || size < 6 || size > 256) {
+        return fail(kFontSizeEdit, i18n::F(S::kPropInvalidNumber, text));
+      }
+      widget.font_size = size;
+    }
+  }
+  if (read_field(kTextColorEdit, &text)) {
+    text = Trim(text);
+    ui::Color color;
+    if (!text.empty() && !ui::ParseColor(text, &color)) {
+      return fail(kTextColorEdit, "text_color 必须为 #RRGGBB 或 #RRGGBBAA");
+    }
+    widget.text_color = text;
+  }
+  if (read_field(kBgColorEdit, &text)) {
+    text = Trim(text);
+    ui::Color color;
+    if (!text.empty() && !ui::ParseColor(text, &color)) {
+      return fail(kBgColorEdit, "background_color 必须为 #RRGGBB 或 #RRGGBBAA");
+    }
+    widget.background_color = text;
+  }
+  if (!opacity_from_slider_ && read_field(kBgOpacityEdit, &text)) {
+    text = Trim(text);
+    if (text.empty()) {
+      widget.background_opacity = -1;
+    } else {
+      double opacity = 0;
+      if (!ParseDoubleText(text, &opacity) || opacity < 0 || opacity > 1) {
+        return fail(kBgOpacityEdit, i18n::F(S::kPropInvalidNumber, text));
+      }
+      widget.background_opacity = opacity;
+    }
+  }
+  if (read_field(kRadiusEdit, &text)) {
+    text = Trim(text);
+    if (text.empty()) {
+      widget.panel_radius = -1;
+    } else {
+      double radius = 0;
+      if (!ParseDoubleText(text, &radius) || radius < 0 || radius > 128) {
+        return fail(kRadiusEdit, i18n::F(S::kPropInvalidNumber, text));
+      }
+      widget.panel_radius = radius;
+    }
+  }
+  double number = 0;
+  if (read_field(kOffsetXEdit, &text)) {
+    if (!ParseDoubleText(text, &number) || number < -100000 || number > 100000) {
+      return fail(kOffsetXEdit, i18n::F(S::kPropInvalidNumber, text));
+    }
+    widget.offset_x = number;
+  }
+  if (read_field(kOffsetYEdit, &text)) {
+    if (!ParseDoubleText(text, &number) || number < -100000 || number > 100000) {
+      return fail(kOffsetYEdit, i18n::F(S::kPropInvalidNumber, text));
+    }
+    widget.offset_y = number;
+  }
+  if (read_field(kWidthEdit, &text)) {
+    if (!ParseDoubleText(text, &number) || number < 16 || number > 4096) {
+      return fail(kWidthEdit, i18n::F(S::kPropInvalidNumber, text));
+    }
+    widget.width = number;
+  }
+  if (read_field(kHeightEdit, &text)) {
+    if (!ParseDoubleText(text, &number) || number < 16 || number > 4096) {
+      return fail(kHeightEdit, i18n::F(S::kPropInvalidNumber, text));
+    }
+    widget.height = number;
+  }
+  if (widget.type == config::WidgetType::kCountdown) {
+    if (read_field(kCountdownTargetEdit, &text)) {
+      text = Trim(text);
+      if (text.empty()) {
+        widget.countdown_target_unix_ms = 0;
+        widget.countdown_reminded_target = 0;
+      } else {
+        int64_t target = 0;
+        if (!ParseLocalDateTimeMs(text, &target) || target <= 0) {
+          return fail(kCountdownTargetEdit, i18n::T(i18n::S::kCountdownInvalidTime));
+        }
+        if (target != widget.countdown_target_unix_ms) {
+          widget.countdown_reminded_target = 0;
+          widget.countdown_duration_ms = std::max<int64_t>(0, target - NowUnixMs());
+        }
+        widget.countdown_target_unix_ms = target;
+      }
+    }
+  }
+  if (widget.type == config::WidgetType::kPomodoro) {
+    const auto read_minutes = [&](int id, int* target, int minimum, int maximum) {
+      std::string value;
+      if (!read_field(id, &value)) return true;
+      double parsed = 0;
+      if (!ParseDoubleText(Trim(value), &parsed) || parsed < minimum ||
+          parsed > maximum || std::floor(parsed) != parsed) {
+        return fail(id, i18n::F(S::kPropInvalidNumber, value));
+      }
+      *target = static_cast<int>(parsed);
+      return true;
+    };
+    if (!read_minutes(kPomodoroFocusEdit, &widget.pomodoro_focus_minutes, 1, 240) ||
+        !read_minutes(kPomodoroShortEdit, &widget.pomodoro_short_minutes, 1, 120) ||
+        !read_minutes(kPomodoroLongEdit, &widget.pomodoro_long_minutes, 1, 240) ||
+        !read_minutes(kPomodoroRoundsEdit, &widget.pomodoro_rounds_before_long, 2, 12)) {
+      return false;
+    }
+    if (!widget.pomodoro_running) {
+      const int64_t duration =
+          std::max(1, widget.pomodoro_phase == "short"
+                           ? widget.pomodoro_short_minutes
+                           : (widget.pomodoro_phase == "long" ? widget.pomodoro_long_minutes
+                                                              : widget.pomodoro_focus_minutes)) *
+          60000;
+      if (widget.pomodoro_remaining_ms <= 0 ||
+          widget.pomodoro_remaining_ms > 240 * 60000) {
+        widget.pomodoro_remaining_ms = duration;
+      }
+    }
+  }
+
+  std::string apply_error;
+  if (!host_->ApplyWidget(widget, &apply_error)) {
+    if (error) *error = apply_error;
+    return false;
+  }
+  const config::Widget* applied = host_->Config().FindWidget(widget.id);
+  draft.baseline = applied ? *applied : widget;
+  draft.value = draft.baseline;
+  draft.fields.clear();
+  draft.dirty = false;
+  dirty_edits_.clear();
+  opacity_from_slider_ = false;
+  return true;
+}
+
+bool ManagementWindow::CommitAllDrafts(std::string* error) {
+  for (auto& entry : drafts_) {
+    if (!entry.second.dirty) continue;
+    if (!CommitDraft(entry.second, error)) return false;
   }
   return true;
 }
 
-void ManagementWindow::SetComboSelectionByData(HWND combo, int data) {
-  if (!combo) return;
-  const int count = static_cast<int>(SendMessageW(combo, CB_GETCOUNT, 0, 0));
-  for (int i = 0; i < count; ++i) {
-    if (static_cast<int>(SendMessageW(combo, CB_GETITEMDATA, i, 0)) == data) {
-      SendMessageW(combo, CB_SETCURSEL, i, 0);
-      return;
-    }
+void ManagementWindow::ApplyDraft(bool close_after) {
+  WidgetDraft* draft = CurrentDraft();
+  if (!draft) {
+    SetStatus(WF(S::kStatusSelectWidget), true);
+    return;
   }
-  if (count > 0) SendMessageW(combo, CB_SETCURSEL, 0, 0);
-}
-
-int ManagementWindow::ComboSelectedData(HWND combo) const {
-  if (!combo) return -1;
-  const int index = static_cast<int>(SendMessageW(combo, CB_GETCURSEL, 0, 0));
-  if (index < 0) return -1;
-  return static_cast<int>(SendMessageW(combo, CB_GETITEMDATA, index, 0));
-}
-
-void ManagementWindow::FillMonitorCombo(HWND combo, const std::string& selected) {
-  if (!combo) return;
-  SendMessageW(combo, CB_RESETCONTENT, 0, 0);
-  const int primary_index = static_cast<int>(
-      SendMessageW(combo, CB_ADDSTRING, 0,
-                   reinterpret_cast<LPARAM>(WF(S::kCommonPrimaryMonitor).c_str())));
-  SendMessageW(combo, CB_SETITEMDATA, primary_index, 0);
-  const auto monitors = window::EnumerateMonitors();
-  int data = 1;
-  for (const auto& monitor : monitors) {
-    if (monitor.primary) continue;
-    const std::wstring name = monitor.device_name;
-    const int index = static_cast<int>(
-        SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name.c_str())));
-    SendMessageW(combo, CB_SETITEMDATA, index, data++);
+  if (!draft->dirty && !close_after) {
+    SetStatus(WF(S::kDraftNothing));
+    Invalidate();
+    return;
   }
-  int selected_index = primary_index;
-  const std::wstring wide_selected = Utf8ToUtf16(selected);
-  if (!wide_selected.empty() && wide_selected != L"primary") {
-    const int found = static_cast<int>(SendMessageW(
-        combo, CB_FINDSTRINGEXACT, static_cast<WPARAM>(-1),
-        reinterpret_cast<LPARAM>(wide_selected.c_str())));
-    if (found >= 0) selected_index = found;
+  std::string error;
+  const bool saved = close_after ? CommitAllDrafts(&error) : CommitDraft(*draft, &error);
+  if (!saved) {
+    LogWarn("management.draft.apply_failed", {{"error", error}});
+    SetStatusError(error);
+    Invalidate();
+    return;
   }
-  SendMessageW(combo, CB_SETCURSEL, selected_index, 0);
-}
-
-void ManagementWindow::FillListCombo(HWND combo, const std::string& selected) {
-  if (!combo || !host_) return;
-  SendMessageW(combo, CB_RESETCONTENT, 0, 0);
-  todo_list_ids_.clear();
-  const auto& lists = host_->Content().lists();
-  int selected_index = -1;
-  for (size_t i = 0; i < lists.size(); ++i) {
-    const std::wstring name = Utf8ToUtf16(lists[i].name);
-    const int index = static_cast<int>(
-        SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name.c_str())));
-    SendMessageW(combo, CB_SETITEMDATA, index, static_cast<LPARAM>(i));
-    todo_list_ids_.push_back(lists[i].id);
-    if (lists[i].id == selected) selected_index = index;
-  }
-  if (selected_index < 0 && !lists.empty()) selected_index = 0;
-  if (selected_index >= 0) SendMessageW(combo, CB_SETCURSEL, selected_index, 0);
-}
-
-void ManagementWindow::BuildDesktopPage() {
-  RECT client{};
-  GetClientRect(hwnd_, &client);
-  const int left = Scale(196);
-  const int right = client.right - Scale(12);
-  const int top = Scale(12);
-  const int bottom = client.bottom - Scale(48);
-  const int list_width = std::max(Scale(380), static_cast<int>((right - left) * 0.52));
-  widget_list_ = AddListView(left, top, list_width, Scale(232), kWidgetList);
-  if (widget_list_) {
-    const S column_ids[] = {S::kDeskColumnsName, S::kDeskColumnsType,
-                            S::kDeskColumnsStatus, S::kDeskColumnsMonitor};
-    const int widths[] = {static_cast<int>(list_width * 0.38),
-                          static_cast<int>(list_width * 0.18),
-                          static_cast<int>(list_width * 0.18),
-                          static_cast<int>(list_width * 0.24)};
-    for (int i = 0; i < 4; ++i) {
-      LVCOLUMNW column{};
-      column.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
-      std::wstring text = WF(column_ids[i]);
-      column.pszText = text.data();
-      column.cx = widths[i];
-      column.iSubItem = i;
-      ListView_InsertColumn(widget_list_, i, &column);
-    }
-    list_ids_.clear();
-    const auto& widgets = host_->Config().widgets;
-    for (size_t i = 0; i < widgets.size(); ++i) {
-      const config::Widget& widget = widgets[i];
-      const std::wstring name = DisplayName(widget);
-      LVITEMW item{};
-      item.mask = LVIF_TEXT | LVIF_PARAM;
-      item.iItem = static_cast<int>(i);
-      item.iSubItem = 0;
-      item.pszText = const_cast<wchar_t*>(name.c_str());
-      item.lParam = static_cast<LPARAM>(i);
-      const int row = ListView_InsertItem(widget_list_, &item);
-      std::wstring type = TypeLabel(widget.type);
-      ListView_SetItemText(widget_list_, row, 1, type.data());
-      std::wstring visible = host_->IsWidgetVisible(widget.id) ? WF(S::kDeskStatusVisible)
-                                                              : WF(S::kDeskStatusHidden);
-      ListView_SetItemText(widget_list_, row, 2, visible.data());
-      std::wstring monitor = widget.monitor == "primary"
-                                 ? WF(S::kCommonPrimaryMonitor)
-                                 : Utf8ToUtf16(widget.monitor);
-      ListView_SetItemText(widget_list_, row, 3, monitor.data());
-      list_ids_.push_back(widget.id);
-    }
-    if (selected_widget_id_.empty() && !list_ids_.empty()) {
-      selected_widget_id_ = list_ids_.front();
-    }
-    int selected_row = -1;
-    for (size_t i = 0; i < list_ids_.size(); ++i) {
-      if (list_ids_[i] == selected_widget_id_) selected_row = static_cast<int>(i);
-    }
-    if (selected_row >= 0) {
-      ListView_SetItemState(widget_list_, selected_row,
-                            LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
-      ListView_EnsureVisible(widget_list_, selected_row, FALSE);
-    }
-  }
-  const int buttons_y = top + Scale(240);
-  const int gap = Scale(5);
-  const int button_width = (list_width - gap * 6) / 7;
-  const struct {
-    S label;
-    int id;
-  } buttons[] = {{S::kBtnAdd, kBtnAddWidget},     {S::kBtnShow, kBtnShow},
-                 {S::kBtnHide, kBtnHide},          {S::kBtnLocate, kBtnLocate},
-                 {S::kBtnRename, kBtnRename},      {S::kBtnDuplicate, kBtnDuplicate},
-                 {S::kBtnRemove, kBtnRemove}};
-  for (int i = 0; i < 7; ++i) {
-    AddButton(WF(buttons[i].label), left + (button_width + gap) * i, buttons_y, button_width,
-              Scale(28), buttons[i].id);
-  }
-  if (list_ids_.empty()) {
-    AddStatic(WF(S::kDeskEmpty), left, buttons_y + Scale(38), list_width, Scale(40), 0);
-  }
-
-  const int panel_x = left + list_width + Scale(14);
-  const int panel_width = right - panel_x;
-  const int panel_bottom = bottom;
-  AddStatic(WF(S::kPropName), panel_x, top + Scale(4), Scale(40), Scale(20), 0, SS_RIGHT);
-  name_edit_ = AddEdit(L"", panel_x + Scale(46), top, panel_width - Scale(46), Scale(24),
-                       kNameEdit);
-  tab_ = CreateWindowExW(0, WC_TABCONTROLW, L"",
-                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | TCS_TABS, panel_x,
-                         top + Scale(32), panel_width, panel_bottom - top - Scale(40), hwnd_,
-                         reinterpret_cast<HMENU>(static_cast<INT_PTR>(kTab)),
-                         GetModuleHandleW(nullptr), nullptr);
-  if (tab_) {
-    AddPageControl(tab_, -1);
-    const S tabs[] = {S::kPropContent, S::kPropAppearance, S::kPropPosition,
-                      S::kPropInteraction, S::kPropLayer};
-    for (int i = 0; i < 5; ++i) {
-      TCITEMW item{};
-      item.mask = TCIF_TEXT;
-      std::wstring text = WF(tabs[i]);
-      item.pszText = text.data();
-      TabCtrl_InsertItem(tab_, i, &item);
-    }
-    TabCtrl_SetCurSel(tab_, property_tab_);
-  }
-  if (SelectedWidgetIndex() >= 0) {
-    PopulatePropertyControls(SelectedWidgetIndex());
-    ShowPropertyGroup(property_tab_);
-  } else {
-    AddStatic(WF(S::kDeskSelectHint), panel_x + Scale(10), top + Scale(76),
-              panel_width - Scale(20), Scale(40), 0);
-  }
-  AddButton(WF(S::kBtnApply), panel_x, panel_bottom - Scale(30), panel_width, Scale(28),
-            kApplyProps);
-}
-
-void ManagementWindow::ShowPropertyGroup(int group) {
-  for (int i = 0; i < 5; ++i) {
-    for (HWND control : groups_[i]) {
-      ShowWindow(control, i == group ? SW_SHOW : SW_HIDE);
-    }
+  dirty_ = CurrentDraft() && CurrentDraft()->dirty;
+  error_field_ = 0;
+  SetStatus(close_after ? WF(S::kDraftSaved) : WF(S::kStatusApplied));
+  Invalidate();
+  if (close_after) {
+    pressed_id_ = 0;
+    focus_id_ = 0;
+    for (const auto& item : edits_) ShowWindow(item.second, SW_HIDE);
+    ShowWindow(hwnd_, SW_HIDE);
   }
 }
 
-void ManagementWindow::PopulatePropertyControls(int widget_index) {
+void ManagementWindow::CancelDraft() {
+  WidgetDraft* draft = CurrentDraft();
+  const config::Widget* widget = SelectedWidget();
+  if (!draft || !widget) return;
+  draft->baseline = *widget;
+  draft->value = *widget;
+  draft->fields.clear();
+  draft->dirty = false;
+  dirty_ = false;
+  dirty_edits_.clear();
+  opacity_from_slider_ = false;
+  error_field_ = 0;
+  DestroyNativeEdits();
+  SyncDraftProjection();
+  SetStatus(WF(S::kDraftRestored));
+  Invalidate();
+}
+
+void ManagementWindow::DiscardAllDrafts() {
   if (!host_) return;
-  const auto& widgets = host_->Config().widgets;
-  if (widget_index < 0 || widget_index >= static_cast<int>(widgets.size())) return;
-  const config::Widget& widget = widgets[static_cast<size_t>(widget_index)];
-  SetWindowTextW(name_edit_, DisplayName(widget).c_str());
-  RECT client{};
-  GetClientRect(hwnd_, &client);
-  const int left = Scale(196);
-  const int right = client.right - Scale(12);
-  const int top = Scale(12);
-  const int list_width = std::max(Scale(380), static_cast<int>((right - left) * 0.52));
-  const int panel_x = left + list_width + Scale(14);
-  const int panel_width = right - panel_x;
-  const int content_x = panel_x + Scale(12);
-  const int content_width = panel_width - Scale(24);
-  const int first_y = top + Scale(84);
-  const int row = Scale(30);
-
-  // Content group.
-  int y = first_y;
-  switch (widget.type) {
-    case config::WidgetType::kNote: {
-      const content::Note* note = host_->Content().FindNote(widget.note_id);
-      std::wstring preview = note ? Utf8ToUtf16(note->body) : WF(S::kPropNotePreviewEmpty);
-      if (preview.size() > 160) preview = preview.substr(0, 160) + L"…";
-      if (preview.empty()) preview = WF(S::kPropNotePreviewEmpty);
-      AddStatic(preview, content_x, y, content_width, Scale(68), 0,
-                SS_LEFT | SS_NOPREFIX, 0);
-      AddButton(WF(S::kPropNoteEdit), content_x, y + Scale(74), Scale(140), Scale(28),
-                kNoteEdit, 0);
-      AddButton(WF(S::kPropNoteDelete), content_x, y + Scale(108), Scale(140), Scale(28),
-                kNoteDelete, 0);
-      break;
-    }
-    case config::WidgetType::kTodo: {
-      AddStatic(WF(S::kPropTodoList), content_x, y, Scale(96), Scale(22), 0, SS_LEFT, 0);
-      HWND combo = AddCombo(content_x + Scale(100), y, content_width - Scale(100), Scale(120),
-                            kTodoCombo, 0);
-      FillListCombo(combo, widget.list_id);
-      AddButton(WF(S::kBtnNewList), content_x, y + Scale(32), Scale(96), Scale(26), kTodoNew,
-                0);
-      AddButton(WF(S::kBtnRename), content_x + Scale(102), y + Scale(32), Scale(84),
-                Scale(26), kTodoRename, 0);
-      AddButton(WF(S::kCommonDelete), content_x + Scale(192), y + Scale(32), Scale(84),
-                Scale(26), kTodoDelete, 0);
-      AddCheck(WF(S::kPropTodoHideDone), content_x, y + Scale(66), content_width, Scale(24),
-               kTodoHideDone, 0);
-      CheckDlgButton(hwnd_, kTodoHideDone, widget.hide_done ? BST_CHECKED : BST_UNCHECKED);
-      break;
-    }
-    case config::WidgetType::kCalendar:
-      AddStatic(WF(S::kPropCalendarHint), content_x, y, content_width, Scale(96), 0,
-                SS_LEFT | SS_NOPREFIX, 0);
-      break;
-    case config::WidgetType::kClock:
-      AddCheck(WF(S::kClockShowDate), content_x, y, content_width, Scale(24), kClockDate, 0);
-      AddCheck(WF(S::kClockShowWeekday), content_x, y + Scale(28), content_width, Scale(24),
-               kClockWeekday, 0);
-      AddCheck(WF(S::kClockUse24h), content_x, y + Scale(56), content_width, Scale(24),
-               kClock24, 0);
-      AddCheck(WF(S::kClockShowSeconds), content_x, y + Scale(84), content_width, Scale(24),
-               kClockSeconds, 0);
-      CheckDlgButton(hwnd_, kClockDate, widget.clock_show_date ? BST_CHECKED : BST_UNCHECKED);
-      CheckDlgButton(hwnd_, kClockWeekday,
-                     widget.clock_show_weekday ? BST_CHECKED : BST_UNCHECKED);
-      CheckDlgButton(hwnd_, kClock24, widget.clock_24h ? BST_CHECKED : BST_UNCHECKED);
-      CheckDlgButton(hwnd_, kClockSeconds,
-                     widget.clock_show_seconds ? BST_CHECKED : BST_UNCHECKED);
-      break;
-    case config::WidgetType::kData: {
-      AddStatic(WF(S::kPropName), content_x, y, Scale(60), Scale(22), 0, SS_RIGHT, 0);
-      AddEdit(Utf8ToUtf16(widget.text), content_x + Scale(66), y - Scale(2),
-              content_width - Scale(66), Scale(24), kDataTitle, ES_AUTOHSCROLL, 0);
-      AddStatic(WF(S::kPropLayer), content_x, y + Scale(34), Scale(60), Scale(22), 0,
-                SS_RIGHT, 0);
-      HWND combo = AddCombo(content_x + Scale(66), y + Scale(32),
-                            content_width - Scale(66), Scale(120), kDataLayout, 0);
-      SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(WF(S::kDataCompact).c_str()));
-      SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(WF(S::kDataDetailed).c_str()));
-      SendMessageW(combo, CB_SETITEMDATA, 0, 0);
-      SendMessageW(combo, CB_SETITEMDATA, 1, 1);
-      SendMessageW(combo, CB_SETCURSEL, widget.data_layout == "detailed" ? 1 : 0, 0);
-      break;
-    }
-    case config::WidgetType::kText: {
-      AddStatic(WF(S::kPropContent), content_x, y, content_width, Scale(20), 0, SS_LEFT, 0);
-      AddEdit(Utf8ToUtf16(widget.text), content_x, y + Scale(22), content_width, Scale(86),
-              kContentText, ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL, 0);
-      break;
-    }
-    case config::WidgetType::kImage: {
-      AddStatic(WF(S::kTypeImage), content_x, y, Scale(60), Scale(22), 0, SS_RIGHT, 0);
-      AddEdit(Utf8ToUtf16(widget.image), content_x + Scale(66), y - Scale(2),
-              content_width - Scale(66), Scale(24), kImagePath, ES_AUTOHSCROLL, 0);
-      break;
-    }
-    case config::WidgetType::kPlugin:
-      AddStatic(Utf8ToUtf16(std::string("plugin_id: ") + widget.plugin_id), content_x, y,
-                content_width, Scale(24), 0, SS_LEFT | SS_NOPREFIX, 0);
-      break;
-    default:
-      AddStatic(WF(S::kPropNothing), content_x, y, content_width, Scale(24), 0, SS_LEFT, 0);
-      break;
+  for (auto& entry : drafts_) {
+    const config::Widget* widget = host_->Config().FindWidget(entry.first);
+    if (!widget) continue;
+    entry.second.baseline = *widget;
+    entry.second.value = *widget;
+    entry.second.fields.clear();
+    entry.second.dirty = false;
   }
-
-  // Appearance.
-  y = first_y;
-  AddEditLabel(WF(S::kPropFontFamily), nullptr, content_x, y, 1);
-  AddEdit(Utf8ToUtf16(widget.font_family), content_x + Scale(100), y - Scale(2),
-          content_width - Scale(100), Scale(24), kFontFamily, ES_AUTOHSCROLL, 1);
-  y += row;
-  AddEditLabel(WF(S::kPropFontSize), nullptr, content_x, y, 1);
-  AddEdit(widget.font_size > 0 ? Utf8ToUtf16(FormatDouble(widget.font_size, 2)) : L"",
-          content_x + Scale(100), y - Scale(2), Scale(90), Scale(24), kFontSize,
-          ES_AUTOHSCROLL | ES_NUMBER, 1);
-  y += row;
-  AddEditLabel(WF(S::kPropTextColor), nullptr, content_x, y, 1);
-  AddEdit(Utf8ToUtf16(widget.text_color), content_x + Scale(100), y - Scale(2),
-          content_width - Scale(100), Scale(24), kTextColor, ES_AUTOHSCROLL, 1);
-  y += row;
-  AddEditLabel(WF(S::kPropBgColor), nullptr, content_x, y, 1);
-  AddEdit(Utf8ToUtf16(widget.background_color), content_x + Scale(100), y - Scale(2),
-          content_width - Scale(100), Scale(24), kBgColor, ES_AUTOHSCROLL, 1);
-  y += row;
-  AddEditLabel(WF(S::kPropBgOpacity), nullptr, content_x, y, 1);
-  AddEdit(widget.background_opacity >= 0
-              ? Utf8ToUtf16(FormatDouble(widget.background_opacity, 2))
-              : L"",
-          content_x + Scale(100), y - Scale(2), Scale(90), Scale(24), kBgOpacity,
-          ES_AUTOHSCROLL, 1);
-  y += row;
-  AddEditLabel(WF(S::kPropRadius), nullptr, content_x, y, 1);
-  AddEdit(widget.panel_radius >= 0 ? Utf8ToUtf16(FormatDouble(widget.panel_radius, 2)) : L"",
-          content_x + Scale(100), y - Scale(2), Scale(90), Scale(24), kRadius,
-          ES_AUTOHSCROLL, 1);
-  y += row + Scale(4);
-  AddStatic(WF(S::kPropApplyHint), content_x, y, content_width, Scale(40), 0,
-            SS_LEFT | SS_NOPREFIX, 1);
-
-  // Position.
-  y = first_y;
-  AddEditLabel(WF(S::kPropMonitor), nullptr, content_x, y, 2);
-  HWND monitor_combo = AddCombo(content_x + Scale(100), y - Scale(2),
-                                content_width - Scale(100), Scale(120), kMonitorCombo, 2);
-  FillMonitorCombo(monitor_combo, widget.monitor);
-  y += row;
-  AddEditLabel(WF(S::kPropAnchor), nullptr, content_x, y, 2);
-  HWND anchor_combo =
-      AddCombo(content_x + Scale(100), y - Scale(2), content_width - Scale(100), Scale(200),
-               kAnchorCombo, 2);
-  const S anchors[] = {S::kAnchorTopLeft, S::kAnchorTopCenter, S::kAnchorTopRight,
-                       S::kAnchorCenterLeft, S::kAnchorCenter, S::kAnchorCenterRight,
-                       S::kAnchorBottomLeft, S::kAnchorBottomCenter, S::kAnchorBottomRight};
-  for (int i = 0; i < 9; ++i) {
-    const int index = static_cast<int>(SendMessageW(
-        anchor_combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(WF(anchors[i]).c_str())));
-    SendMessageW(anchor_combo, CB_SETITEMDATA, index, i);
-  }
-  SendMessageW(anchor_combo, CB_SETCURSEL, static_cast<WPARAM>(widget.anchor), 0);
-  y += row;
-  AddEditLabel(WF(S::kPropOffsetX), nullptr, content_x, y, 2);
-  AddEdit(Utf8ToUtf16(FormatDouble(widget.offset_x, 2)), content_x + Scale(100), y - Scale(2),
-          Scale(90), Scale(24), kOffsetX, ES_AUTOHSCROLL, 2);
-  AddEditLabel(WF(S::kPropOffsetY), nullptr, content_x + Scale(200), y, 2);
-  AddEdit(Utf8ToUtf16(FormatDouble(widget.offset_y, 2)),
-          content_x + Scale(300), y - Scale(2), Scale(90), Scale(24), kOffsetY,
-          ES_AUTOHSCROLL, 2);
-  y += row;
-  AddEditLabel(WF(S::kPropWidth), nullptr, content_x, y, 2);
-  AddEdit(Utf8ToUtf16(FormatDouble(widget.width, 2)), content_x + Scale(100), y - Scale(2),
-          Scale(90), Scale(24), kWidth, ES_AUTOHSCROLL, 2);
-  AddEditLabel(WF(S::kPropHeight), nullptr, content_x + Scale(200), y, 2);
-  AddEdit(Utf8ToUtf16(FormatDouble(widget.height, 2)),
-          content_x + Scale(300), y - Scale(2), Scale(90), Scale(24), kHeight,
-          ES_AUTOHSCROLL, 2);
-  y += row + Scale(6);
-  AddButton(WF(S::kBtnLocate), content_x, y, Scale(100), Scale(28), kLocateBtn, 2);
-
-  // Interaction.
-  y = first_y;
-  AddCheck(WF(S::kPropDraggable), content_x, y, content_width, Scale(24), kDraggable, 3);
-  AddCheck(WF(S::kPropReadOnly), content_x, y + Scale(30), content_width, Scale(24), kReadOnly,
-           3);
-  AddCheck(WF(S::kPropClickThrough), content_x, y + Scale(60), content_width, Scale(24),
-           kClickThrough, 3);
-  CheckDlgButton(hwnd_, kDraggable, widget.draggable ? BST_CHECKED : BST_UNCHECKED);
-  CheckDlgButton(hwnd_, kReadOnly,
-                 widget.content_readonly ? BST_CHECKED : BST_UNCHECKED);
-  CheckDlgButton(hwnd_, kClickThrough,
-                 widget.click_through ? BST_CHECKED : BST_UNCHECKED);
-  AddStatic(WF(S::kPropApplyHint), content_x, y + Scale(96), content_width, Scale(48), 0,
-            SS_LEFT | SS_NOPREFIX, 3);
-
-  // Layer.
-  y = first_y;
-  AddRadio(WF(S::kPropLayerOverlay), content_x, y, content_width, Scale(24), kLayerNormal, 4);
-  AddRadio(WF(S::kPropLayerTopmost), content_x, y + Scale(30), content_width, Scale(24),
-           kLayerTopmost, 4);
-  AddRadio(WF(S::kPropLayerDesktop), content_x, y + Scale(60), content_width, Scale(24),
-           kLayerDesktop, 4);
-  if (widget.layer == config::LayerMode::kDesktop) {
-    CheckRadioButton(hwnd_, kLayerNormal, kLayerDesktop, kLayerDesktop);
-  } else if (widget.topmost) {
-    CheckRadioButton(hwnd_, kLayerNormal, kLayerDesktop, kLayerTopmost);
-  } else {
-    CheckRadioButton(hwnd_, kLayerNormal, kLayerDesktop, kLayerNormal);
-  }
+  dirty_ = false;
+  dirty_edits_.clear();
+  opacity_from_slider_ = false;
+  error_field_ = 0;
+  DestroyNativeEdits();
+  SyncDraftProjection();
+  Invalidate();
 }
 
-void ManagementWindow::ApplyProperties() {
-  const int index = SelectedWidgetIndex();
-  if (index < 0) {
-    SetStatus(WF(S::kDeskSelectHint));
-    return;
+void ManagementWindow::ResetDraftAppearance() {
+  WidgetDraft* draft = CurrentDraft();
+  if (!draft) return;
+  draft->value.background_opacity = -1;
+  draft->value.background_color.clear();
+  draft->value.text_color.clear();
+  draft->value.font_family.clear();
+  draft->value.font_size = 0;
+  draft->value.font_weight = 400;
+  draft->value.panel_radius = -1;
+  draft->value.padding = -1;
+  draft->value.text_opacity = 1.0;
+  for (int id : {kFontFamilyEdit, kFontSizeEdit, kTextColorEdit, kBgColorEdit,
+                 kBgOpacityEdit, kRadiusEdit}) {
+    draft->fields.erase(id);
   }
-  config::Widget widget = host_->Config().widgets[static_cast<size_t>(index)];
-  widget.display_name = ReadUtf8(kNameEdit);
+  MarkDraftDirty();
+  SyncDraftProjection();
+  Invalidate();
+}
+
+void ManagementWindow::SaveUiTheme(const std::string& theme_name, const std::string& accent) {
+  if (!host_) return;
+  const std::string old_theme = host_->Settings().ui_theme;
+  const std::string old_accent = host_->Settings().ui_accent;
+  host_->Settings().ui_theme = theme_name;
+  host_->Settings().ui_accent = accent;
   std::string error;
-  double number = 0;
-  if (!ReadNumberField(kOffsetX, &number, &error) || number < -100000 || number > 100000) {
-    SetStatusError(error.empty() ? "offset x out of range" : error);
-    return;
-  }
-  widget.offset_x = number;
-  if (!ReadNumberField(kOffsetY, &number, &error) || number < -100000 || number > 100000) {
-    SetStatusError(error.empty() ? "offset y out of range" : error);
-    return;
-  }
-  widget.offset_y = number;
-  if (!ReadNumberField(kWidth, &number, &error) || number < 16 || number > 4096) {
-    SetStatusError(error.empty() ? "width out of range" : error);
-    return;
-  }
-  widget.width = number;
-  if (!ReadNumberField(kHeight, &number, &error) || number < 16 || number > 4096) {
-    SetStatusError(error.empty() ? "height out of range" : error);
-    return;
-  }
-  widget.height = number;
-  const int anchor_data = ComboSelectedData(GetDlgItem(hwnd_, kAnchorCombo));
-  if (anchor_data >= 0) widget.anchor = static_cast<config::Anchor>(anchor_data);
-  const int monitor_data = ComboSelectedData(GetDlgItem(hwnd_, kMonitorCombo));
-  const std::wstring monitor = ReadWide(kMonitorCombo);
-  if (monitor_data == 0) {
-    widget.monitor = "primary";
-  } else if (!monitor.empty()) {
-    widget.monitor = Utf16ToUtf8(monitor);
-  }
-
-  widget.font_family = ReadUtf8(kFontFamily);
-  const std::string font_size_text = TrimAscii(ReadUtf8(kFontSize));
-  if (font_size_text.empty()) {
-    widget.font_size = 0;
-  } else {
-    double size = 0;
-    if (!ParseDoubleStrict(font_size_text, &size) || size < 6 || size > 256) {
-      SetStatusError(i18n::F(S::kPropInvalidNumber, font_size_text));
-      return;
-    }
-    widget.font_size = size;
-  }
-  const std::string text_color = TrimAscii(ReadUtf8(kTextColor));
-  config::Color color;
-  if (!text_color.empty() && !config::ParseColorHex(text_color, &color)) {
-    SetStatusError("text_color must be #RRGGBBAA");
-    return;
-  }
-  widget.text_color = text_color;
-  const std::string background_color = TrimAscii(ReadUtf8(kBgColor));
-  if (!background_color.empty() && !config::ParseColorHex(background_color, &color)) {
-    SetStatusError("background_color must be #RRGGBBAA");
-    return;
-  }
-  widget.background_color = background_color;
-  const std::string bg_opacity = TrimAscii(ReadUtf8(kBgOpacity));
-  if (bg_opacity.empty()) {
-    widget.background_opacity = -1;
-  } else {
-    double opacity = 0;
-    if (!ParseDoubleStrict(bg_opacity, &opacity) || opacity < 0 || opacity > 1) {
-      SetStatusError(i18n::F(S::kPropInvalidNumber, bg_opacity));
-      return;
-    }
-    widget.background_opacity = opacity;
-  }
-  const std::string radius = TrimAscii(ReadUtf8(kRadius));
-  if (radius.empty()) {
-    widget.panel_radius = -1;
-  } else {
-    double value = 0;
-    if (!ParseDoubleStrict(radius, &value) || value < 0 || value > 128) {
-      SetStatusError(i18n::F(S::kPropInvalidNumber, radius));
-      return;
-    }
-    widget.panel_radius = value;
-  }
-
-  widget.draggable = IsDlgButtonChecked(hwnd_, kDraggable) == BST_CHECKED;
-  widget.content_readonly = IsDlgButtonChecked(hwnd_, kReadOnly) == BST_CHECKED;
-  widget.click_through = IsDlgButtonChecked(hwnd_, kClickThrough) == BST_CHECKED;
-  if (IsDlgButtonChecked(hwnd_, kLayerDesktop) == BST_CHECKED) {
-    widget.layer = config::LayerMode::kDesktop;
-    widget.topmost = false;
-  } else if (IsDlgButtonChecked(hwnd_, kLayerTopmost) == BST_CHECKED) {
-    widget.layer = config::LayerMode::kOverlay;
-    widget.topmost = true;
-  } else {
-    widget.layer = config::LayerMode::kOverlay;
-    widget.topmost = false;
-  }
-
-  switch (widget.type) {
-    case config::WidgetType::kText:
-      widget.text = ReadUtf8(kContentText);
-      break;
-    case config::WidgetType::kTodo: {
-      const int list_index = ComboSelectedData(GetDlgItem(hwnd_, kTodoCombo));
-      if (list_index >= 0 && list_index < static_cast<int>(todo_list_ids_.size())) {
-        widget.list_id = todo_list_ids_[static_cast<size_t>(list_index)];
-      }
-      widget.hide_done = IsDlgButtonChecked(hwnd_, kTodoHideDone) == BST_CHECKED;
-      break;
-    }
-    case config::WidgetType::kClock:
-      widget.clock_show_date = IsDlgButtonChecked(hwnd_, kClockDate) == BST_CHECKED;
-      widget.clock_show_weekday = IsDlgButtonChecked(hwnd_, kClockWeekday) == BST_CHECKED;
-      widget.clock_24h = IsDlgButtonChecked(hwnd_, kClock24) == BST_CHECKED;
-      widget.clock_show_seconds = IsDlgButtonChecked(hwnd_, kClockSeconds) == BST_CHECKED;
-      break;
-    case config::WidgetType::kData:
-      widget.text = ReadUtf8(kDataTitle);
-      widget.data_layout =
-          ComboSelectedData(GetDlgItem(hwnd_, kDataLayout)) == 1 ? "detailed" : "compact";
-      break;
-    case config::WidgetType::kImage:
-      widget.image = ReadUtf8(kImagePath);
-      break;
-    default:
-      break;
-  }
-
-  if (!host_->ApplyWidget(widget, &error)) {
+  if (!host_->SaveSettings(&error)) {
+    host_->Settings().ui_theme = old_theme;
+    host_->Settings().ui_accent = old_accent;
     SetStatusError(error);
     return;
   }
-  SetStatus(WF(S::kStatusSaved));
-  PostMessageW(hwnd_, kMsgRefreshPage, 0, 0);
+  ApplyUiThemeFromSettings();
+  host_->NotifySettingsChanged();
+  SetStatus(WF(S::kStatusThemeSaved));
+  Invalidate();
 }
 
-void ManagementWindow::BuildAddPage() {
-  RECT client{};
-  GetClientRect(hwnd_, &client);
-  const int left = Scale(196);
-  const int right = client.right - Scale(12);
-  const int top = Scale(16);
-  const int width = right - left;
-  struct Card {
-    S title;
-    S desc;
-    int id;
-  };
-  const Card cards[] = {{S::kAddNoteTitle, S::kAddNoteDesc, kAddNote},
-                        {S::kAddTodoTitle, S::kAddTodoDesc, kAddTodo},
-                        {S::kAddCalendarTitle, S::kAddCalendarDesc, kAddCalendar}};
-  int y = top;
-  for (const auto& card : cards) {
-    HWND title = AddStatic(WF(card.title), left, y, width - Scale(150), Scale(28), 0,
-                           SS_LEFT);
-    if (title && title_font_) {
-      SendMessageW(title, WM_SETFONT, reinterpret_cast<WPARAM>(title_font_), TRUE);
-    }
-    AddStatic(WF(card.desc), left, y + Scale(30), width - Scale(160), Scale(38), 0,
-              SS_LEFT | SS_NOPREFIX);
-    AddButton(WF(S::kAddToDesktop), right - Scale(140), y + Scale(24), Scale(140), Scale(32),
-              card.id);
-    y += Scale(88);
-  }
-  AddStatic(WF(S::kAddNextBatch), left, y + Scale(6), width, Scale(40), 0,
-            SS_LEFT | SS_NOPREFIX);
-  AddStatic(WF(S::kAddHint), left, y + Scale(48), width, Scale(40), 0,
-            SS_LEFT | SS_NOPREFIX);
-}
-
-void ManagementWindow::BuildAppearancePage() {
-  RECT client{};
-  GetClientRect(hwnd_, &client);
-  const int left = Scale(196);
-  const int right = client.right - Scale(12);
-  const int top = Scale(16);
-  AddStatic(WF(S::kAppearanceHint), left, top, right - left, Scale(40), 0,
-            SS_LEFT | SS_NOPREFIX);
-  int y = top + Scale(52);
-  AddCheck(WF(S::kAppearanceEditMode), left, y, right - left, Scale(26), kEditModeCheck);
-  CheckDlgButton(hwnd_, kEditModeCheck, host_->IsEditMode() ? BST_CHECKED : BST_UNCHECKED);
-  y += Scale(38);
-  AddButton(WF(S::kAppearanceShowAll), left, y, Scale(150), Scale(30), kShowAllBtn);
-  AddButton(WF(S::kAppearanceHideAll), left + Scale(160), y, Scale(150), Scale(30),
-            kHideAllBtn);
-  y += Scale(46);
-  AddStatic(Utf8ToUtf16(i18n::F(S::kAppearanceTheme, host_->Theme().id)), left, y,
-            right - left, Scale(24), 0, SS_LEFT | SS_NOPREFIX);
-  y += Scale(38);
-  AddButton(WF(S::kAppearanceResetSelected), left, y, Scale(190), Scale(30),
-            kResetAppearance);
-}
-
-void ManagementWindow::BuildExtensionsPage() {
-  RECT client{};
-  GetClientRect(hwnd_, &client);
-  const int left = Scale(196);
-  const int right = client.right - Scale(12);
-  const int top = Scale(16);
-  const int width = right - left;
-  AddStatic(WF(S::kExtHint), left, top, width, Scale(36), 0, SS_LEFT | SS_NOPREFIX);
-  HWND list = AddListView(left, top + Scale(44), width, Scale(360), kExtList);
-  if (list) {
-    const S columns[] = {S::kExtColumnsName, S::kExtColumnsVersion, S::kExtColumnsStatus,
-                         S::kExtColumnsCapability};
-    const int widths[] = {static_cast<int>(width * 0.36), static_cast<int>(width * 0.15),
-                          static_cast<int>(width * 0.2), static_cast<int>(width * 0.27)};
-    for (int i = 0; i < 4; ++i) {
-      LVCOLUMNW column{};
-      column.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
-      std::wstring text = WF(columns[i]);
-      column.pszText = text.data();
-      column.cx = widths[i];
-      column.iSubItem = i;
-      ListView_InsertColumn(list, i, &column);
-    }
-    const auto plugins = host_->Plugins();
-    for (size_t i = 0; i < plugins.size(); ++i) {
-      LVITEMW item{};
-      item.mask = LVIF_TEXT;
-      item.iItem = static_cast<int>(i);
-      item.iSubItem = 0;
-      std::wstring name = Utf8ToUtf16(plugins[i].id);
-      item.pszText = const_cast<wchar_t*>(name.c_str());
-      const int row = ListView_InsertItem(list, &item);
-      std::wstring version = Utf8ToUtf16(plugins[i].version);
-      ListView_SetItemText(list, row, 1, version.data());
-      std::wstring status = Utf8ToUtf16(plugins[i].status);
-      ListView_SetItemText(list, row, 2, status.data());
-      std::wstring capability = Utf8ToUtf16(plugins[i].capability);
-      ListView_SetItemText(list, row, 3, capability.data());
-    }
-  }
-  const int buttons_y = top + Scale(414);
-  AddButton(WF(S::kExtReset), left, buttons_y, Scale(150), Scale(30), kExtReset);
-  AddButton(WF(S::kExtOpenFolder), left + Scale(160), buttons_y, Scale(150), Scale(30),
-            kExtOpen);
-  AddStatic(WF(S::kExtIsolation), left, buttons_y + Scale(42), width, Scale(40), 0,
-            SS_LEFT | SS_NOPREFIX);
-}
-
-void ManagementWindow::BuildSettingsPage() {
-  RECT client{};
-  GetClientRect(hwnd_, &client);
-  const int left = Scale(196);
-  const int right = client.right - Scale(12);
-  const int width = right - left;
-  int y = Scale(16);
-  AddStatic(WF(S::kSettingsSectionGeneral), left, y, width, Scale(24), 0, SS_LEFT);
-  y += Scale(30);
-  AddStatic(WF(S::kSettingsLanguage), left, y, Scale(140), Scale(24), 0, SS_RIGHT);
-  HWND language = AddCombo(left + Scale(150), y, Scale(220), Scale(160), kLangCombo);
-  SendMessageW(language, CB_ADDSTRING, 0,
-               reinterpret_cast<LPARAM>(W(i18n::LocaleNativeName(i18n::Locale::kZhCN)).c_str()));
-  SendMessageW(language, CB_ADDSTRING, 0,
-               reinterpret_cast<LPARAM>(W(i18n::LocaleNativeName(i18n::Locale::kEnUS)).c_str()));
-  SendMessageW(language, CB_SETCURSEL,
-               i18n::CurrentLocale() == i18n::Locale::kEnUS ? 1 : 0, 0);
-  AddStatic(WF(S::kSettingsLanguageNote), left + Scale(150), y + Scale(28), width - Scale(160),
-            Scale(36), 0, SS_LEFT | SS_NOPREFIX);
-  y += Scale(66);
-  AddStatic(WF(S::kSettingsWeekStart), left, y, Scale(140), Scale(24), 0, SS_RIGHT);
-  HWND week = AddCombo(left + Scale(150), y, Scale(220), Scale(120), kWeekCombo);
-  SendMessageW(week, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(WF(S::kSettingsMonday).c_str()));
-  SendMessageW(week, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(WF(S::kSettingsSunday).c_str()));
-  SendMessageW(week, CB_SETCURSEL,
-               host_->Settings().week_start == calendar::WeekStart::kSunday ? 1 : 0, 0);
-  y += Scale(40);
-  AddCheck(WF(S::kSettingsOpenManager), left, y, width, Scale(24), kOpenManager);
-  CheckDlgButton(hwnd_, kOpenManager,
-                 host_->Settings().open_manager_on_start ? BST_CHECKED : BST_UNCHECKED);
-  y += Scale(36);
-  AddStatic(WF(S::kSettingsSectionStartup), left, y, width, Scale(24), 0, SS_LEFT);
-  y += Scale(28);
-  AddCheck(WF(S::kSettingsAutostart), left, y, width, Scale(24), kAutostart);
-  CheckDlgButton(hwnd_, kAutostart, host_->Settings().autostart ? BST_CHECKED : BST_UNCHECKED);
-  y += Scale(26);
-  AddStatic(WF(S::kSettingsAutostartNote), left + Scale(20), y, width - Scale(20), Scale(36),
-            0, SS_LEFT | SS_NOPREFIX);
-  y += Scale(46);
-  AddStatic(WF(S::kSettingsSectionRescue), left, y, width, Scale(24), 0, SS_LEFT);
-  y += Scale(28);
-  AddStatic(WF(S::kSettingsHotkey), left, y, Scale(140), Scale(24), 0, SS_RIGHT);
-  AddEdit(Utf8ToUtf16(host_->Settings().edit_shortcut), left + Scale(150), y - Scale(2),
-          Scale(180), Scale(24), kHotkeyEdit, ES_AUTOHSCROLL);
-  AddButton(WF(S::kSettingsApplyHotkey), left + Scale(340), y - Scale(3), Scale(110),
-            Scale(26), kHotkeyApply);
-  AddStatic(WF(S::kSettingsHotkeyHint), left + Scale(150), y + Scale(26), width - Scale(160),
-            Scale(30), 0, SS_LEFT | SS_NOPREFIX);
-  y += Scale(64);
-  AddButton(WF(S::kSettingsEscapeClick), left, y, Scale(180), Scale(30), kSuspendClick);
-  AddButton(WF(S::kSettingsFindOffscreen), left + Scale(190), y, Scale(170), Scale(30),
-            kFindOffscreen);
-  AddButton(WF(S::kAppearanceShowAll), left, y + Scale(38), Scale(150), Scale(30),
-            kShowAll2);
-  AddButton(WF(S::kAppearanceHideAll), left + Scale(160), y + Scale(38), Scale(150),
-            Scale(30), kHideAll2);
-  AddStatic(Utf8ToUtf16(i18n::F(S::kSettingsDataDir, host_->DataDir())), left,
-            y + Scale(78), width, Scale(24), 0, SS_LEFT | SS_NOPREFIX);
-  AddButton(WF(S::kSettingsOpenData), left, y + Scale(104), Scale(150), Scale(30),
-            kOpenData);
-}
-
-void ManagementWindow::BuildAboutPage() {
-  RECT client{};
-  GetClientRect(hwnd_, &client);
-  const int left = Scale(196);
-  const int right = client.right - Scale(12);
-  const int width = right - left;
-  int y = Scale(16);
-  const std::string text =
-      std::string(T(S::kAboutVersion)) + ": " + host_->Version() + "\n" +
-      std::string(T(S::kAboutCommit)) + ": " + host_->Commit() + "\n" +
-      std::string(T(S::kAboutBuild)) + ": " + host_->BuildType() + "\n" +
-      std::string(T(S::kAboutOs)) + ": " + host_->OsText() + "\n" +
-      std::string(T(S::kAboutDataDir)) + ": " + host_->DataDir() + "\n" +
-      std::string(T(S::kAboutConfigDir)) + ": " + host_->ConfigDir();
-  AddStatic(Utf8ToUtf16(text), left, y, width, Scale(140), 0, SS_LEFT | SS_NOPREFIX);
-  y += Scale(150);
-  AddButton(WF(S::kAboutCopyDiag), left, y, Scale(160), Scale(30), kCopyDiag);
-  AddButton(WF(S::kAboutExportDiag), left + Scale(170), y, Scale(160), Scale(30),
-            kExportDiag);
-  AddButton(WF(S::kAboutOpenConfig), left + Scale(340), y, Scale(150), Scale(30),
-            kOpenConfig);
-  y += Scale(48);
-  AddStatic(WF(S::kAboutLimitations), left, y, width, Scale(24), 0, SS_LEFT);
-  y += Scale(28);
-  AddStatic(WF(S::kAboutLimitationsText), left, y, width, Scale(76), 0,
-            SS_LEFT | SS_NOPREFIX);
-  y += Scale(84);
-  AddStatic(WF(S::kAboutNextBatch), left, y, width, Scale(40), 0, SS_LEFT | SS_NOPREFIX);
-  y += Scale(48);
-  AddStatic(WF(S::kTrashTitle), left, y, width, Scale(24), 0, SS_LEFT);
-  y += Scale(26);
-  const int trash_height =
-      std::max(Scale(90), static_cast<int>(client.bottom) - y - Scale(90));
-  HWND trash = CreateWindowExW(
-      WS_EX_CLIENTEDGE, L"LISTBOX", L"",
-      WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | LBS_NOINTEGRALHEIGHT, left, y, width,
-      trash_height, hwnd_,
-      reinterpret_cast<HMENU>(static_cast<INT_PTR>(kTrashList)),
-      GetModuleHandleW(nullptr), nullptr);
-  AddPageControl(trash, -1);
-  trash_ids_.clear();
-  if (trash) {
-    const auto& entries = host_->Content().trash();
-    for (size_t i = 0; i < entries.size(); ++i) {
-      const content::TrashEntry& entry = entries[i];
-      std::wstring kind;
-      if (entry.kind == "note") kind = WF(S::kTypeNote);
-      else if (entry.kind == "task") kind = WF(S::kTypeTodo);
-      else kind = WF(S::kTypeTodo);
-      const std::wstring trash_text = L"[" + kind + L"] " + Utf8ToUtf16(entry.title);
-      const int index = static_cast<int>(
-          SendMessageW(trash, LB_ADDSTRING, 0,
-                       reinterpret_cast<LPARAM>(trash_text.c_str())));
-      SendMessageW(trash, LB_SETITEMDATA, index, static_cast<LPARAM>(i));
-      trash_ids_.push_back(entry.id);
-    }
-    if (!trash_ids_.empty()) SendMessageW(trash, LB_SETCURSEL, 0, 0);
-  }
-  y += trash_height + Scale(8);
-  AddButton(WF(S::kTrashRestore), left, y, Scale(140), Scale(28), kTrashRestore);
-  AddButton(WF(S::kTrashEmpty), left + Scale(150), y, Scale(140), Scale(28), kTrashEmpty);
-  AddStatic(WF(S::kTrashEmptyHint), left + Scale(300), y, width - Scale(300), Scale(44), 0,
-            SS_LEFT | SS_NOPREFIX);
-}
-
-void ManagementWindow::ApplyWidgetVisibility(bool visible) {
-  const std::string id = SelectedWidgetId();
-  if (id.empty()) return;
+void ManagementWindow::AddWidget(config::WidgetType type) {
   std::string error;
-  if (!host_->SetWidgetVisible(id, visible, &error)) {
-    SetStatusError(error);
+  if (!host_->AddWidget(type, &error)) {
+    SetStatus(Utf8ToUtf16(error), true);
     return;
   }
-  SetStatus(WF(S::kStatusSaved));
-  PostMessageW(hwnd_, kMsgRefreshPage, 0, 0);
+  if (!host_->Config().widgets.empty()) selected_widget_id_ = host_->Config().widgets.back().id;
+  page_ = 0;
+  SetPage(0);
+  RebuildFromHost();
+  SetStatus(WF(S::kStatusApplied));
 }
 
 void ManagementWindow::DeleteSelectedWidget() {
-  const int index = SelectedWidgetIndex();
-  if (index < 0) return;
-  const config::Widget& widget = host_->Config().widgets[static_cast<size_t>(index)];
+  const config::Widget* widget = SelectedWidget();
+  if (!widget) return;
   const std::wstring message =
-      Utf8ToUtf16(i18n::F(S::kDeskRemoveConfirm, Utf16ToUtf8(DisplayName(widget))));
+      Utf8ToUtf16(i18n::F(S::kDeskRemoveConfirm, Utf16ToUtf8(DisplayName(*widget))));
   if (MessageBoxW(hwnd_, message.c_str(), WF(S::kDlgDeleteTitle).c_str(),
                   MB_YESNO | MB_ICONQUESTION) != IDYES) {
     return;
   }
   std::string error;
-  if (!host_->RemoveWidget(widget.id, &error)) {
+  if (!host_->RemoveWidget(widget->id, &error)) {
     SetStatusError(error);
     return;
   }
   selected_widget_id_.clear();
-  SetStatus(WF(S::kStatusSaved));
-  RebuildPage();
+  RebuildFromHost();
+  SetStatus(WF(S::kStatusApplied));
 }
 
 void ManagementWindow::DuplicateSelectedWidget() {
-  const std::string id = SelectedWidgetId();
-  if (id.empty()) return;
+  if (!HasWidget()) return;
   std::string error;
-  if (!host_->DuplicateWidget(id, &error)) {
+  if (!host_->DuplicateWidget(selected_widget_id_, &error)) {
     SetStatusError(error);
     return;
   }
-  const auto& widgets = host_->Config().widgets;
-  if (!widgets.empty()) selected_widget_id_ = widgets.back().id;
-  SetStatus(WF(S::kStatusSaved));
-  RebuildPage();
+  if (!host_->Config().widgets.empty()) selected_widget_id_ = host_->Config().widgets.back().id;
+  RebuildFromHost();
+  SetStatus(WF(S::kStatusApplied));
 }
 
-void ManagementWindow::RenameSelectedWidget() {
-  if (name_edit_) {
-    SetFocus(name_edit_);
-    SendMessageW(name_edit_, EM_SETSEL, 0, -1);
-    SetStatus(WF(S::kPropApplyHint));
-  }
-}
+void ManagementWindow::RenameSelectedWidget() { FocusId(kNameEdit); }
 
 void ManagementWindow::AddTodoList() {
   std::vector<InputField> fields;
   fields.push_back({WF(S::kTodoListName), L"", false});
   if (!ShowInputDialog(hwnd_, WF(S::kDlgNewListTitle), &fields)) return;
-  const std::string name = Utf16ToUtf8(fields[0].value);
-  if (TrimAscii(name).empty()) {
-    SetStatus(WF(S::kDlgNameEmpty));
+  std::string name = Utf16ToUtf8(fields[0].value);
+  if (Trim(name).empty()) {
+    SetStatus(WF(S::kDlgNameEmpty), true);
     return;
   }
   std::string id;
@@ -1352,396 +3765,538 @@ void ManagementWindow::AddTodoList() {
     return;
   }
   host_->NotifyContentChanged();
-  SetStatus(result.save_failed() ? Utf8ToUtf16(i18n::F(S::kStatusSaveFailed, result.message))
-                                 : WF(S::kStatusSaved));
-  RebuildPage();
+  todo_list_value_ = id;
+  RebuildFromHost();
+  SetStatus(WF(S::kStatusApplied));
 }
 
 void ManagementWindow::RenameTodoList() {
-  const int selected = ComboSelectedData(GetDlgItem(hwnd_, kTodoCombo));
-  if (selected < 0 || selected >= static_cast<int>(todo_list_ids_.size())) return;
-  const std::string list_id = todo_list_ids_[static_cast<size_t>(selected)];
-  const content::TaskList* list = host_->Content().FindList(list_id);
+  const content::TaskList* list = host_->Content().FindList(todo_list_value_);
   if (!list) return;
   std::vector<InputField> fields;
   fields.push_back({WF(S::kTodoListName), Utf8ToUtf16(list->name), false});
   if (!ShowInputDialog(hwnd_, WF(S::kTodoRenameList), &fields)) return;
   const content::Result result =
-      host_->Content().RenameList(list_id, list->revision, Utf16ToUtf8(fields[0].value));
+      host_->Content().RenameList(list->id, list->revision, Utf16ToUtf8(fields[0].value));
   if (!result.ok() && !result.save_failed()) {
     SetStatusError(result.message);
     return;
   }
   host_->NotifyContentChanged();
-  SetStatus(result.save_failed() ? Utf8ToUtf16(i18n::F(S::kStatusSaveFailed, result.message))
-                                 : WF(S::kStatusSaved));
-  RebuildPage();
+  SetStatus(WF(S::kStatusApplied));
 }
 
 void ManagementWindow::DeleteTodoList() {
-  const int selected = ComboSelectedData(GetDlgItem(hwnd_, kTodoCombo));
-  if (selected < 0 || selected >= static_cast<int>(todo_list_ids_.size())) return;
-  const std::string list_id = todo_list_ids_[static_cast<size_t>(selected)];
-  const content::TaskList* list = host_->Content().FindList(list_id);
+  const content::TaskList* list = host_->Content().FindList(todo_list_value_);
   if (!list) return;
-  const std::wstring message =
-      Utf8ToUtf16(i18n::F(S::kTodoListDeleteConfirm, list->name));
+  const std::wstring message = Utf8ToUtf16(i18n::F(S::kTodoListDeleteConfirm, list->name));
   if (MessageBoxW(hwnd_, message.c_str(), WF(S::kDlgDeleteTitle).c_str(),
                   MB_YESNO | MB_ICONQUESTION) != IDYES) {
     return;
   }
-  const content::Result result = host_->Content().DeleteList(list_id);
+  const content::Result result = host_->Content().DeleteList(list->id);
   if (!result.ok() && !result.save_failed()) {
     SetStatusError(result.message);
     return;
   }
   host_->NotifyContentChanged();
-  SetStatus(result.save_failed() ? Utf8ToUtf16(i18n::F(S::kStatusSaveFailed, result.message))
-                                 : WF(S::kStatusSaved));
-  RebuildPage();
+  todo_list_value_.clear();
+  RebuildFromHost();
+  SetStatus(WF(S::kStatusApplied));
+}
+
+void ManagementWindow::ToggleEditMode() {
+  host_->SetEditMode(!host_->IsEditMode());
+  SetStatus(WF(S::kStatusApplied));
+  Invalidate();
+}
+
+void ManagementWindow::SetAllVisibility(bool visible) {
+  host_->SetAllWidgetsVisible(visible);
+  SetStatus(WF(S::kStatusApplied));
+  Invalidate();
+}
+
+void ManagementWindow::ApplyHotkey() {
+  std::string error;
+  if (!host_->ApplyHotkey(ReadEdit(kHotkeyEdit), &error)) {
+    SetStatusError(error);
+    return;
+  }
+  SetStatus(WF(S::kSettingsHotkeyOk));
+}
+
+void ManagementWindow::SetLanguage(i18n::Locale locale) {
+  std::string error;
+  if (!host_->SetLanguage(locale, &error)) {
+    SetStatusError(error);
+    return;
+  }
+  OnLanguageChanged();
+  SetStatus(WF(S::kStatusLanguageChanged));
+}
+
+void ManagementWindow::SetWeekStart(calendar::WeekStart start) {
+  const auto previous = host_->Settings().week_start;
+  host_->Settings().week_start = start;
+  std::string error;
+  if (!host_->SaveSettings(&error)) {
+    host_->Settings().week_start = previous;
+    SetStatusError(error);
+    return;
+  }
+  host_->NotifySettingsChanged();
+  SetStatus(WF(S::kStatusApplied));
+}
+
+void ManagementWindow::SaveOpenManager(bool enabled) {
+  const bool previous = host_->Settings().open_manager_on_start;
+  host_->Settings().open_manager_on_start = enabled;
+  std::string error;
+  if (!host_->SaveSettings(&error)) {
+    host_->Settings().open_manager_on_start = previous;
+    SetStatusError(error);
+    return;
+  }
+  SetStatus(WF(S::kStatusApplied));
+}
+
+void ManagementWindow::SetAutostart(bool enabled) {
+  std::string error;
+  if (!host_->SetAutostart(enabled, &error)) {
+    SetStatusError(error);
+    return;
+  }
+  SetStatus(WF(S::kStatusApplied));
+}
+
+void ManagementWindow::RestoreTrash(const std::string& id) {
+  const content::Result result = host_->Content().RestoreTrash(id);
+  if (!result.ok() && !result.save_failed()) {
+    SetStatusError(result.message);
+    return;
+  }
+  host_->NotifyContentChanged();
+  RebuildFromHost();
+  SetStatus(WF(S::kStatusApplied));
+}
+
+void ManagementWindow::EmptyTrash() {
+  if (MessageBoxW(hwnd_, WF(S::kTrashEmptyConfirm).c_str(), WF(S::kDlgDeleteTitle).c_str(),
+                  MB_YESNO | MB_ICONQUESTION) != IDYES) {
+    return;
+  }
+  const content::Result result = host_->Content().PurgeTrash();
+  if (!result.ok() && !result.save_failed()) {
+    SetStatusError(result.message);
+    return;
+  }
+  host_->NotifyContentChanged();
+  RebuildFromHost();
+  SetStatus(WF(S::kStatusApplied));
+}
+
+void ManagementWindow::ExportDiagnostics() {
+  std::string path;
+  std::string error;
+  if (!host_->ExportDiagnostics(&path, &error)) {
+    SetStatusError(error);
+    return;
+  }
+  SetStatus(Utf8ToUtf16(i18n::F(S::kAboutDiagnosticsSaved, path)));
+}
+
+void ManagementWindow::CopyDiagnostics() {
+  host_->CopyDiagnostics();
+  SetStatus(WF(S::kStatusApplied));
+}
+
+void ManagementWindow::OpenEditorShell() {
+  if (host_) host_->OpenEditorShell();
+}
+
+void ManagementWindow::ResetSelectedAppearance() {
+  config::Widget* selected = SelectedWidget();
+  if (!selected) return;
+  config::Widget widget = *selected;
+  widget.font_family.clear();
+  widget.font_size = 0;
+  widget.font_weight = 400;
+  widget.text_color.clear();
+  widget.background_color.clear();
+  widget.background_opacity = -1;
+  widget.panel_radius = -1;
+  widget.padding = -1;
+  std::string error;
+  if (!host_->ApplyWidget(widget, &error)) {
+    SetStatusError(error);
+    return;
+  }
+  opacity_value_ = 1.0f;
+  scale_percent_ = 100;
+  pending_anchor_ = -1;
+  SetStatus(WF(S::kStatusApplied));
+  Invalidate();
 }
 
 void ManagementWindow::OnContentChanged() {
-  if (hwnd_ && page_ == 0) PostMessageW(hwnd_, kMsgRefreshPage, 0, 0);
+  if (hwnd_ == nullptr) return;
+  RebuildFromHost();
 }
 
 void ManagementWindow::OnConfigChanged() {
-  if (hwnd_ && (page_ == 0 || page_ == 2)) PostMessageW(hwnd_, kMsgRefreshPage, 0, 0);
+  if (!hwnd_) return;
+  RebuildFromHost();
 }
 
 void ManagementWindow::OnLanguageChanged() {
-  if (hwnd_) Rebuild();
+  if (!hwnd_) return;
+  ApplyEditFont();
+  ApplyEditColors();
+  DestroyNativeEdits();
+  RebuildFromHost();
+  SetPage(page_);
+  Invalidate();
 }
 
-LRESULT CALLBACK ManagementWindow::WindowProc(HWND hwnd, UINT message, WPARAM wparam,
-                                              LPARAM lparam) {
-  if (message == WM_NCCREATE) {
-    auto* create = reinterpret_cast<CREATESTRUCTW*>(lparam);
-    auto* self = static_cast<ManagementWindow*>(create->lpCreateParams);
-    SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
-    if (self) self->hwnd_ = hwnd;
+bool ManagementWindow::CapturePageToPng(const std::filesystem::path& path, int page,
+                                        ui::ThemePreference theme_preference,
+                                        i18n::Locale locale, float width_dip, float height_dip,
+                                        float dpi, std::string* error) {
+  if (!render_device_ || !render_device_->dwrite_factory()) {
+    if (error) *error = "capture requires a DWrite factory";
+    return false;
   }
-  auto* self = reinterpret_cast<ManagementWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-  if (self) return self->HandleMessage(hwnd, message, wparam, lparam);
-  return DefWindowProcW(hwnd, message, wparam, lparam);
+  Microsoft::WRL::ComPtr<IWICImagingFactory> wic;
+  HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(&wic));
+  if (FAILED(hr)) {
+    if (error) *error = "WIC factory creation failed";
+    return false;
+  }
+  const UINT pixel_width =
+      static_cast<UINT>(std::lround(width_dip * dpi / 96.0f));
+  const UINT pixel_height =
+      static_cast<UINT>(std::lround(height_dip * dpi / 96.0f));
+  Microsoft::WRL::ComPtr<IWICBitmap> bitmap;
+  hr = wic->CreateBitmap(pixel_width, pixel_height, GUID_WICPixelFormat32bppPBGRA,
+                         WICBitmapCacheOnLoad, &bitmap);
+  if (FAILED(hr)) {
+    if (error) *error = "WIC bitmap creation failed";
+    return false;
+  }
+  Microsoft::WRL::ComPtr<ID2D1Factory> d2d_factory;
+  if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2d_factory.GetAddressOf()))) {
+    if (error) *error = "D2D factory creation failed";
+    return false;
+  }
+  const D2D1_RENDER_TARGET_PROPERTIES properties = D2D1::RenderTargetProperties(
+      D2D1_RENDER_TARGET_TYPE_DEFAULT,
+      D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), dpi,
+      dpi);
+  Microsoft::WRL::ComPtr<ID2D1RenderTarget> target;
+  hr = d2d_factory->CreateWicBitmapRenderTarget(bitmap.Get(), properties, &target);
+  if (FAILED(hr)) {
+    if (error) *error = "WIC render target creation failed";
+    return false;
+  }
+
+  i18n::SetLocale(locale);
+  const ui::EffectiveTheme saved_theme = theme();
+  const int saved_page = page_;
+  const int saved_tab = property_tab_;
+  const bool saved_capture = capture_mode_;
+  const float saved_scroll = scroll_[page_];
+  const std::string saved_status = status_;
+  status_ = T(S::kStatusLoaded);
+  SetTheme(theme_preference, "");
+  capture_mode_ = true;
+  page_ = page;
+  property_tab_ = 0;
+  scroll_[page_] = 0.0f;
+  dirty_ = false;
+  DestroyNativeEdits();
+  SetCaptureLayout(width_dip, height_dip);
+
+  ui::Canvas canvas(target.Get(), render_device_->dwrite_factory(), tokens());
+  target->BeginDraw();
+  canvas.Clear(theme().palette.window);
+  OnPaint(canvas);
+  const S titles[] = {S::kNavDesktop, S::kNavAdd,       S::kNavAppearance,
+                      S::kNavExtensions, S::kNavSettings, S::kNavAbout};
+  const std::wstring title =
+      Utf8ToUtf16(std::string(T(S::kAppTitle)) + " - " + T(titles[page]));
+  ui::DrawChrome(canvas, theme().palette, tokens(), ui::LayoutChrome(width_dip, tokens()), title,
+                 true, false, false, ui::ChromeAction::kNone, ui::ChromeAction::kNone);
+  const HRESULT end = target->EndDraw();
+  capture_mode_ = saved_capture;
+  page_ = saved_page;
+  property_tab_ = saved_tab;
+  scroll_[saved_page] = saved_scroll;
+  status_ = saved_status;
+  if (FAILED(end)) {
+    if (error) *error = "capture EndDraw failed";
+    return false;
+  }
+
+  Microsoft::WRL::ComPtr<IWICStream> stream;
+  hr = wic->CreateStream(&stream);
+  if (FAILED(hr)) {
+    if (error) *error = "WIC stream creation failed";
+    return false;
+  }
+  hr = stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE);
+  if (FAILED(hr)) {
+    if (error) *error = "cannot open capture output";
+    return false;
+  }
+  Microsoft::WRL::ComPtr<IWICBitmapEncoder> encoder;
+  hr = wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder);
+  if (FAILED(hr)) {
+    if (error) *error = "PNG encoder creation failed";
+    return false;
+  }
+  hr = encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache);
+  if (FAILED(hr)) {
+    if (error) *error = "PNG encoder initialization failed";
+    return false;
+  }
+  Microsoft::WRL::ComPtr<IWICBitmapFrameEncode> frame;
+  hr = encoder->CreateNewFrame(&frame, nullptr);
+  if (FAILED(hr)) {
+    if (error) *error = "PNG frame creation failed";
+    return false;
+  }
+  hr = frame->Initialize(nullptr);
+  if (FAILED(hr) || FAILED(frame->SetSize(pixel_width, pixel_height)) ||
+      FAILED(frame->WriteSource(bitmap.Get(), nullptr)) || FAILED(frame->Commit()) ||
+      FAILED(encoder->Commit())) {
+    if (error) *error = "PNG commit failed";
+    return false;
+  }
+  SetTheme(saved_theme.preference, "");
+  if (error) error->clear();
+  return true;
 }
 
-LRESULT ManagementWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam,
-                                        LPARAM lparam) {
-  switch (message) {
-    case WM_SIZE:
-      if (!rebuilding_) RebuildPage();
-      return 0;
-    case WM_GETMINMAXINFO: {
-      auto* info = reinterpret_cast<MINMAXINFO*>(lparam);
-      info->ptMinTrackSize.x = Scale(860);
-      info->ptMinTrackSize.y = Scale(600);
-      return 0;
-    }
-    case WM_DPICHANGED: {
-      dpi_ = HIWORD(wparam);
-      const RECT* suggested = reinterpret_cast<const RECT*>(lparam);
-      if (suggested) {
-        SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
-                     suggested->right - suggested->left, suggested->bottom - suggested->top,
-                     SWP_NOZORDER | SWP_NOACTIVATE);
-      }
-      if (font_) DeleteObject(font_);
-      if (title_font_) DeleteObject(title_font_);
-      LOGFONTW logfont{};
-      logfont.lfHeight = -MulDiv(10, static_cast<int>(dpi_), 72);
-      logfont.lfWeight = FW_NORMAL;
-      logfont.lfCharSet = DEFAULT_CHARSET;
-      wcscpy_s(logfont.lfFaceName, L"Microsoft YaHei UI");
-      font_ = CreateFontIndirectW(&logfont);
-      logfont.lfWeight = FW_SEMIBOLD;
-      logfont.lfHeight = -MulDiv(12, static_cast<int>(dpi_), 72);
-      title_font_ = CreateFontIndirectW(&logfont);
-      Rebuild();
-      return 0;
-    }
-    case WM_CLOSE:
-      ShowWindow(hwnd, SW_HIDE);
-      return 0;
-    case kMsgRefreshPage:
-      RebuildPage();
-      return 0;
-    case kMsgRefreshDesktop:
-      RebuildPage();
-      return 0;
-    case kMsgRelanguage:
-      Rebuild();
-      SetStatus(WF(S::kStatusSaved));
-      return 0;
-    case WM_COMMAND: {
-      const int id = LOWORD(wparam);
-      const int code = HIWORD(wparam);
-      if (id == kNav && code == LBN_SELCHANGE) {
-        const int selection = static_cast<int>(SendMessageW(nav_, LB_GETCURSEL, 0, 0));
-        if (selection >= 0 && selection != page_) {
-          page_ = selection;
-          RebuildPage();
-        }
-        return 0;
-      }
-      if (id == kLangCombo && code == CBN_SELCHANGE) {
-        const int index = static_cast<int>(SendMessageW(GetDlgItem(hwnd, kLangCombo),
-                                                       CB_GETCURSEL, 0, 0));
-        const i18n::Locale locale =
-            index == 1 ? i18n::Locale::kEnUS : i18n::Locale::kZhCN;
-        std::string error;
-        if (!host_->SetLanguage(locale, &error)) {
-          SetStatusError(error);
-          SendMessageW(GetDlgItem(hwnd, kLangCombo), CB_SETCURSEL, index == 1 ? 0 : 1, 0);
-          return 0;
-        }
-        PostMessageW(hwnd, kMsgRelanguage, 0, 0);
-        return 0;
-      }
-      if (id == kWeekCombo && code == CBN_SELCHANGE) {
-        const int index = static_cast<int>(SendMessageW(GetDlgItem(hwnd, kWeekCombo),
-                                                       CB_GETCURSEL, 0, 0));
-        host_->Settings().week_start = index == 1 ? calendar::WeekStart::kSunday
-                                                  : calendar::WeekStart::kMonday;
-        std::string error;
-        if (!host_->SaveSettings(&error)) {
-          SetStatusError(error);
-          return 0;
-        }
-        host_->NotifySettingsChanged();
-        SetStatus(WF(S::kStatusSaved));
-        return 0;
-      }
-      if (id == kOpenManager && code == BN_CLICKED) {
-        host_->Settings().open_manager_on_start =
-            IsDlgButtonChecked(hwnd, kOpenManager) == BST_CHECKED;
-        std::string error;
-        if (!host_->SaveSettings(&error)) SetStatusError(error);
-        else SetStatus(WF(S::kStatusSaved));
-        return 0;
-      }
-      if (id == kAutostart && code == BN_CLICKED) {
-        const bool enabled = IsDlgButtonChecked(hwnd, kAutostart) == BST_CHECKED;
-        std::string error;
-        if (!host_->SetAutostart(enabled, &error)) {
-          SetStatusError(error);
-          CheckDlgButton(hwnd, kAutostart, enabled ? BST_UNCHECKED : BST_CHECKED);
-        } else {
-          SetStatus(WF(S::kStatusSaved));
-        }
-        return 0;
-      }
-      if (id == kHotkeyApply && code == BN_CLICKED) {
-        std::string error;
-        if (!host_->ApplyHotkey(ReadUtf8(kHotkeyEdit), &error)) {
-          SetStatusError(error);
-        } else {
-          SetStatus(WF(S::kSettingsHotkeyOk));
-        }
-        return 0;
-      }
-      switch (id) {
-        case kBtnAddWidget: page_ = 1; RebuildPage(); return 0;
-        case kBtnShow: ApplyWidgetVisibility(true); return 0;
-        case kBtnHide: ApplyWidgetVisibility(false); return 0;
-        case kBtnLocate:
-          if (!SelectedWidgetId().empty()) host_->LocateWidget(SelectedWidgetId());
-          return 0;
-        case kBtnRename: RenameSelectedWidget(); return 0;
-        case kBtnDuplicate: DuplicateSelectedWidget(); return 0;
-        case kBtnRemove: DeleteSelectedWidget(); return 0;
-        case kApplyProps: ApplyProperties(); return 0;
-        case kNoteEdit: {
-          const int index = SelectedWidgetIndex();
-          if (index >= 0) {
-            const auto& widget = host_->Config().widgets[static_cast<size_t>(index)];
-            if (!widget.note_id.empty()) {
-              host_->OpenNote(widget.note_id, widget.content_readonly);
-            }
-          }
-          return 0;
-        }
-        case kNoteDelete: {
-          const int index = SelectedWidgetIndex();
-          if (index < 0) return 0;
-          const config::Widget& widget = host_->Config().widgets[static_cast<size_t>(index)];
-          if (widget.note_id.empty()) return 0;
-          const content::Note* note = host_->Content().FindNote(widget.note_id);
-          if (!note) return 0;
-          const std::wstring delete_message =
-              Utf8ToUtf16(i18n::F(S::kDlgDeleteNoteConfirm,
-                                  note->title.empty() ? std::string(T(S::kTypeNote))
-                                                      : note->title));
-          if (MessageBoxW(hwnd, delete_message.c_str(), WF(S::kDlgDeleteTitle).c_str(),
-                          MB_YESNO | MB_ICONQUESTION) != IDYES) {
-            return 0;
-          }
-          const content::Result result = host_->Content().DeleteNote(widget.note_id);
-          if (!result.ok() && !result.save_failed()) {
-            SetStatusError(result.message);
-            return 0;
-          }
-          host_->NotifyContentChanged();
-          SetStatus(WF(S::kStatusSaved));
-          RebuildPage();
-          return 0;
-        }
-        case kTrashRestore: {
-          HWND list = GetDlgItem(hwnd, kTrashList);
-          if (!list) return 0;
-          const int selection = static_cast<int>(
-              SendMessageW(list, LB_GETCURSEL, 0, 0));
-          if (selection < 0 || selection >= static_cast<int>(trash_ids_.size())) return 0;
-          const content::Result result =
-              host_->Content().RestoreTrash(trash_ids_[static_cast<size_t>(selection)]);
-          if (!result.ok() && !result.save_failed()) {
-            SetStatusError(result.message);
-            return 0;
-          }
-          host_->NotifyContentChanged();
-          SetStatus(WF(S::kStatusSaved));
-          RebuildPage();
-          return 0;
-        }
-        case kTrashEmpty:
-          if (MessageBoxW(hwnd, WF(S::kTrashEmptyConfirm).c_str(),
-                          WF(S::kDlgDeleteTitle).c_str(), MB_YESNO | MB_ICONQUESTION) !=
-              IDYES) {
-            return 0;
-          }
-          if (!host_->Content().PurgeTrash().ok()) {
-            SetStatusError("could not empty the recycle bin");
-          } else {
-            host_->NotifyContentChanged();
-            SetStatus(WF(S::kStatusSaved));
-            RebuildPage();
-          }
-          return 0;
-        case kTodoNew: AddTodoList(); return 0;
-        case kTodoRename: RenameTodoList(); return 0;
-        case kTodoDelete: DeleteTodoList(); return 0;
-        case kAddNote:
-        case kAddTodo:
-        case kAddCalendar: {
-          const config::WidgetType type = id == kAddNote
-                                              ? config::WidgetType::kNote
-                                              : (id == kAddTodo
-                                                     ? config::WidgetType::kTodo
-                                                     : config::WidgetType::kCalendar);
-          std::string error;
-          if (!host_->AddWidget(type, &error)) {
-            SetStatusError(error);
-            return 0;
-          }
-          const auto& widgets = host_->Config().widgets;
-          if (!widgets.empty()) selected_widget_id_ = widgets.back().id;
-          page_ = 0;
-          Rebuild();
-          SetStatus(WF(S::kStatusSaved));
-          return 0;
-        }
-        case kEditModeCheck: {
-          const bool enabled = IsDlgButtonChecked(hwnd, kEditModeCheck) == BST_CHECKED;
-          host_->SetEditMode(enabled);
-          SetStatus(WF(S::kStatusSaved));
-          return 0;
-        }
-        case kShowAllBtn:
-        case kShowAll2:
-          host_->SetAllWidgetsVisible(true);
-          SetStatus(WF(S::kStatusSaved));
-          return 0;
-        case kHideAllBtn:
-        case kHideAll2:
-          host_->SetAllWidgetsVisible(false);
-          SetStatus(WF(S::kStatusSaved));
-          return 0;
-        case kResetAppearance: {
-          const int index = SelectedWidgetIndex();
-          if (index < 0) {
-            SetStatus(WF(S::kAppearanceNoSelection));
-            return 0;
-          }
-          config::Widget widget = host_->Config().widgets[static_cast<size_t>(index)];
-          widget.font_family.clear();
-          widget.font_size = 0;
-          widget.font_weight = 400;
-          widget.text_color.clear();
-          widget.background_color.clear();
-          widget.background_opacity = -1;
-          widget.panel_radius = -1;
-          widget.padding = -1;
-          std::string error;
-          if (!host_->ApplyWidget(widget, &error)) SetStatusError(error);
-          else SetStatus(WF(S::kStatusSaved));
-          return 0;
-        }
-        case kExtReset:
-          host_->ResetPluginCircuits();
-          SetStatus(WF(S::kStatusSaved));
-          return 0;
-        case kExtOpen: host_->OpenPluginFolder(); return 0;
-        case kSuspendClick:
-          host_->SuspendClickThrough();
-          SetStatus(WF(S::kStatusSaved));
-          return 0;
-        case kFindOffscreen: {
-          std::string error;
-          if (!host_->FindOffscreen(&error)) SetStatusError(error);
-          else SetStatus(WF(S::kStatusSaved));
-          return 0;
-        }
-        case kOpenData: host_->OpenDataFolder(); return 0;
-        case kCopyDiag:
-          host_->CopyDiagnostics();
-          SetStatus(WF(S::kStatusSaved));
-          return 0;
-        case kExportDiag: {
-          std::string path;
-          std::string error;
-          if (!host_->ExportDiagnostics(&path, &error)) {
-            SetStatusError(error);
-          } else {
-            SetStatus(Utf8ToUtf16(i18n::F(S::kAboutDiagnosticsSaved, path)));
-          }
-          return 0;
-        }
-        case kOpenConfig: host_->OpenConfigFolder(); return 0;
-        case kLocateBtn:
-          if (!SelectedWidgetId().empty()) host_->LocateWidget(SelectedWidgetId());
-          return 0;
-        default:
-          break;
-      }
-      return 0;
-    }
-    case WM_NOTIFY: {
-      auto* header = reinterpret_cast<NMHDR*>(lparam);
-      if (header->idFrom == kTab && header->code == TCN_SELCHANGE) {
-        property_tab_ = TabCtrl_GetCurSel(tab_);
-        ShowPropertyGroup(property_tab_);
-        return 0;
-      }
-      if (header->idFrom == kWidgetList && header->code == LVN_ITEMCHANGED) {
-        if (rebuilding_) return 0;
-        auto* item = reinterpret_cast<NMLISTVIEW*>(lparam);
-        if (item->uNewState & LVIS_SELECTED && !(item->uOldState & LVIS_SELECTED)) {
-          if (item->iItem >= 0 && item->iItem < static_cast<int>(list_ids_.size())) {
-            selected_widget_id_ = list_ids_[static_cast<size_t>(item->iItem)];
-            PostMessageW(hwnd, kMsgRefreshPage, 0, 0);
-          }
-        }
-        return 0;
-      }
-      return 0;
-    }
-    case WM_NCDESTROY:
-      SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-      hwnd_ = nullptr;
-      return 0;
-    default:
-      return DefWindowProcW(hwnd, message, wparam, lparam);
+bool ManagementWindow::CapturePages(const std::filesystem::path& directory,
+                                    std::string* error) {
+  if (!host_) {
+    if (error) *error = "no host";
+    return false;
   }
+  std::string directory_error;
+  if (!path::EnsureDirectory(directory, &directory_error)) {
+    if (error) *error = directory_error;
+    return false;
+  }
+  const i18n::Locale saved_locale = i18n::CurrentLocale();
+  const ui::ThemePreference themes[] = {ui::ThemePreference::kDark, ui::ThemePreference::kLight};
+  const char* theme_names[] = {"dark", "light"};
+  const i18n::Locale locales[] = {i18n::Locale::kZhCN, i18n::Locale::kEnUS};
+  for (int t = 0; t < 2; ++t) {
+    i18n::SetLocale(locales[0]);
+    for (int page = 0; page < 6; ++page) {
+      std::filesystem::path path =
+          directory / (std::string("manager-") + theme_names[t] + "-zh-p" +
+                       std::to_string(page) + ".png");
+      std::string page_error;
+      if (!CapturePageToPng(path, page, themes[t], locales[0], 1080.0f, 760.0f, 144.0f,
+                            &page_error)) {
+        i18n::SetLocale(saved_locale);
+        if (error) *error = page_error;
+        return false;
+      }
+    }
+    i18n::SetLocale(locales[1]);
+    for (int page = 0; page < 6; ++page) {
+      std::filesystem::path path =
+          directory / (std::string("manager-") + theme_names[t] + "-en-p" +
+                       std::to_string(page) + ".png");
+      std::string page_error;
+      if (!CapturePageToPng(path, page, themes[t], locales[1], 1080.0f, 760.0f, 144.0f,
+                            &page_error)) {
+        i18n::SetLocale(saved_locale);
+        if (error) *error = page_error;
+        return false;
+      }
+    }
+    // 小工作区/DPI 矩阵：固定 800×560 DIP，验证滚动与紧凑导航。实际显示器测试另记。
+    const int dpi_values[] = {96, 120, 144, 168, 192};
+    const int responsive_pages[] = {0, 2, 4};
+    for (int dpi_value : dpi_values) {
+      for (int page : responsive_pages) {
+        std::filesystem::path path =
+            directory / (std::string("responsive-") + theme_names[t] + "-p" +
+                         std::to_string(page) + "-dpi" + std::to_string(dpi_value) + ".png");
+        std::string page_error;
+        if (!CapturePageToPng(path, page, themes[t], locales[0], 800.0f, 560.0f,
+                              static_cast<float>(dpi_value), &page_error)) {
+          i18n::SetLocale(saved_locale);
+          if (error) *error = page_error;
+          return false;
+        }
+      }
+    }
+  }
+  i18n::SetLocale(saved_locale);
+  ApplyUiThemeFromSettings();
+  RebuildFromHost();
+  SetPage(page_);
+  return true;
+}
+
+int ManagementWindow::AccessibleChildCount() const {
+  return 3 + static_cast<int>(hits_.size());
+}
+
+bool ManagementWindow::AccessibleChild(int index, ui::AccessibleNode* node) const {
+  if (!node || index < 0 || index >= AccessibleChildCount()) return false;
+  const ui::ChromeLayout chrome = ui::LayoutChrome(body_rect().Width(), tokens());
+  if (index < 3) {
+    const ui::RectF rects[] = {chrome.close, chrome.minimize, chrome.maximize};
+    const S labels[] = {S::kTrafficClose, S::kTrafficMinimize, S::kTrafficMaximize};
+    node->child_id = index + 1;
+    node->action_id = kAccessibleTrafficBase + index;
+    node->name = WF(labels[index]);
+    node->role = L"button";
+    node->rect = rects[index];
+    node->description = node->name;
+    return true;
+  }
+  const size_t hit_index = static_cast<size_t>(index - 3);
+  if (hit_index >= hits_.size()) return false;
+  const HitTarget& hit = hits_[hit_index];
+  node->child_id = index + 1;
+  node->action_id = hit.id;
+  node->name = hit.name.empty() ? AccessibleFieldName(hit.id) : hit.name;
+  if (node->name.empty()) node->name = WF(S::kTypeUnknown);
+  node->role = hit.role.empty() ? L"button" : hit.role;
+  node->rect = hit.rect;
+  node->disabled = hit.disabled;
+  node->focused = focus_id_ == hit.id;
+  node->description = hit.tooltip.empty() ? node->name : hit.tooltip;
+  const int count = host_ ? static_cast<int>(host_->Config().widgets.size()) : 0;
+  if (hit.id >= kWidgetRowBase && hit.id < kWidgetRowBase + count) {
+    const size_t row = static_cast<size_t>(hit.id - kWidgetRowBase);
+    if (row < widget_ids_.size()) {
+      node->selected = widget_ids_[row] == selected_widget_id_;
+      node->name = DisplayName(host_->Config().widgets[row]);
+    }
+  } else if (hit.id >= kTrashRowBase && hit.id < kTrashRowBase + 100) {
+    const size_t row = static_cast<size_t>(hit.id - kTrashRowBase);
+    if (row < trash_ids_.size()) {
+      node->selected = false;
+      node->name = WF(S::kTrashRestore);
+    }
+  } else if (hit.id >= kPropTabBase && hit.id < kPropTabBase + 5) {
+    node->selected = property_tab_ == hit.id - kPropTabBase;
+  } else if (hit.id >= kNavBase && hit.id < kNavBase + 6) {
+    node->selected = page_ == hit.id - kNavBase;
+  } else if (hit.id == kThemeBase || (hit.id > kThemeBase && hit.id < kThemeBase + 3)) {
+    const int selected = host_ && host_->Settings().ui_theme == "dark"
+                             ? 1
+                             : (host_ && host_->Settings().ui_theme == "light" ? 2 : 0);
+    node->selected = hit.id - kThemeBase == selected;
+  } else if (hit.id >= kLangBase && hit.id < kLangBase + 2) {
+    node->selected = (i18n::CurrentLocale() == i18n::Locale::kEnUS ? 1 : 0) ==
+                     hit.id - kLangBase;
+  } else if (hit.id >= kWeekBase && hit.id < kWeekBase + 2) {
+    const int week = host_ && host_->Settings().week_start == calendar::WeekStart::kSunday ? 1 : 0;
+    node->selected = hit.id - kWeekBase == week;
+  } else if (hit.id >= kAccentBase && hit.id < kAccentBase + 7) {
+    const char* accents[] = {"", "#0A84FF", "#8E5CFF", "#FF4D8D", "#FF9F0A", "#30D158",
+                             "#8E8E93"};
+    node->selected = host_ && host_->Settings().ui_accent == accents[hit.id - kAccentBase];
+    node->value = Utf8ToUtf16(accents[hit.id - kAccentBase]);
+  } else if (hit.id >= kScaleBase && hit.id < kScaleBase + 4) {
+    const int scales[] = {75, 100, 125, 150};
+    node->selected = scale_percent_ == scales[hit.id - kScaleBase];
+  } else if (hit.id >= kAlignBase && hit.id < kAlignBase + 9) {
+    const int anchor = pending_anchor_ >= 0 ? pending_anchor_
+                                            : (HasWidget() ? static_cast<int>(SelectedWidget()->anchor)
+                                                           : 4);
+    node->selected = hit.id - kAlignBase == anchor;
+  } else if (hit.id == kOpenManagerToggle) {
+    node->selected = host_ && host_->Settings().open_manager_on_start;
+  } else if (hit.id == kAutostartToggle) {
+    node->selected = host_ && host_->Settings().autostart;
+  } else if (hit.id == kEditMode) {
+    node->selected = host_ && host_->IsEditMode();
+  } else if (hit.id == kTodoHideDone) {
+    node->selected = HasWidget() && SelectedWidget()->hide_done;
+  } else if (hit.id >= kDraggable + 100 && hit.id <= kDraggable + 103) {
+    const config::Widget* widget = SelectedWidget();
+    if (widget) {
+      node->selected = (hit.id == kDraggable + 100 && widget->clock_show_date) ||
+                       (hit.id == kDraggable + 101 && widget->clock_show_weekday) ||
+                       (hit.id == kDraggable + 102 && widget->clock_24h) ||
+                       (hit.id == kDraggable + 103 && widget->clock_show_seconds);
+    }
+  } else if (hit.id == kDraggable) {
+    node->selected = HasWidget() && SelectedWidget()->draggable;
+  } else if (hit.id == kReadOnly) {
+    node->selected = HasWidget() && SelectedWidget()->content_readonly;
+  } else if (hit.id == kLayerNormal || hit.id == kLayerTopmost || hit.id == kLayerDesktop) {
+    if (HasWidget()) {
+      const config::Widget* widget = SelectedWidget();
+      node->selected = (hit.id == kLayerDesktop && widget->layer == config::LayerMode::kDesktop) ||
+                       (hit.id == kLayerTopmost && widget->layer == config::LayerMode::kOverlay &&
+                        widget->topmost) ||
+                       (hit.id == kLayerNormal && widget->layer == config::LayerMode::kOverlay &&
+                        !widget->topmost);
+    }
+  }
+  if (hit.role == L"edit" || hit.role == L"combobox" || hit.role == L"slider") {
+    const auto it = edits_.find(hit.id);
+    if (it != edits_.end()) {
+      const int length = GetWindowTextLengthW(it->second);
+      if (length > 0) {
+        std::wstring value(static_cast<size_t>(length) + 1, L'\0');
+        GetWindowTextW(it->second, value.data(), length + 1);
+        value.resize(static_cast<size_t>(length));
+        node->value = value;
+      }
+    }
+  }
+  return true;
+}
+
+bool ManagementWindow::AccessibleHitTest(float x, float y, int* action_id) const {
+  if (!action_id) return false;
+  const ui::ChromeLayout chrome = ui::LayoutChrome(body_rect().Width(), tokens());
+  const ui::ChromeAction action = ui::HitTestChrome(chrome, x, y);
+  if (action != ui::ChromeAction::kNone) {
+    *action_id = kAccessibleTrafficBase + static_cast<int>(action) - 1;
+    return true;
+  }
+  const HitTarget* hit = HitTest(x, y);
+  if (!hit) return false;
+  *action_id = hit->id;
+  return true;
+}
+
+void ManagementWindow::AccessibleInvoke(int action_id) {
+  if (action_id >= kAccessibleTrafficBase && action_id <= kAccessibleTrafficBase + 2) {
+    const int index = action_id - kAccessibleTrafficBase;
+    if (index == 0) PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+    else if (index == 1) ShowWindow(hwnd_, SW_MINIMIZE);
+    else ShowWindow(hwnd_, IsZoomed(hwnd_) ? SW_RESTORE : SW_MAXIMIZE);
+    return;
+  }
+  if ((action_id >= kNameEdit && action_id <= kHotkeyEdit) ||
+      action_id == kMonitorSelect || action_id == kAnchorSelect ||
+      action_id == kTodoSelect || action_id == kDataLayoutSelect ||
+      action_id == kOpacitySlider) {
+    FocusId(action_id);
+    return;
+  }
+  Activate(action_id);
+}
+
+void ManagementWindow::AccessibleFocus(int action_id) {
+  if (action_id >= kAccessibleTrafficBase) return;
+  FocusId(action_id);
 }
 
 }  // namespace dw::app

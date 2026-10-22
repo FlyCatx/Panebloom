@@ -35,6 +35,9 @@ class RenderDevice {
                      std::unique_ptr<Surface>* surface, std::string* error);
   void SetAssetRoot(const std::filesystem::path& asset_root) { asset_root_ = asset_root; }
   const std::filesystem::path& asset_root() const { return asset_root_; }
+  // 功能：运行期缓存根（壁纸模糊 PNG）；与只读配置资源根分离。
+  void SetCacheRoot(const std::filesystem::path& cache_root) { cache_root_ = cache_root; }
+  const std::filesystem::path& cache_root() const { return cache_root_; }
 
   ID3D11Device* d3d_device() const { return d3d_device_.Get(); }
   ID3D11DeviceContext* immediate_context() const { return immediate_context_.Get(); }
@@ -64,6 +67,7 @@ class RenderDevice {
   std::wstring adapter_name_ = L"unknown";
   std::string driver_version_ = "unknown";
   std::filesystem::path asset_root_;
+  std::filesystem::path cache_root_;
   uint64_t generation_ = 0;
   bool warp_ = false;
   D3D_FEATURE_LEVEL feature_level_ = D3D_FEATURE_LEVEL_11_0;

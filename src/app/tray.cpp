@@ -21,7 +21,6 @@ constexpr UINT kMenuReload = 1001;
 constexpr UINT kMenuReset = 1003;
 constexpr UINT kMenuOpen = 1004;
 constexpr UINT kMenuCopy = 1005;
-constexpr UINT kMenuClick = 1006;
 constexpr UINT kMenuAbout = 1007;
 constexpr UINT kMenuExit = 1008;
 constexpr UINT kMenuShowAll = 1009;
@@ -99,8 +98,25 @@ void TrayIcon::UpdateTooltip(const std::wstring& tooltip) {
   Shell_NotifyIconW(NIM_MODIFY, &data);
 }
 
+bool TrayIcon::ShowNotification(const std::wstring& title, const std::wstring& body) {
+  if (!added_ || !hwnd_) return false;
+  NOTIFYICONDATAW data{};
+  data.cbSize = sizeof(data);
+  data.hWnd = hwnd_;
+  data.uID = kTrayId;
+  data.uFlags = NIF_INFO;
+  data.dwInfoFlags = NIIF_INFO;
+  wcsncpy_s(data.szInfoTitle, title.c_str(), _TRUNCATE);
+  wcsncpy_s(data.szInfo, body.c_str(), _TRUNCATE);
+  return Shell_NotifyIconW(NIM_MODIFY, &data) != FALSE;
+}
+
 void TrayIcon::ShowMenu(POINT screen_point) {
   if (!hwnd_) return;
+  if (context_menu_) {
+    context_menu_(screen_point);
+    return;
+  }
   HMENU menu = CreatePopupMenu();
   if (!menu) return;
   AppendMenuW(menu, MF_STRING, kMenuManager, WF(S::kTrayOpenManager).c_str());
@@ -110,9 +126,6 @@ void TrayIcon::ShowMenu(POINT screen_point) {
   AppendMenuW(menu, MF_STRING, kMenuShowAll, WF(S::kTrayShowAll).c_str());
   AppendMenuW(menu, MF_STRING, kMenuHideAll, WF(S::kTrayHideAll).c_str());
   AppendMenuW(menu, MF_STRING, kMenuFind, WF(S::kTrayFindOffscreen).c_str());
-  AppendMenuW(menu, MF_STRING, kMenuClick,
-              click_through_suspended_ ? WF(S::kTrayRestoreClick).c_str()
-                                       : WF(S::kTrayClickThrough).c_str());
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(menu, MF_STRING, kMenuReload, WF(S::kTrayReload).c_str());
   AppendMenuW(menu, MF_STRING, kMenuReset, WF(S::kTrayResetPlugins).c_str());
@@ -135,7 +148,6 @@ void TrayIcon::ShowMenu(POINT screen_point) {
     case kMenuReset: callback_(TrayCommand::kResetPlugins); break;
     case kMenuOpen: callback_(TrayCommand::kOpenConfig); break;
     case kMenuCopy: callback_(TrayCommand::kCopyDiagnostics); break;
-    case kMenuClick: callback_(TrayCommand::kToggleClickThrough); break;
     case kMenuShowAll: callback_(TrayCommand::kShowAll); break;
     case kMenuHideAll: callback_(TrayCommand::kHideAll); break;
     case kMenuFind: callback_(TrayCommand::kFindOffscreen); break;

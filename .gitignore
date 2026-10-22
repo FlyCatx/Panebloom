@@ -1,0 +1,27 @@
+# Build and local artifacts. The canonical artifact root lives OUTSIDE this
+# repository (sibling Desktop-widget-local); these patterns are only a safety net.
+/build/
+/out/
+/CMakeUserPresets.json
+/.vs/
+*.user
+*.suo
+*.opensdf
+*.sdf
+*.VC.db
+*.VC.opendb
+__pycache__/
+*.py[cod]
+.pytest_cache/
+/test-runs/
+/runtime/
+/releases/
+/staging/
+/cache/
+/config/cache/
+/tests/fixtures/*/cache/
+*.log
+*.dmp
+*.etl
+*.bak
+/Desktop-widget-local/

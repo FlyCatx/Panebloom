@@ -20,7 +20,6 @@
       "panel":true,
       "max_fps":2.0,
       "settings": {
-        "note_id": "",
         "font_size": 13.0
       }
     },
@@ -42,7 +41,6 @@
       "panel":true,
       "max_fps":2.0,
       "settings": {
-        "list_id": "",
         "hide_done": false,
         "font_size": 13.0
       }
@@ -120,4 +118,3 @@
     }
   ]
 }
-

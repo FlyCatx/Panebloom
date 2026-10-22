@@ -1,0 +1,114 @@
+#pragma once
+
+#include <filesystem>
+#include <string>
+
+#include "ui/types.h"
+
+namespace dw::ui {
+
+// 功能：一组与主题无关的字体参数。字号单位为 DIP。
+struct TypeStyle {
+  float size = 14.0f;
+  int weight = 400;
+};
+
+struct Typography {
+  std::string cjk_family = "Microsoft YaHei UI";
+  std::string latin_family = "Segoe UI";
+  TypeStyle body{14.0f, 400};
+  TypeStyle caption{12.0f, 400};
+  TypeStyle section{16.0f, 600};
+  TypeStyle title{22.0f, 600};
+};
+
+struct Radii {
+  float window = 16.0f;
+  float card = 12.0f;
+  float control = 8.0f;
+  float menu = 10.0f;
+};
+
+struct Sizes {
+  float titlebar = 44.0f;
+  float sidebar = 200.0f;
+  float sidebar_compact = 168.0f;
+  float control = 32.0f;
+  float setting_row_min = 56.0f;
+  float traffic_dot = 12.0f;
+  float traffic_step = 20.0f;
+  float traffic_hit_width = 20.0f;
+  float traffic_hit_height = 24.0f;
+  float margin = 24.0f;
+  float card_padding = 16.0f;
+  float gap = 16.0f;
+  float radius = 8.0f;
+};
+
+struct Palette {
+  Color window;
+  Color sidebar;
+  Color card;
+  Color card_hover;
+  Color control;
+  Color hover;
+  Color pressed;
+  Color text;
+  Color secondary;
+  Color disabled;
+  Color border;
+  Color accent;
+  Color focus;
+  Color error;
+  Color success;
+  Color warning;
+  Color selected;
+  Color divider;
+  Color shadow;
+  Color white;
+};
+
+struct TrafficColors {
+  Color close;
+  Color minimize;
+  Color maximize;
+  Color inactive;
+};
+
+struct Motion {
+  int hover_ms = 100;
+  int toggle_ms = 140;
+  int reduced_ms = 0;
+};
+
+// 功能：运行期类型化设计参数。JSON 只在启动时解析一次，绘制代码只读取该结构。
+// 所有权：值类型；全局单例由 LoadTokensOnce 管理。
+struct Tokens {
+  int schema_version = 1;
+  float curve_handle = 0.675f;
+  float curve_epsilon = 0.000155f;
+  float spacing[6] = {4.0f, 8.0f, 12.0f, 16.0f, 24.0f, 32.0f};
+  Radii radii;
+  Sizes sizes;
+  Typography typography;
+  Palette dark;
+  Palette light;
+  TrafficColors traffic;
+  Motion motion;
+
+  // 功能：从 design_tokens.json 读取并校验首版参数。
+  // 失败：保留调用前内容，返回 false 并写入可读错误。
+  bool LoadFromFile(const std::filesystem::path& path, std::string* error);
+
+  // 功能：编译期默认值，内容与随包 design_tokens.json 的必需字段一致。
+  static Tokens Defaults();
+};
+
+// 功能：进程内只加载一次 tokens；路径不存在或解析失败时使用 Defaults。
+// 线程：首次调用由 std::once_flag 串行化，之后只读。
+const Tokens& LoadTokensOnce(const std::filesystem::path& path, std::string* warning);
+
+// 功能：为测试和预览提供不经过单例的解析入口。
+bool ParseTokens(const std::string& json, Tokens* tokens, std::string* error);
+
+}  // namespace dw::ui

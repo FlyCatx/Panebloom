@@ -2,21 +2,21 @@
   "schema_version": 1,
   "id": "dark",
   "colors": {
-    "surface": "#171B22D9",
-    "text": "#F2F5FAFF",
-    "accent": "#4DA3FFFF",
-    "muted": "#8B96A8FF"
+    "surface": "#282828FF",
+    "text": "#F2F2F2FF",
+    "accent": "#0A84FFFF",
+    "muted": "#B8B8B8FF"
   },
   "typography": {
-    "family": "Segoe UI",
+    "family": "Microsoft YaHei UI",
     "size": 14,
     "weight": 400
   },
   "spacing": {
-    "padding": 12,
+    "padding": 16,
     "gap": 8
   },
   "shape": {
-    "corner_radius": 10
+    "corner_radius": 12
   }
 }

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(DesktopWidget VERSION 0.0.1 LANGUAGES C CXX)
+project(DesktopWidget VERSION 0.0.4 LANGUAGES C CXX)
 
 enable_testing()
 
@@ -48,6 +48,7 @@ endif()
 # ---------------------------------------------------------------------------
 set(DW_COMMON_SOURCES
   src/common/strings.cpp
+  src/common/time_util.cpp
   src/common/log.cpp
   src/common/path.cpp
   src/common/json.cpp
@@ -99,15 +100,24 @@ target_include_directories(dw_data PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(dw_data PUBLIC dw_common pdh psapi iphlpapi ws2_32)
 dw_set_first_party_warnings(dw_data)
 
+# 共用几何库：场景绘制与管理界面都使用同一组贝塞尔圆角路径。
+add_library(dw_geometry STATIC src/ui/geometry.cpp)
+target_include_directories(dw_geometry PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(dw_geometry PUBLIC d2d1)
+dw_set_first_party_warnings(dw_geometry)
+
 add_library(dw_gfx STATIC
   src/gfx/render_device.cpp
   src/gfx/surface.cpp
   src/gfx/scene_painter.cpp
+  src/gfx/wallpaper.cpp
+  src/gfx/window_capture.cpp
 )
 target_include_directories(dw_gfx PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(dw_gfx PUBLIC
   dw_common
   dw_scene
+  dw_geometry
   d3d11
   dxgi
   d2d1
@@ -115,8 +125,41 @@ target_link_libraries(dw_gfx PUBLIC
   dwrite
   windowscodecs
   ole32
+  shcore
+  dxguid
+  runtimeobject
+  windowsapp
 )
 dw_set_first_party_warnings(dw_gfx)
+
+# 界面基础层：类型化 token、贝塞尔几何、D2D 绘制、控件、窗口外壳。
+# 依赖 dw_common 和 dw_gfx；不包含业务状态，也不直接读写配置文件。
+add_library(dw_ui STATIC
+  src/ui/types.cpp
+  src/ui/tokens.cpp
+  src/ui/theme.cpp
+  src/ui/accessibility.cpp
+  src/ui/canvas.cpp
+  src/ui/controls.cpp
+  src/ui/menu.cpp
+  src/ui/chrome.cpp
+  src/ui/window.cpp
+)
+target_include_directories(dw_ui PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(dw_ui PUBLIC
+  dw_common
+  dw_geometry
+  dw_gfx
+  d2d1
+  dwrite
+  dwmapi
+  windowscodecs
+  oleacc
+  oleaut32
+  user32
+  gdi32
+)
+dw_set_first_party_warnings(dw_ui)
 
 add_library(dw_plugin_protocol STATIC src/plugin/messages.cpp)
 target_include_directories(dw_plugin_protocol PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -205,6 +248,9 @@ add_library(dw_app STATIC
   src/app/app.cpp
   src/app/scene_builder.cpp
   src/app/management_window.cpp
+  src/app/editor_shell.cpp
+  src/app/editor_document.cpp
+  src/app/inline_note_editor.cpp
   src/app/note_editor.cpp
   src/app/input_dialog.cpp
   src/app/tray.cpp
@@ -214,7 +260,7 @@ add_library(dw_app STATIC
 )
 target_include_directories(dw_app PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_definitions(dw_app PRIVATE
-  DW_VERSION="${PROJECT_VERSION}"
+  DW_VERSION="0.0.4"
   DW_GIT_COMMIT="${DW_GIT_COMMIT}"
   DW_BUILD_TYPE="$<CONFIG>"
 )
@@ -226,6 +272,7 @@ target_link_libraries(dw_app PUBLIC
   dw_i18n
   dw_data
   dw_gfx
+  dw_ui
   dw_ipc
   dw_plugin_host
   dw_scene
@@ -245,9 +292,33 @@ target_link_libraries(dw_app PUBLIC
   ole32
   oleaut32
   comctl32
+  comdlg32
   imm32
 )
 dw_set_first_party_warnings(dw_app)
+
+# 视觉规范样张工具：不安装到发行包，只用于生成验收截图。
+add_executable(dw_ui_gallery tools/ui_gallery.cpp)
+target_include_directories(dw_ui_gallery PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/src
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(dw_ui_gallery PRIVATE
+  dw_ui
+  dw_geometry
+  d2d1
+  dwrite
+  windowscodecs
+  ole32
+)
+set_target_properties(dw_ui_gallery PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${DW_RUNTIME_DIR}")
+dw_set_first_party_warnings(dw_ui_gallery)
+add_custom_command(TARGET dw_ui_gallery POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:dw_ui_gallery>/resources"
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different
+    "${CMAKE_CURRENT_SOURCE_DIR}/resources/design_tokens.json"
+    "$<TARGET_FILE_DIR:dw_ui_gallery>/resources/design_tokens.json"
+)
 
 add_executable(desktop_widget WIN32
   src/app/main.cpp
@@ -259,6 +330,13 @@ target_include_directories(desktop_widget PRIVATE
 )
 target_link_libraries(desktop_widget PRIVATE dw_app)
 set_target_properties(desktop_widget PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${DW_RUNTIME_DIR}")
+# 运行期只读取一次类型化视觉参数；资源随程序目录分发，不依赖源码树。
+add_custom_command(TARGET desktop_widget POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:desktop_widget>/resources"
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different
+    "${CMAKE_CURRENT_SOURCE_DIR}/resources/design_tokens.json"
+    "$<TARGET_FILE_DIR:desktop_widget>/resources/design_tokens.json"
+)
 if(MSVC)
   # The RT_MANIFEST resource in resources/app.rc is authoritative; suppress the
   # linker-generated manifest to avoid a duplicate resource.
@@ -286,6 +364,7 @@ if(DW_BUILD_TESTS)
     tests/unit/test_content.cpp
     tests/unit/test_i18n.cpp
     tests/unit/test_settings.cpp
+    tests/unit/test_widget_models.cpp
   )
   target_link_libraries(dw_unit_tests PRIVATE
     dw_test_support
@@ -382,6 +461,28 @@ if(DW_BUILD_TESTS)
     --json "${CMAKE_BINARY_DIR}/test-work/$<CONFIG>/input-results.json")
   set_tests_properties(input PROPERTIES TIMEOUT 90)
 
+  add_executable(dw_ui_tests
+    tests/ui/main.cpp
+    tests/ui/ui_tests.cpp
+  )
+  target_include_directories(dw_ui_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+  target_link_libraries(dw_ui_tests PRIVATE
+    dw_test_support
+    dw_ui
+    dw_geometry
+    d2d1
+    dwrite
+  )
+  set_target_properties(dw_ui_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${DW_RUNTIME_DIR}")
+  dw_set_first_party_warnings(dw_ui_tests)
+  add_test(NAME ui COMMAND dw_ui_tests
+    --repo "${CMAKE_CURRENT_SOURCE_DIR}"
+    --build "${CMAKE_BINARY_DIR}"
+    --bin "${CMAKE_BINARY_DIR}/bin/$<CONFIG>"
+    --work "${CMAKE_BINARY_DIR}/test-work/$<CONFIG>/ui"
+    --json "${CMAKE_BINARY_DIR}/test-work/$<CONFIG>/ui-results.json")
+  set_tests_properties(ui PROPERTIES TIMEOUT 60)
+
   add_executable(dw_app_tests
     tests/gui/main.cpp
     tests/gui/app_tests.cpp
@@ -418,6 +519,7 @@ install(FILES
   DESTINATION plugins/sample_cpp
 )
 install(DIRECTORY config/ DESTINATION config FILES_MATCHING PATTERN "*.json")
+install(FILES resources/design_tokens.json DESTINATION resources)
 install(DIRECTORY schemas/ DESTINATION schemas)
 install(FILES
   README.md

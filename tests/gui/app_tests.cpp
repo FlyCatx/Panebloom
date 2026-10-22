@@ -347,6 +347,42 @@ TEST_CASE(AppNewDefaultWidgetsAndManagementCenterStart) {
   CHECK(path::PathExists(work / L"data" / L"settings.json"));
 }
 
+TEST_CASE(AppCapturesManagementAndEditorShellSamples) {
+  const std::filesystem::path work = WorkDir() / "app-ui-capture";
+  std::error_code ec;
+  std::filesystem::remove_all(work, ec);
+  path::EnsureDirectory(work / L"config", nullptr);
+  std::filesystem::copy_file(SourceDir() / L"config" / L"widget.json",
+                             work / L"config" / L"widget.json",
+                             std::filesystem::copy_options::overwrite_existing, ec);
+  CHECK(!ec);
+  std::filesystem::copy_file(SourceDir() / L"config" / L"theme.json",
+                             work / L"config" / L"theme.json",
+                             std::filesystem::copy_options::overwrite_existing, ec);
+  CHECK(!ec);
+  const std::filesystem::path shots = work / L"shots";
+  path::EnsureDirectory(shots, nullptr);
+  std::vector<std::wstring> arguments =
+      AppArguments(work / L"config", work / L"data", work / L"diagnostics.json");
+  arguments.push_back(L"--capture-ui");
+  arguments.push_back(shots.wstring());
+  Child child;
+  std::string error;
+  CHECK(Spawn(BinDir() / L"desktop_widget.exe", arguments, &child, &error));
+  CHECK_EQ(WaitChild(&child, 120000, &error), 0);
+  int png_count = 0;
+  for (const auto& entry : std::filesystem::directory_iterator(shots, ec)) {
+    if (entry.is_regular_file() && entry.path().extension() == L".png") ++png_count;
+  }
+  CHECK_EQ(png_count, 58);
+  CHECK(path::PathExists(shots / L"manager-dark-zh-p0.png"));
+  CHECK(path::PathExists(shots / L"editor-shell-light-en.png"));
+  CHECK(path::PathExists(shots / L"responsive-dark-p2-dpi192.png"));
+  const std::string log = ReadLog(work / L"data");
+  CHECK(log.find("ui.capture.done") != std::string::npos);
+  CHECK(log.find("ui.theme") != std::string::npos);
+}
+
 TEST_CASE(AppValidateRejectsInvalidConfiguration) {  const std::filesystem::path work = WorkDir() / "app-validate";
   std::error_code ec;
   std::filesystem::remove_all(work, ec);

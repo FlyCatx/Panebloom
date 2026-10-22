@@ -31,6 +31,8 @@ struct SceneContext {
   std::string plugin_status;
   int64_t now_unix_ms = 0;
   CalendarView calendar;
+  // 壁纸模糊作为组件背景时使用半透明深蓝黑底色和浅色文字。
+  bool wallpaper_backdrop = false;
 };
 
 // Builds the host-side scene for one widget. Runs only on the UI thread when the
