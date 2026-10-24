@@ -7,6 +7,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 
@@ -74,6 +75,8 @@ class Sampler {
 
   bool Initialize(std::string* error);
   void Close();
+  // 功能：清除差分基线；恢复订阅后首个采样标记 unavailable，不计算跨空档速率。
+  void ResetDeltas();
   Snapshot Sample(int64_t now_ms);
 
  private:
@@ -103,15 +106,27 @@ class Service {
   void Stop();
   bool running() const { return running_.load(); }
 
+  // 功能：按 owner 订阅系统数据。隐藏/锁屏/删除时释放；零订阅时线程等待事件，
+  // 不按 interval 空转采样。多个 owner 互不影响。
+  void Acquire(const std::string& owner_id);
+  void Release(const std::string& owner_id);
+  size_t subscriber_count() const;
+  uint64_t sample_count() const { return sample_count_.load(); }
+  // 验收注入：用纯计数快照替代 PDH，验证订阅/等待/恢复；生产不调用。
+  void SetSampleForTesting(std::function<Snapshot()> provider);
+
  private:
   void Run();
   SnapshotCallback callback_;
   int interval_ms_ = 1000;
   std::thread thread_;
-  std::mutex mutex_;
+  mutable std::mutex mutex_;
   std::condition_variable wake_;
   std::atomic<bool> stop_{false};
   std::atomic<bool> running_{false};
+  std::atomic<uint64_t> sample_count_{0};
+  std::set<std::string> owners_;
+  std::function<Snapshot()> sample_for_testing_;
 };
 
 }  // namespace dw::data

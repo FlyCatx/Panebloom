@@ -1,36 +1,35 @@
 /*
- * 功能：Windows 桌面壁纸背景的查询、WIC 解码、按显示方式合成和 D2D 高斯模糊。
- * 结构：MonitorDesc 保存来源签名；MonitorTexture 缓存监视器像素尺寸的模糊位图。
- * 主要函数：RefreshIfDue、QueryMonitors、BuildTexture、Draw。
- * 生命周期：位图属于 RenderDevice 代次；设备重建后清空并按需重建。
- * 线程：只在 UI 线程调用；不逐帧读取文件、不采集其他应用窗口。
+ * 功能：壁纸背景的来源应用、内容键缓存和 D2D 位图准备。
+ * 结构：后台线程只查来源和 CPU 解码；本文件在设备线程上传、合成、模糊，按
+ * 来源内容键缓存可直接绘制的位图。Draw 只读缓存引用，不做 PNG/回读。
+ * 主要函数：Prepare、BuildTexture、Draw。
+ * 生命周期：位图属于 RenderDevice 代次；设备变化清空重建。
+ * 线程：除后台来源外只在 UI 线程；Prepare 与 Draw 不并发。
  */
 #include "gfx/wallpaper.h"
 
 #include <d2d1_1helper.h>
 #include <d2d1effects.h>
-#include <shellscalingapi.h>
-#include <shobjidl_core.h>
-#include <wincodec.h>
 #include <wrl/client.h>
 
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
 #include <cstring>
-#include <filesystem>
-#include <functional>
-#include <iterator>
+#include <set>
+#include <utility>
 
 #include "common/log.h"
-#include "common/path.h"
 #include "common/strings.h"
 #include "gfx/render_device.h"
+#include "gfx/wallpaper_source.h"
 
 namespace dw::gfx {
 namespace {
 
 using Microsoft::WRL::ComPtr;
+
+constexpr float kBlurSigma = 18.0f;
+constexpr float kBackdropScale = 1.0f;
 
 D2D1_COLOR_F FromColorRef(COLORREF color) {
   D2D1_COLOR_F result{};
@@ -41,346 +40,295 @@ D2D1_COLOR_F FromColorRef(COLORREF color) {
   return result;
 }
 
-bool DecodeWallpaper(RenderDevice& device, ID2D1RenderTarget* target,
-                     const std::wstring& path, ComPtr<ID2D1Bitmap>* bitmap, SIZE* pixels,
-                     std::string* error) {
-  if (!device.wic_factory()) {
-    if (error) *error = "WIC factory is unavailable";
-    return false;
-  }
-  ComPtr<IWICBitmapDecoder> decoder;
-  HRESULT hr = device.wic_factory()->CreateDecoderFromFilename(
-      path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder);
-  if (FAILED(hr)) {
-    if (error) *error = "WIC decoder failed: " + HresultText(static_cast<long>(hr));
-    return false;
-  }
-  ComPtr<IWICBitmapFrameDecode> frame;
-  hr = decoder->GetFrame(0, &frame);
-  if (FAILED(hr)) {
-    if (error) *error = "WIC frame failed: " + HresultText(static_cast<long>(hr));
-    return false;
-  }
-  ComPtr<IWICFormatConverter> converter;
-  hr = device.wic_factory()->CreateFormatConverter(&converter);
-  if (FAILED(hr)) {
-    if (error) *error = "WIC converter failed: " + HresultText(static_cast<long>(hr));
-    return false;
-  }
-  hr = converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppPBGRA,
-                             WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom);
-  if (FAILED(hr)) {
-    if (error) *error = "WIC format conversion failed: " + HresultText(static_cast<long>(hr));
-    return false;
-  }
-  UINT width = 0;
-  UINT height = 0;
-  converter->GetSize(&width, &height);
-  if (width == 0 || height == 0 || width > 32768 || height > 32768) {
-    if (error) *error = "wallpaper dimensions are invalid";
-    return false;
-  }
-  if (pixels) {
-    pixels->cx = static_cast<LONG>(width);
-    pixels->cy = static_cast<LONG>(height);
-  }
-  const D2D1_BITMAP_PROPERTIES properties = D2D1::BitmapProperties(
-      D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f,
-      96.0f);
-  hr = target->CreateBitmapFromWicBitmap(converter.Get(), properties, bitmap->GetAddressOf());
-  if (FAILED(hr)) {
-    if (error) *error = "D2D wallpaper bitmap failed: " + HresultText(static_cast<long>(hr));
-    return false;
-  }
-  return true;
-}
-
 D2D1_RECT_F PixelRectToDip(const RECT& rect, UINT dpi) {
   const float scale = 96.0f / static_cast<float>(std::max<UINT>(48, dpi));
   return D2D1::RectF(rect.left * scale, rect.top * scale, rect.right * scale,
                      rect.bottom * scale);
 }
 
+size_t CountWallpaperMonitors(const std::vector<WallpaperMonitor>& monitors) {
+  size_t count = 0;
+  for (const auto& monitor : monitors) {
+    if (!monitor.wallpaper.empty()) ++count;
+  }
+  return count;
+}
+
 }  // namespace
+
+WallpaperBackdrop::WallpaperBackdrop() = default;
 
 WallpaperBackdrop::~WallpaperBackdrop() { Shutdown(); }
 
+uint64_t WallpaperBackdrop::EstimateBytes(const RECT& rect) {
+  const int64_t width = std::max<int64_t>(1, rect.right - rect.left);
+  const int64_t height = std::max<int64_t>(1, rect.bottom - rect.top);
+  return static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 4ull;
+}
+
+void WallpaperBackdrop::SetCompletionCallback(std::function<void()> callback) {
+  completion_ = std::move(callback);
+  if (worker_) {
+    worker_->SetCompletionCallback([this] {
+      if (completion_) completion_();
+    });
+  }
+}
+
 void WallpaperBackdrop::Initialize(RenderDevice* device) {
+  Shutdown();
   device_ = device;
   if (!device_) {
     status_ = "disabled";
     return;
   }
-  assets_root_ = device_->cache_root();
   device_generation_ = device_->generation();
   initialized_ = true;
   needs_refresh_ = true;
-  last_refresh_ms_ = 0;
+  source_applied_ = false;
+  applied_request_id_ = 0;
+  next_request_id_ = 0;
   status_ = "pending";
+  textures_.clear();
+  resident_bytes_ = 0;
+  worker_ = std::make_unique<WallpaperSourceWorker>();
+  if (completion_) {
+    worker_->SetCompletionCallback([this] {
+      if (completion_) completion_();
+    });
+  }
+  worker_->Start();
+  worker_->Request(++next_request_id_);
+  last_request_ms_ = static_cast<uint64_t>(NowUnixMs());
+  needs_refresh_ = false;
 }
 
 void WallpaperBackdrop::Shutdown() {
+  if (worker_) {
+    worker_->SetCompletionCallback(nullptr);
+    worker_->Stop();
+    worker_.reset();
+  }
   textures_.clear();
   monitors_.clear();
+  active_keys_.clear();
+  source_ = WallpaperSource{};
+  source_applied_ = false;
+  resident_bytes_ = 0;
+  testing_source_ = false;
   initialized_ = false;
-  needs_refresh_ = true;
+  needs_refresh_ = false;
   status_ = "disabled";
 }
 
 void WallpaperBackdrop::OnDeviceChanged() {
+  glass_context_.Reset();
+  glass_map_.Reset();
+  glass_map_generation_ = 0;
+  glass_supported_ = false;
   textures_.clear();
-  monitors_.clear();
-  if (device_) {
-    device_generation_ = device_->generation();
-    assets_root_ = device_->cache_root();
-  }
-  needs_refresh_ = true;
-  status_ = "pending";
-}
-
-std::wstring WallpaperBackdrop::MonitorKey(const MonitorDesc& monitor) const {
-  std::wstring key = monitor.wallpaper + L"|" + std::to_wstring(monitor.position) + L"|" +
-                     std::to_wstring(monitor.background) + L"|" +
-                     std::to_wstring(monitor.rect.left) + L"," +
-                     std::to_wstring(monitor.rect.top) + L"," +
-                     std::to_wstring(monitor.rect.right) + L"," +
-                     std::to_wstring(monitor.rect.bottom) + L"|" +
-                     std::to_wstring(monitor.dpi);
-  if (!monitor.wallpaper.empty()) {
-    const std::filesystem::path path(monitor.wallpaper);
-    key += L"|" + std::to_wstring(path::FileModifiedTime(path)) + L"|" +
-           std::to_wstring(path::FileSize(path));
-  }
-  return key;
-}
-
-bool WallpaperBackdrop::QueryMonitors(std::vector<MonitorDesc>* monitors,
-                                      std::string* error) {
-  if (!monitors) return false;
-  monitors->clear();
-  ComPtr<IDesktopWallpaper> desktop;
-  HRESULT hr = CoCreateInstance(CLSID_DesktopWallpaper, nullptr, CLSCTX_ALL,
-                                IID_PPV_ARGS(&desktop));
-  if (FAILED(hr) || !desktop) {
-    // 公开 API 不可用时只回退到主屏壁纸路径；不访问私有 DWM 或实时桌面。
-    wchar_t path[MAX_PATH * 4] = {};
-    if (SystemParametersInfoW(SPI_GETDESKWALLPAPER, static_cast<UINT>(std::size(path)), path,
-                              0)) {
-      MonitorDesc monitor;
-      RECT work{};
-      SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
-      monitor.rect = RECT{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
-      monitor.dpi = GetDpiForSystem();
-      monitor.wallpaper = path;
-      monitor.position = 4;  // FILL
-      monitor.background = RGB(0, 0, 0);
-      monitor.key = MonitorKey(monitor);
-      monitors->push_back(std::move(monitor));
-      return true;
-    }
-    if (error) *error = "IDesktopWallpaper is unavailable";
-    return false;
-  }
-  DESKTOP_WALLPAPER_POSITION desktop_position = DWPOS_FILL;
-  desktop->GetPosition(&desktop_position);
-  const int position = static_cast<int>(desktop_position);
-  COLORREF background = RGB(0, 0, 0);
-  desktop->GetBackgroundColor(&background);
-  UINT count = 0;
-  if (FAILED(desktop->GetMonitorDevicePathCount(&count)) || count == 0 || count > 32) {
-    if (error) *error = "no desktop monitors";
-    return false;
-  }
-  for (UINT i = 0; i < count; ++i) {
-    LPWSTR device_id = nullptr;
-    if (FAILED(desktop->GetMonitorDevicePathAt(i, &device_id)) || !device_id) continue;
-    RECT rect{};
-    const HRESULT rect_result = desktop->GetMonitorRECT(device_id, &rect);
-    if (FAILED(rect_result) || rect.right <= rect.left || rect.bottom <= rect.top) {
-      CoTaskMemFree(device_id);
-      continue;
-    }
-    LPWSTR wallpaper = nullptr;
-    desktop->GetWallpaper(device_id, &wallpaper);
-    MonitorDesc monitor;
-    monitor.rect = rect;
-    monitor.device_path = device_id;
-    if (wallpaper) {
-      monitor.wallpaper = wallpaper;
-      CoTaskMemFree(wallpaper);
-    }
-    monitor.position = position;
-    monitor.background = background;
-    MONITORINFO info{};
-    info.cbSize = sizeof(info);
-    HMONITOR handle = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
-    UINT dpi_x = 96;
-    UINT dpi_y = 96;
-    if (handle && SUCCEEDED(GetDpiForMonitor(handle, MDT_EFFECTIVE_DPI, &dpi_x, &dpi_y))) {
-      monitor.dpi = dpi_x;
-    } else {
-      monitor.dpi = GetDpiForSystem();
-    }
-    monitor.key = MonitorKey(monitor);
-    monitors->push_back(std::move(monitor));
-    CoTaskMemFree(device_id);
-  }
-  return !monitors->empty();
-}
-
-bool WallpaperBackdrop::RefreshIfDue() {
-  if (!initialized_ || !device_) return false;
-  const uint64_t now = static_cast<uint64_t>(NowUnixMs());
-  if (!needs_refresh_ && now - last_refresh_ms_ < 5000) return false;
+  resident_bytes_ = 0;
+  active_keys_.clear();
+  if (device_) device_generation_ = device_->generation();
+  if (initialized_) status_ = "pending";
   needs_refresh_ = false;
-  last_refresh_ms_ = now;
+}
+
+void WallpaperBackdrop::RetryNow() {
+  if (!worker_ || testing_source_) {
+    needs_refresh_ = true;
+    return;
+  }
+  worker_->RetryFailed();
+  worker_->Request(++next_request_id_);
+  last_request_ms_ = static_cast<uint64_t>(NowUnixMs());
+  needs_refresh_ = false;
+}
+
+void WallpaperBackdrop::SetSourceForTesting(WallpaperSource source) {
+  if (worker_) {
+    worker_->Stop();
+    worker_.reset();
+  }
+  testing_source_ = true;
+  needs_refresh_ = false;
+  ApplySource(std::move(source));
+}
+
+void WallpaperBackdrop::ApplySource(WallpaperSource source) {
+  applied_request_id_ = std::max(applied_request_id_, source.request_id);
+  source_ = std::move(source);
+  source_applied_ = true;
+  monitors_ = source_.monitors;
+  if (!source_.ok) {
+    status_ = source_.error.find("COM") != std::string::npos ? "source_failed"
+                                                             : "no_wallpaper";
+    last_error_ = source_.error;
+  } else {
+    const size_t with_wallpaper = CountWallpaperMonitors(monitors_);
+    status_ = with_wallpaper > 0 ? "pending" : "no_wallpaper";
+    last_error_.clear();
+    LogInfo("wallpaper.source",
+            {{"request", std::to_string(source_.request_id)},
+             {"monitors", std::to_string(monitors_.size())},
+             {"with_wallpaper", std::to_string(with_wallpaper)},
+             {"images", std::to_string(source_.images.size())}});
+  }
+}
+
+bool WallpaperBackdrop::Prepare() {
+  if (!initialized_ || !device_) return false;
   bool changed = false;
+  if (!testing_source_) {
+    const uint64_t now = static_cast<uint64_t>(NowUnixMs());
+    if (needs_refresh_ || now - last_request_ms_ >= 5000) {
+      needs_refresh_ = false;
+      last_request_ms_ = now;
+      if (worker_) worker_->Request(++next_request_id_);
+    }
+    WallpaperSource incoming;
+    // 只接受比已应用结果更新的完成快照；慢解码不会被周期查询永久拒绝，
+    // 因为完成后只要序号更新就会应用。查询序号不参与内容缓存键。
+    if (worker_ && worker_->Take(&incoming) &&
+        incoming.request_id > applied_request_id_) {
+      ApplySource(std::move(incoming));
+      changed = true;
+    }
+  }
+  if (!source_applied_) return changed;
   if (device_->generation() != device_generation_) {
     textures_.clear();
-    monitors_.clear();
+    resident_bytes_ = 0;
     device_generation_ = device_->generation();
     changed = true;
   }
-  std::vector<MonitorDesc> monitors;
-  std::string error;
-  if (!QueryMonitors(&monitors, &error)) {
-    if (!monitors_.empty()) changed = true;
-    monitors_.clear();
-    textures_.clear();
-    status_ = "no_wallpaper";
-    last_error_ = error;
-    return changed;
-  }
-  bool has_wallpaper = false;
-  for (const auto& monitor : monitors) {
-    if (!monitor.wallpaper.empty()) has_wallpaper = true;
-  }
-  bool monitors_changed = monitors.size() != monitors_.size();
-  if (!monitors_changed) {
-    for (size_t i = 0; i < monitors.size(); ++i) {
-      if (monitors[i].key != monitors_[i].key) {
-        monitors_changed = true;
-        break;
-      }
+
+  active_keys_.clear();
+  size_t with_wallpaper = 0;
+  size_t ready = 0;
+  size_t failed = 0;
+  bool budget_limited = false;
+  for (const auto& monitor : monitors_) {
+    if (monitor.wallpaper.empty()) continue;
+    ++with_wallpaper;
+    const std::wstring key = TextureKey(monitor);
+    const auto existing = textures_.find(key);
+    if (existing != textures_.end()) {
+      existing->second->last_used = ++use_counter_;
+      active_keys_.push_back(key);
+      ++ready;
+      continue;
     }
-  }
-  if (monitors_changed) {
-    textures_.clear();
-    monitors_ = std::move(monitors);
+    const WallpaperImage* image = FindImage(monitor);
+    if (!image || !image->error.empty() || image->bgra.empty()) {
+      ++failed;
+      if (image && !image->error.empty()) last_error_ = image->error;
+      continue;
+    }
+    const uint64_t bytes = EstimateBytes(monitor.rect);
+    if (!EvictFor(bytes)) {
+      budget_limited = true;
+      continue;
+    }
+    auto entry = std::make_shared<BackdropEntry>();
+    entry->rect = monitor.rect;
+    entry->key = key;
+    entry->bytes = bytes;
+    entry->last_used = ++use_counter_;
+    std::string error;
+    if (!BuildTexture(monitor, *image, entry.get(), &error)) {
+      ++failed;
+      last_error_ = error;
+      LogWarn("wallpaper.build_failed", {{"error", error}});
+      continue;
+    }
+    textures_[key] = entry;
+    resident_bytes_ += bytes;
+    ++build_count_;
+    active_keys_.push_back(key);
+    ++ready;
     changed = true;
-    size_t with_wallpaper = 0;
-    for (const auto& monitor : monitors_) {
-      if (!monitor.wallpaper.empty()) ++with_wallpaper;
-    }
-    LogInfo("wallpaper.query",
-            {{"monitors", std::to_string(monitors_.size())},
-             {"with_wallpaper", std::to_string(with_wallpaper)},
-             {"position", std::to_string(monitors_.empty() ? -1 : monitors_.front().position)},
-             {"wallpaper", monitors_.empty() ? std::string()
-                                              : Utf16ToUtf8(monitors_.front().wallpaper)}});
   }
-  if (!has_wallpaper) {
+
+  // 退休本代不再引用的位图；仍被当前帧 shared_ptr 持有的实例在帧结束后释放。
+  std::set<std::wstring> active(active_keys_.begin(), active_keys_.end());
+  for (auto it = textures_.begin(); it != textures_.end();) {
+    if (active.count(it->first) == 0) {
+      resident_bytes_ -= std::min(resident_bytes_, it->second->bytes);
+      it = textures_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+
+  if (with_wallpaper > 0) {
+    const char* next_status = ready > 0 ? "active" : (failed > 0 ? "decode_failed"
+                                                                : "no_wallpaper");
+    if (budget_limited && ready == 0) next_status = "budget_limited";
+    if (status_ != next_status) {
+      status_ = next_status;
+      changed = true;
+    }
+  } else {
     status_ = "no_wallpaper";
-  } else if (status_ != "active") {
-    status_ = "pending";
   }
   return changed;
 }
 
-bool WallpaperBackdrop::EnsureTexture(const MonitorDesc& monitor, MonitorTexture* texture) {
-  if (!texture) return false;
-  if (!texture->image.empty() && texture->key == monitor.key) return true;
-  const MonitorDesc* span_source = nullptr;
-  if (monitor.position == 5) {  // SPAN
+bool WallpaperBackdrop::settled() const {
+  return source_applied_ && status_ != "pending";
+}
+
+bool WallpaperBackdrop::EvictFor(uint64_t incoming_bytes) {
+  if (resident_bytes_ + incoming_bytes <= budget_bytes_) return true;
+  std::set<std::wstring> active(active_keys_.begin(), active_keys_.end());
+  while (resident_bytes_ + incoming_bytes > budget_bytes_) {
+    auto victim = textures_.end();
+    for (auto it = textures_.begin(); it != textures_.end(); ++it) {
+      if (active.count(it->first) != 0) continue;
+      if (victim == textures_.end() ||
+          it->second->last_used < victim->second->last_used) {
+        victim = it;
+      }
+    }
+    if (victim == textures_.end()) return false;  // 无可用淘汰项：拒绝新增。
+    resident_bytes_ -= std::min(resident_bytes_, victim->second->bytes);
+    textures_.erase(victim);
+  }
+  return true;
+}
+
+std::wstring WallpaperBackdrop::TextureKey(const WallpaperMonitor& monitor) const {
+  std::wstring key = monitor.key;
+  key += L"|sigma=" + std::to_wstring(static_cast<int>(kBlurSigma * 100.0f));
+  key += L"|scale=" + std::to_wstring(static_cast<int>(kBackdropScale * 100.0f));
+  key += L"|device=" +
+         std::to_wstring(device_ ? device_->generation() : device_generation_);
+  return key;
+}
+
+const WallpaperImage* WallpaperBackdrop::FindImage(const WallpaperMonitor& monitor) const {
+  std::wstring wallpaper = monitor.position == 5 ? std::wstring() : monitor.wallpaper;
+  if (monitor.position == 5) {
     for (const auto& candidate : monitors_) {
       if (!candidate.wallpaper.empty()) {
-        span_source = &candidate;
+        wallpaper = candidate.wallpaper;
         break;
       }
     }
   }
-  std::string error;
-  if (!BuildTexture(monitor, span_source, texture, &error)) {
-    status_ = "decode_failed";
-    last_error_ = error;
-    LogWarn("wallpaper.build_failed", {{"error", error}});
-    return false;
+  for (const auto& image : source_.images) {
+    if (image && image->path == wallpaper) return image.get();
   }
-  texture->rect = monitor.rect;
-  texture->key = monitor.key;
-  status_ = "active";
-  return true;
+  return nullptr;
 }
 
-bool WallpaperBackdrop::EncodePng(const std::vector<uint8_t>& pixels, UINT width, UINT height,
-                                  UINT pitch, const std::filesystem::path& path,
-                                  std::string* error) {
-  if (!device_ || !device_->wic_factory()) {
-    if (error) *error = "WIC factory is unavailable";
-    return false;
-  }
-  std::string directory_error;
-  if (!path::EnsureDirectory(path.parent_path(), &directory_error)) {
-    if (error) *error = directory_error;
-    return false;
-  }
-  ComPtr<IWICImagingFactory> wic = device_->wic_factory();
-  ComPtr<IWICBitmap> bitmap;
-  HRESULT hr = wic->CreateBitmapFromMemory(width, height, GUID_WICPixelFormat32bppPBGRA, pitch,
-                                           static_cast<UINT>(pixels.size()),
-                                           const_cast<BYTE*>(pixels.data()), &bitmap);
-  if (FAILED(hr)) {
-    if (error) *error = "WIC memory bitmap failed: " + HresultText(static_cast<long>(hr));
-    return false;
-  }
-  ComPtr<IWICStream> stream;
-  hr = wic->CreateStream(&stream);
-  if (FAILED(hr)) {
-    if (error) *error = "WIC stream failed";
-    return false;
-  }
-  hr = stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE);
-  if (FAILED(hr)) {
-    if (error) *error = "cannot open wallpaper cache";
-    return false;
-  }
-  ComPtr<IWICBitmapEncoder> encoder;
-  hr = wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder);
-  if (FAILED(hr)) {
-    if (error) *error = "PNG encoder failed";
-    return false;
-  }
-  hr = encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache);
-  if (FAILED(hr)) {
-    if (error) *error = "PNG encoder init failed";
-    return false;
-  }
-  ComPtr<IWICBitmapFrameEncode> frame;
-  hr = encoder->CreateNewFrame(&frame, nullptr);
-  if (FAILED(hr) || !frame) {
-    if (error) *error = "PNG frame failed";
-    return false;
-  }
-  hr = frame->Initialize(nullptr);
-  if (FAILED(hr) || FAILED(frame->SetSize(width, height)) ||
-      FAILED(frame->WriteSource(bitmap.Get(), nullptr)) || FAILED(frame->Commit()) ||
-      FAILED(encoder->Commit())) {
-    if (error) *error = "PNG write failed";
-    return false;
-  }
-  return true;
-}
-
-bool WallpaperBackdrop::BuildTexture(const MonitorDesc& monitor,
-                                     const MonitorDesc* span_source,
-                                     MonitorTexture* texture, std::string* error) {
-  if (!device_ || !texture) return false;
-  const std::wstring wallpaper =
-      (monitor.position == 5 && span_source && !span_source->wallpaper.empty())
-          ? span_source->wallpaper
-          : monitor.wallpaper;
-  if (wallpaper.empty()) {
-    if (error) *error = "monitor has no wallpaper";
+bool WallpaperBackdrop::BuildTexture(const WallpaperMonitor& monitor,
+                                     const WallpaperImage& image,
+                                     BackdropEntry* entry, std::string* error) {
+  if (!device_ || !entry) return false;
+  if (image.bgra.empty() || image.width == 0 || image.height == 0) {
+    if (error) *error = "wallpaper image is empty";
     return false;
   }
   ComPtr<ID2D1DeviceContext> build;
@@ -409,18 +357,19 @@ bool WallpaperBackdrop::BuildTexture(const MonitorDesc& monitor,
     return false;
   }
   compose->SetDpi(static_cast<float>(dpi), static_cast<float>(dpi));
+  const D2D1_BITMAP_PROPERTIES bitmap_properties = D2D1::BitmapProperties(format, 96.0f, 96.0f);
   ComPtr<ID2D1Bitmap> wallpaper_bitmap;
-  SIZE image_px{};
-  if (!DecodeWallpaper(*device_, compose.Get(), wallpaper, &wallpaper_bitmap, &image_px,
-                       error)) {
+  hr = compose->CreateBitmap(D2D1::SizeU(image.width, image.height), image.bgra.data(),
+                             image.pitch, bitmap_properties, &wallpaper_bitmap);
+  if (FAILED(hr) || !wallpaper_bitmap) {
+    if (error) *error = "wallpaper bitmap upload failed: " + HresultText(static_cast<long>(hr));
     return false;
   }
   compose->BeginDraw();
   compose->Clear(FromColorRef(monitor.background));
   compose->SetTransform(D2D1::Matrix3x2F::Identity());
-  const D2D1_RECT_F monitor_dip = D2D1::RectF(0, 0, dip_width, dip_height);
-  const float image_w = static_cast<float>(image_px.cx);
-  const float image_h = static_cast<float>(image_px.cy);
+  const float image_w = static_cast<float>(image.width);
+  const float image_h = static_cast<float>(image.height);
   auto draw_at = [&](float left_px, float top_px, float width_value, float height_value) {
     RECT px{static_cast<LONG>(std::lround(left_px)), static_cast<LONG>(std::lround(top_px)),
             static_cast<LONG>(std::lround(left_px + width_value)),
@@ -481,7 +430,7 @@ bool WallpaperBackdrop::BuildTexture(const MonitorDesc& monitor,
     return false;
   }
   blur->SetInput(0, composed.Get());
-  blur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, 18.0f);
+  blur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, kBlurSigma * kBackdropScale);
   blur->SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_BORDER_MODE_HARD);
   const D2D1_BITMAP_PROPERTIES1 target_properties = D2D1::BitmapProperties1(
       D2D1_BITMAP_OPTIONS_TARGET, format, static_cast<float>(dpi),
@@ -490,7 +439,7 @@ bool WallpaperBackdrop::BuildTexture(const MonitorDesc& monitor,
   hr = build->CreateBitmap(
       D2D1::SizeU(static_cast<UINT32>(width_px), static_cast<UINT32>(height_px)), nullptr, 0,
       target_properties, &target);
-  if (FAILED(hr)) {
+  if (FAILED(hr) || !target) {
     if (error) *error = "blur target bitmap failed: " + HresultText(static_cast<long>(hr));
     return false;
   }
@@ -505,113 +454,294 @@ bool WallpaperBackdrop::BuildTexture(const MonitorDesc& monitor,
     if (error) *error = "blur EndDraw failed: " + HresultText(static_cast<long>(blur_end));
     return false;
   }
-  // 回读模糊位图并缓存为 PNG；场景绘制只解码这个缓存图像。
-  const D2D1_BITMAP_PROPERTIES1 cpu_properties = D2D1::BitmapProperties1(
-      D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, format,
-      static_cast<float>(dpi), static_cast<float>(dpi));
-  ComPtr<ID2D1Bitmap1> cpu;
+  // GPU 内部复制为可采样位图，保留给绘制直接引用；不做 CPU 回读和 PNG 往返。
+  const D2D1_BITMAP_PROPERTIES1 sample_properties = D2D1::BitmapProperties1(
+      D2D1_BITMAP_OPTIONS_NONE, format, static_cast<float>(dpi), static_cast<float>(dpi));
+  ComPtr<ID2D1Bitmap1> sampled;
   hr = build->CreateBitmap(
       D2D1::SizeU(static_cast<UINT32>(width_px), static_cast<UINT32>(height_px)), nullptr, 0,
-      cpu_properties, &cpu);
-  if (FAILED(hr) || !cpu) {
-    if (error) *error = "readback bitmap failed: " + HresultText(static_cast<long>(hr));
+      sample_properties, &sampled);
+  if (FAILED(hr) || !sampled) {
+    if (error) *error = "sample bitmap failed: " + HresultText(static_cast<long>(hr));
     return false;
   }
-  hr = cpu->CopyFromBitmap(nullptr, target.Get(), nullptr);
+  hr = sampled->CopyFromBitmap(nullptr, target.Get(), nullptr);
   if (FAILED(hr)) {
-    if (error) *error = "readback copy failed: " + HresultText(static_cast<long>(hr));
+    if (error) *error = "GPU copy failed: " + HresultText(static_cast<long>(hr));
     return false;
   }
-  D2D1_MAPPED_RECT mapped{};
-  hr = cpu->Map(D2D1_MAP_OPTIONS_READ, &mapped);
-  if (FAILED(hr)) {
-    if (error) *error = "readback map failed: " + HresultText(static_cast<long>(hr));
-    return false;
-  }
-  const UINT pitch = mapped.pitch;
-  std::vector<uint8_t> pixels(static_cast<size_t>(pitch) * height_px);
-  std::memcpy(pixels.data(), mapped.bits, pixels.size());
-  cpu->Unmap();
-  const size_t hash = std::hash<std::wstring>{}(monitor.key);
-  char name[64] = {};
-  std::snprintf(name, sizeof(name), "%016llx.png",
-                static_cast<unsigned long long>(hash));
-  const std::string relative = std::string("wallpaper/") + name;
-  const std::filesystem::path path = assets_root_ / L"wallpaper" / name;
-  if (!EncodePng(pixels, static_cast<UINT>(width_px), static_cast<UINT>(height_px), pitch,
-                 path, error)) {
-    return false;
-  }
-  // 缓存上限：只保留最近八张监视器背景，避免壁纸切换持续占用磁盘。
-  {
-    std::error_code ec;
-    std::vector<std::filesystem::path> cached;
-    for (const auto& entry : std::filesystem::directory_iterator(path.parent_path(), ec)) {
-      if (entry.is_regular_file(ec) && entry.path().extension() == L".png") {
-        cached.push_back(entry.path());
-      }
-    }
-    std::sort(cached.begin(), cached.end(), [](const auto& a, const auto& b) {
-      std::error_code left_error;
-      std::error_code right_error;
-      return std::filesystem::last_write_time(a, left_error) <
-             std::filesystem::last_write_time(b, right_error);
-    });
-    while (cached.size() > 8) {
-      if (cached.front() != path) std::filesystem::remove(cached.front(), ec);
-      cached.erase(cached.begin());
-    }
-  }
-  texture->image = relative;
-  texture->key = monitor.key;
+  entry->bitmap = sampled;
   LogInfo("wallpaper.texture",
           {{"width", std::to_string(width_px)},
            {"height", std::to_string(height_px)},
            {"dpi", std::to_string(dpi)},
            {"position", std::to_string(monitor.position)},
-           {"path", relative}});
+           {"source_width", std::to_string(image.width)},
+           {"source_height", std::to_string(image.height)},
+           {"key_bytes", std::to_string(entry->bytes)}});
   return true;
 }
 
-bool WallpaperBackdrop::GetSlices(const RECT& window_px, float dpi,
-                                  std::vector<Slice>* slices) {
-  if (!slices) return false;
-  slices->clear();
-  if (!initialized_ || !device_) return false;
-  RefreshIfDue();
-  if (monitors_.empty()) {
-    if (status_ != "no_wallpaper" && status_ != "decode_failed") status_ = "no_wallpaper";
+bool WallpaperBackdrop::Draw(ID2D1RenderTarget* target, const RECT& window_px, float dpi,
+                             std::string* error) const {
+  if (!target) {
+    if (error) *error = "no render target";
     return false;
   }
+  if (!initialized_ || !source_applied_ || textures_.empty()) return false;
   const float scale = 96.0f / std::max(1.0f, dpi);
+  bool drawn = false;
   for (const auto& monitor : monitors_) {
     RECT intersection{};
     if (!IntersectRect(&intersection, &window_px, &monitor.rect)) continue;
-    MonitorTexture* texture = nullptr;
-    for (auto& candidate : textures_) {
-      if (candidate.rect.left == monitor.rect.left &&
-          candidate.rect.top == monitor.rect.top &&
-          candidate.rect.right == monitor.rect.right &&
-          candidate.rect.bottom == monitor.rect.bottom) {
-        texture = &candidate;
-        break;
+    const auto it = textures_.find(TextureKey(monitor));
+    if (it == textures_.end() || !it->second->bitmap) continue;
+    const D2D1_RECT_F destination = D2D1::RectF(
+        (monitor.rect.left - window_px.left) * scale,
+        (monitor.rect.top - window_px.top) * scale,
+        (monitor.rect.right - window_px.left) * scale,
+        (monitor.rect.bottom - window_px.top) * scale);
+    target->DrawBitmap(it->second->bitmap.Get(), destination, 1.0f,
+                       D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    drawn = true;
+  }
+  return drawn;
+}
+
+bool WallpaperBackdrop::EnsureGlassMap(ID2D1DeviceContext* context, UINT width, UINT height,
+                                       float radius_px, float max_shift_px) const {
+  if (!context || width == 0 || height == 0) return false;
+  const uint64_t generation = device_ ? device_->generation() : 0;
+  if (glass_map_ && glass_map_width_ == width && glass_map_height_ == height &&
+      std::fabs(glass_map_radius_ - radius_px) < 0.5f &&
+      std::fabs(glass_map_shift_ - max_shift_px) < 0.25f &&
+      glass_map_generation_ == generation) {
+    return true;
+  }
+  width = std::min<UINT>(width, 2048);
+  height = std::min<UINT>(height, 2048);
+  const float radius =
+      std::clamp(radius_px, 0.0f, std::min(static_cast<float>(width), static_cast<float>(height)) *
+                                          0.5f);
+  const float half_w = width * 0.5f;
+  const float half_h = height * 0.5f;
+  const float max_shift = std::max(0.5f, max_shift_px);
+  const float band = std::max(2.0f, radius * 0.55f);
+  std::vector<uint8_t> pixels(static_cast<size_t>(width) * height * 4, 0);
+  const auto distance = [&](float x, float y) {
+    const float qx = std::fabs(x - half_w) - (half_w - radius);
+    const float qy = std::fabs(y - half_h) - (half_h - radius);
+    const float outside = std::sqrt(std::max(qx, 0.0f) * std::max(qx, 0.0f) +
+                                    std::max(qy, 0.0f) * std::max(qy, 0.0f));
+    return outside + std::min(std::max(qx, qy), 0.0f) - radius;
+  };
+  for (UINT y = 0; y < height; ++y) {
+    for (UINT x = 0; x < width; ++x) {
+      const float px = x + 0.5f;
+      const float py = y + 0.5f;
+      const float d = distance(px, py);
+      float nx = distance(px + 1.0f, py) - distance(px - 1.0f, py);
+      float ny = distance(px, py + 1.0f) - distance(px, py - 1.0f);
+      const float length = std::sqrt(nx * nx + ny * ny);
+      if (length > 1e-5f) {
+        nx /= length;
+        ny /= length;
+      } else {
+        nx = 0;
+        ny = 0;
+      }
+      const float edge = std::clamp(1.0f + d / band, 0.0f, 1.0f);
+      const float strength = edge * edge;
+      const float shift_x = -nx * strength * max_shift;
+      const float shift_y = -ny * strength * max_shift;
+      const size_t index = (static_cast<size_t>(y) * width + x) * 4;
+      pixels[index + 0] = static_cast<uint8_t>(
+          std::clamp(128.0f + shift_x / (2.0f * max_shift) * 255.0f, 0.0f, 255.0f));
+      pixels[index + 1] = static_cast<uint8_t>(
+          std::clamp(128.0f + shift_y / (2.0f * max_shift) * 255.0f, 0.0f, 255.0f));
+      pixels[index + 2] = 128;
+      pixels[index + 3] = 255;
+    }
+  }
+  const D2D1_BITMAP_PROPERTIES1 properties = D2D1::BitmapProperties1(
+      D2D1_BITMAP_OPTIONS_NONE,
+      D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96.0f, 96.0f);
+  Microsoft::WRL::ComPtr<ID2D1Bitmap1> map;
+  if (FAILED(context->CreateBitmap(D2D1::SizeU(width, height), pixels.data(),
+                                   static_cast<UINT32>(width * 4), properties, &map)) ||
+      !map) {
+    return false;
+  }
+  glass_map_ = map;
+  glass_map_width_ = width;
+  glass_map_height_ = height;
+  glass_map_radius_ = radius_px;
+  glass_map_shift_ = max_shift_px;
+  glass_map_generation_ = generation;
+  return true;
+}
+
+bool WallpaperBackdrop::DrawGlass(ID2D1RenderTarget* target, const RECT& window_px, float dpi,
+                                  float card_width_dip, float card_height_dip,
+                                  float radius_dip, const GlassParams& params,
+                                  std::string* error) const {
+  glass_supported_ = false;
+  if (!target || !device_ || !initialized_ || !source_applied_ || textures_.empty()) {
+    if (error) *error = "wallpaper glass inputs unavailable";
+    return false;
+  }
+  Microsoft::WRL::ComPtr<ID2D1DeviceContext> target_context;
+  if (FAILED(target->QueryInterface(IID_PPV_ARGS(&target_context))) || !target_context) {
+    if (error) *error = "render target is not a D2D device context";
+    return false;
+  }
+  const float scale = 96.0f / std::max(1.0f, dpi);
+  (void)scale;
+  for (const auto& monitor : monitors_) {
+    RECT intersection{};
+    if (!IntersectRect(&intersection, &window_px, &monitor.rect)) continue;
+    const auto it = textures_.find(TextureKey(monitor));
+    if (it == textures_.end() || !it->second->bitmap) continue;
+    Microsoft::WRL::ComPtr<ID2D1Bitmap> source_bitmap = it->second->bitmap;
+    const D2D1_SIZE_U source_size = source_bitmap->GetPixelSize();
+    const float monitor_scale = static_cast<float>(monitor.dpi) / 96.0f;
+    const int card_px_w = std::min<int>(source_size.width,
+                                        std::max(1, static_cast<int>(std::lround(
+                                                        card_width_dip * monitor_scale))));
+    const int card_px_h = std::min<int>(source_size.height,
+                                        std::max(1, static_cast<int>(std::lround(
+                                                        card_height_dip * monitor_scale))));
+    if (glass_context_) {
+      const uint64_t current = device_ ? device_->generation() : 0;
+      if (glass_context_.Get() && glass_map_generation_ != current) {
+        // 设备代次变化后旧上下文与位图不可再用。
       }
     }
-    if (!texture) {
-      textures_.emplace_back();
-      texture = &textures_.back();
-      texture->rect = monitor.rect;
+    if (!glass_context_) {
+      if (FAILED(device_->d2d_device()->CreateDeviceContext(
+              D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &glass_context_)) ||
+          !glass_context_) {
+        if (error) *error = "cannot create glass device context";
+        return false;
+      }
     }
-    if (!EnsureTexture(monitor, texture)) continue;
-    Slice slice;
-    slice.image = texture->image;
-    slice.x = (monitor.rect.left - window_px.left) * scale;
-    slice.y = (monitor.rect.top - window_px.top) * scale;
-    slice.width = (monitor.rect.right - monitor.rect.left) * scale;
-    slice.height = (monitor.rect.bottom - monitor.rect.top) * scale;
-    slices->push_back(std::move(slice));
+    ID2D1DeviceContext* context = glass_context_.Get();
+    const float max_shift_px =
+        std::max(1.0f, params.refraction + params.dispersion);
+    if (!EnsureGlassMap(context, static_cast<UINT>(card_px_w), static_cast<UINT>(card_px_h),
+                        radius_dip * monitor_scale, max_shift_px)) {
+      if (error) *error = "cannot build glass displacement map";
+      return false;
+    }
+    const D2D1_BITMAP_PROPERTIES1 bitmap_properties = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_NONE,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+        static_cast<float>(monitor.dpi), static_cast<float>(monitor.dpi));
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1> card;
+    if (FAILED(context->CreateBitmap(D2D1::SizeU(static_cast<UINT32>(card_px_w),
+                                                 static_cast<UINT32>(card_px_h)),
+                                     nullptr, 0, bitmap_properties, &card)) ||
+        !card) {
+      if (error) *error = "cannot create glass card bitmap";
+      return false;
+    }
+    const LONG left = std::clamp<LONG>(window_px.left - monitor.rect.left, 0,
+                                       std::max<LONG>(0, static_cast<LONG>(source_size.width) - 1));
+    const LONG top = std::clamp<LONG>(window_px.top - monitor.rect.top, 0,
+                                      std::max<LONG>(0, static_cast<LONG>(source_size.height) - 1));
+    D2D1_RECT_U source_rect = D2D1::RectU(
+        static_cast<UINT32>(left), static_cast<UINT32>(top),
+        static_cast<UINT32>(std::min<LONG>(left + card_px_w, source_size.width)),
+        static_cast<UINT32>(std::min<LONG>(top + card_px_h, source_size.height)));
+    if (source_rect.right <= source_rect.left || source_rect.bottom <= source_rect.top ||
+        FAILED(card->CopyFromBitmap(nullptr, source_bitmap.Get(), &source_rect))) {
+      if (error) *error = "cannot copy glass wallpaper region";
+      return false;
+    }
+    Microsoft::WRL::ComPtr<ID2D1Effect> blur;
+    Microsoft::WRL::ComPtr<ID2D1Image> blurred_output;
+    ID2D1Image* base_input = card.Get();
+    if (params.blur > 0.1f) {
+      if (FAILED(context->CreateEffect(CLSID_D2D1GaussianBlur, &blur)) || !blur) {
+        if (error) *error = "cannot create glass blur effect";
+        return false;
+      }
+      blur->SetInput(0, card.Get());
+      blur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, params.blur);
+      blur->SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_BORDER_MODE_HARD);
+      blur->GetOutput(&blurred_output);
+      if (!blurred_output) {
+        if (error) *error = "cannot get glass blur output";
+        return false;
+      }
+      base_input = blurred_output.Get();
+    }
+    const D2D1_BITMAP_PROPERTIES1 target_properties = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_TARGET,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+        static_cast<float>(monitor.dpi), static_cast<float>(monitor.dpi));
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1> combined;
+    if (FAILED(context->CreateBitmap(D2D1::SizeU(static_cast<UINT32>(card_px_w),
+                                                 static_cast<UINT32>(card_px_h)),
+                                     nullptr, 0, target_properties, &combined)) ||
+        !combined) {
+      if (error) *error = "cannot create glass compose target";
+      return false;
+    }
+    context->SetTarget(combined.Get());
+    context->SetDpi(static_cast<float>(monitor.dpi), static_cast<float>(monitor.dpi));
+    context->BeginDraw();
+    context->Clear(D2D1::ColorF(0, 0, 0, 0));
+    context->SetTransform(D2D1::Matrix3x2F::Identity());
+    const float base_shift = params.refraction;
+    const float dispersion = params.dispersion;
+    const float scales[3] = {base_shift + dispersion, base_shift,
+                             std::max(0.0f, base_shift - dispersion)};
+    bool draw_ok = true;
+    for (int channel = 0; channel < 3 && draw_ok; ++channel) {
+      Microsoft::WRL::ComPtr<ID2D1Effect> displacement;
+      if (FAILED(context->CreateEffect(CLSID_D2D1DisplacementMap, &displacement)) ||
+          !displacement) {
+        draw_ok = false;
+        break;
+      }
+      displacement->SetInput(0, base_input);
+      displacement->SetInput(1, glass_map_.Get());
+      displacement->SetValue(D2D1_DISPLACEMENTMAP_PROP_SCALE, scales[channel]);      displacement->SetValue(D2D1_DISPLACEMENTMAP_PROP_X_CHANNEL_SELECT,
+                             D2D1_CHANNEL_SELECTOR_R);
+      displacement->SetValue(D2D1_DISPLACEMENTMAP_PROP_Y_CHANNEL_SELECT,
+                             D2D1_CHANNEL_SELECTOR_G);
+      Microsoft::WRL::ComPtr<ID2D1Effect> matrix;
+      if (FAILED(context->CreateEffect(CLSID_D2D1ColorMatrix, &matrix)) || !matrix) {
+        draw_ok = false;
+        break;
+      }
+      D2D1_MATRIX_5X4_F color = {};
+      color._11 = channel == 0 ? 1.0f : 0.0f;
+      color._22 = channel == 1 ? 1.0f : 0.0f;
+      color._33 = channel == 2 ? 1.0f : 0.0f;
+      color._44 = 1.0f / 3.0f;
+      matrix->SetValue(D2D1_COLORMATRIX_PROP_COLOR_MATRIX, color);
+      matrix->SetInputEffect(0, displacement.Get());
+      context->DrawImage(matrix.Get(), D2D1_INTERPOLATION_MODE_LINEAR,
+                         D2D1_COMPOSITE_MODE_PLUS);
+    }
+    const HRESULT end = context->EndDraw();
+    context->SetTarget(nullptr);
+    if (draw_ok && SUCCEEDED(end)) {
+      const D2D1_RECT_F destination = D2D1::RectF(0, 0,
+                                                  static_cast<float>(card_px_w) / monitor_scale,
+                                                  static_cast<float>(card_px_h) / monitor_scale);
+      target->DrawBitmap(combined.Get(), destination, 1.0f,
+                         D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+      glass_supported_ = true;
+      return true;
+    }
+    if (error && FAILED(end)) {
+      *error = "glass compose EndDraw failed";
+    }
   }
-  return !slices->empty();
+  return false;
 }
 
 }  // namespace dw::gfx

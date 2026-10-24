@@ -48,6 +48,67 @@ second/minute boundary. Data widgets are marked dirty only when a new snapshot
 arrives. `Present`/`DComp Commit` happen only for a frame that was actually
 drawn.
 
+`runtime::Evaluate` separates render, poll and deadline state. Hidden,
+minimized, session-locked or offline-monitor windows stop continuous drawing;
+countdown and pomodoro deadlines are evaluated from absolute UTC times by the
+host's independent one-second timer. A missed countdown notification older than
+five minutes only updates the fired marker, and a resumed pomodoro ends the
+current phase once rather than replaying rounds.
+
+## Image assets
+
+`gfx::ImageAssetService` owns a single background decode thread and an
+owner-held `ImageAsset` CPU snapshot. The editor requests an asset when a node
+path/epoch changes; the 50 ms UI timer polls state. `Canvas::DrawBitmap` only
+draws an already-uploaded `ID2D1Bitmap`; `AcquireBitmap` uploads from CPU on the
+target-owning thread and caches per target. Missing files and decode failures
+carry a two-second retry TTL and never trigger file I/O from paint.
+
+## Data activity
+
+`data::Service` tracks owner leases. Zero owners parks the sampling thread on a
+condition variable; resuming calls `Sampler::ResetDeltas` so the first CPU/network
+sample is unavailable rather than a fabricated rate. App acquires a lease for
+visible data/plugin widgets and releases on hide, owner removal, and session
+lock. Deadlines remain on the independent absolute-time timer.
+
+## Secondary panels
+
+`runtime::PanelService` owns one instance per `(ownerInstanceId, panelKey)` with
+a 250 ms reopen cooldown. `ui::SecondaryPanelWindow` reuses the native window
+shell; Esc, deactivation and the close button all call one close path, and a
+modal input suspends deactivation-close. `app::TodoPanel` reads the single
+`ContentStore` and commits task changes through it; no second task store exists.
+
+## Weather
+
+`data::WeatherProvider` performs WinHTTP HTTPS requests on a worker thread with
+an 8 s timeout and a 512 KiB response cap. Requests are shared by normalized
+(latitude, longitude, unit) key with a single-flight queue, 10-minute TTL and an
+8-entry cache. Failures keep the previous snapshot and mark it stale with the old
+timestamp. The card and detail panel consume immutable snapshots; the listener
+only posts a merged UI notification, and the panel refreshes the key on demand.
+
+## Wallpaper pipeline
+
+`WallpaperSourceWorker` queries `IDesktopWallpaper` and decodes wallpapers with
+WIC on a dedicated MTA thread. Decoding is clamped to 2048 px / 4 MP with the
+WIC scaler, so a 4K or larger wallpaper is downsampled before upload. Requests
+coalesce to the newest id and a single result slot is published back.
+
+The UI thread calls `WallpaperBackdrop::Prepare` from the desktop timer (and a
+short 200 ms timer until the first result settles). Prepare uploads the CPU
+bitmap on the device-owning thread, composes it per monitor using the existing
+FILL/FIT/STRETCH/TILE/SPAN/CENTER rules, applies GaussianBlur, reads back and
+writes the PNG cache. `GetSlices` is read-only: it intersects the window with
+already-built monitor textures and never queries, decodes, blurs, waits, or
+writes files. `Invalidate`/device-generation changes request a rebuild; the
+textures belong to the current `RenderDevice` generation.
+
+The background worker is a bounded decode path, not a hard timeout: an
+external codec can still block one call, and shutdown waits for that call.
+
+
 ## Resize and device loss
 
 `CompositionSurface::Resize` sets the D2D target to null, releases the target

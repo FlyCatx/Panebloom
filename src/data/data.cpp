@@ -208,6 +208,18 @@ void Sampler::Close() {
   }
 }
 
+void Sampler::ResetDeltas() {
+  if (!impl_) return;
+  impl_->cpu_have_previous = false;
+  impl_->io_read.Reset();
+  impl_->io_write.Reset();
+  impl_->net_rx.Reset();
+  impl_->net_tx.Reset();
+  impl_->net_initialized = false;
+  impl_->previous_net_rx = 0;
+  impl_->previous_net_tx = 0;
+}
+
 void Sampler::SampleCpu(Snapshot* snapshot, int64_t now_ms) {
   Value value = MakeValue(false, 0, "%", now_ms, "unavailable");
   if (impl_->pdh_ready && impl_->query && impl_->cpu) {
@@ -376,16 +388,64 @@ bool Service::Start(SnapshotCallback callback, int interval_ms, std::string* err
   return true;
 }
 
+void Service::Acquire(const std::string& owner_id) {
+  if (owner_id.empty()) return;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!owners_.insert(owner_id).second) return;
+  }
+  wake_.notify_all();
+}
+
+void Service::Release(const std::string& owner_id) {
+  if (owner_id.empty()) return;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (owners_.erase(owner_id) == 0) return;
+  }
+  wake_.notify_all();
+}
+
+size_t Service::subscriber_count() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return owners_.size();
+}
+
+void Service::SetSampleForTesting(std::function<Snapshot()> provider) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  sample_for_testing_ = std::move(provider);
+}
+
 void Service::Run() {
   Sampler sampler;
   std::string error;
-  sampler.Initialize(&error);
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!sample_for_testing_) sampler.Initialize(&error);
+  }
+  bool need_reset = true;
   while (!stop_.load()) {
-    const auto snapshot = std::make_shared<Snapshot>(sampler.Sample(NowUnixMs()));
+    std::function<Snapshot()> provider;
+    {
+      std::unique_lock<std::mutex> lock(mutex_);
+      wake_.wait(lock, [this] { return stop_.load() || !owners_.empty(); });
+      if (stop_.load()) break;
+      provider = sample_for_testing_;
+      if (need_reset) {
+        need_reset = false;
+        if (!provider) sampler.ResetDeltas();
+      }
+    }
+    const auto snapshot = std::make_shared<Snapshot>(
+        provider ? provider() : sampler.Sample(NowUnixMs()));
+    sample_count_.fetch_add(1, std::memory_order_relaxed);
     if (callback_) callback_(snapshot);
     std::unique_lock<std::mutex> lock(mutex_);
-    wake_.wait_for(lock, std::chrono::milliseconds(interval_ms_),
-                   [this] { return stop_.load(); });
+    wake_.wait_for(lock, std::chrono::milliseconds(interval_ms_), [this] {
+      return stop_.load() || owners_.empty();
+    });
+    // 最后一个订阅者离开后停止采样；下一次订阅重新建立差分基线。
+    if (owners_.empty()) need_reset = true;
   }
   sampler.Close();
   running_.store(false);

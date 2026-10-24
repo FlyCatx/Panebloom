@@ -1,0 +1,365 @@
+// 功能：时间类内置组件（日期、模拟时钟、日程、秒表）的绘制、命中与状态转换。
+// 依赖：只读 UiContext；状态写入 widget->settings_json，由宿主提交配置事务。
+// 线程：构建在 UI 线程；不使用文件、网络或设备资源。
+
+#include "widget/widget_ui.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <ctime>
+
+#include "common/json.h"
+#include "cJSON.h"
+#include "common/strings.h"
+#include "calendar/calendar_model.h"
+#include "i18n/localization.h"
+
+namespace dw::widget {
+namespace {
+
+constexpr double kPi = 3.14159265358979323846;
+
+int64_t NowMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
+std::tm LocalNow(int64_t now_ms) {
+  const std::time_t seconds = static_cast<std::time_t>(now_ms / 1000);
+  std::tm local{};
+  localtime_s(&local, &seconds);
+  return local;
+}
+
+std::string TwoDigits(int value) {
+  char buffer[8] = {};
+  std::snprintf(buffer, sizeof(buffer), "%02d", value);
+  return buffer;
+}
+
+std::string DateIso(const std::tm& local) {
+  char buffer[16] = {};
+  std::snprintf(buffer, sizeof(buffer), "%04d-%02d-%02d", local.tm_year + 1900,
+                local.tm_mon + 1, local.tm_mday);
+  return buffer;
+}
+
+std::string ClockShort(const std::tm& local, bool seconds) {
+  return TwoDigits(local.tm_hour) + ":" + TwoDigits(local.tm_min) +
+         (seconds ? ":" + TwoDigits(local.tm_sec) : std::string());
+}
+
+std::string DurationText(int64_t milliseconds) {
+  if (milliseconds < 0) milliseconds = 0;
+  const int64_t total_seconds = milliseconds / 1000;
+  const int64_t hours = total_seconds / 3600;
+  const int64_t minutes = (total_seconds / 60) % 60;
+  const int64_t seconds = total_seconds % 60;
+  const int64_t centis = (milliseconds % 1000) / 10;
+  char buffer[32] = {};
+  if (hours > 0) {
+    std::snprintf(buffer, sizeof(buffer), "%lld:%02lld:%02lld", static_cast<long long>(hours),
+                  static_cast<long long>(minutes), static_cast<long long>(seconds));
+  } else {
+    std::snprintf(buffer, sizeof(buffer), "%02lld:%02lld.%02lld",
+                  static_cast<long long>(minutes), static_cast<long long>(seconds),
+                  static_cast<long long>(centis));
+  }
+  return buffer;
+}
+
+double AngleFor(double value, double units) { return value / units * 2.0 * kPi - kPi / 2.0; }
+
+// ---- 日期 ----
+BuildResult BuildDate(const UiContext& context) {
+  BuildResult result;
+  AddPanel(context, &result);
+  const std::tm local = LocalNow(context.now_ms);
+  const double padding = std::max(8.0, context.width * 0.06);
+  const int weekday = (local.tm_wday + 6) % 7;
+  if (context.columns == 1 && context.rows == 1) {
+    AddText(&result.scene, 0, context.height * 0.18, context.width, context.height * 0.5,
+            std::to_string(local.tm_mday), context.height * 0.42, 600, ThemeText(context),
+            "center");
+    AddText(&result.scene, 0, context.height * 0.62, context.width, context.height * 0.28,
+            i18n::WeekdayShort(weekday), context.height * 0.13, 400, ThemeMuted(context),
+            "center");
+  } else if (context.rows == 1) {
+    AddText(&result.scene, padding, 0, context.width * 0.36, context.height,
+            std::to_string(local.tm_mday), context.height * 0.44, 600, ThemeText(context),
+            "left");
+    AddText(&result.scene, context.width * 0.36, context.height * 0.2,
+            context.width - context.width * 0.36 - padding, context.height * 0.3,
+            i18n::WeekdayLong(weekday), context.height * 0.17, 600, ThemeText(context));
+    AddText(&result.scene, context.width * 0.36, context.height * 0.52,
+            context.width - context.width * 0.36 - padding, context.height * 0.26,
+            i18n::MonthTitle(local.tm_year + 1900, local.tm_mon + 1), context.height * 0.14,
+            400, ThemeMuted(context));
+  } else {
+    AddText(&result.scene, padding, padding, context.width - 2 * padding,
+            context.height * 0.24, i18n::MonthTitle(local.tm_year + 1900, local.tm_mon + 1),
+            context.height * 0.09, 400, ThemeMuted(context));
+    AddText(&result.scene, padding, context.height * 0.25, context.width - 2 * padding,
+            context.height * 0.42, std::to_string(local.tm_mday), context.height * 0.3, 600,
+            ThemeText(context), "center");
+    AddText(&result.scene, padding, context.height * 0.7, context.width - 2 * padding,
+            context.height * 0.16, i18n::WeekdayLong(weekday), context.height * 0.1, 600,
+            ThemeText(context), "center");
+  }
+  // 次日零点刷新。
+  result.next_update_ms =
+      std::max<int64_t>(60000, calendar::MillisecondsUntilNextLocalMidnight(context.now_ms));
+  return result;
+}
+
+// ---- 模拟时钟 ----
+BuildResult BuildAnalogClock(const UiContext& context) {
+  BuildResult result;
+  AddPanel(context, &result);
+  const std::tm local = LocalNow(context.now_ms);
+  const double cx = context.width / 2.0;
+  const double cy = context.height / 2.0;
+  const double radius = std::max(10.0, std::min(context.width, context.height) / 2.0 -
+                                            std::min(context.width, context.height) * 0.06);
+  const double scale = std::min(1.0, radius / 90.0);
+  const scene::Color face = RGBA(0xFFFFFF12);
+  AddCircle(&result.scene, cx, cy, radius, face);
+  if (context.columns >= 2 && context.rows >= 2) {
+    for (int i = 0; i < 12; ++i) {
+      const double angle = i * kPi / 6.0;
+      const double outer = radius * 0.94;
+      const double inner = radius * (i % 3 == 0 ? 0.8 : 0.86);
+      AddLine(&result.scene, cx + std::cos(angle) * inner, cy + std::sin(angle) * inner,
+              cx + std::cos(angle) * outer, cy + std::sin(angle) * outer,
+              (i % 3 == 0 ? 2.2 : 1.2) * scale, Mix(ThemeMuted(context), RGBA(0xFFFFFF00), 0.45));
+    }
+  }
+  const double hour = local.tm_hour % 12 + local.tm_min / 60.0;
+  const double minute = local.tm_min + local.tm_sec / 60.0;
+  const double second = local.tm_sec;
+  const auto hand = [&](double angle, double length, double width, const scene::Color& color) {
+    AddLine(&result.scene, cx, cy, cx + std::cos(angle) * length, cy + std::sin(angle) * length,
+            width, color);
+  };
+  hand(AngleFor(hour, 12.0), radius * 0.5, 3.4 * scale, ThemeText(context));
+  hand(AngleFor(minute, 60.0), radius * 0.7, 2.4 * scale, ThemeText(context));
+  hand(AngleFor(second, 60.0), radius * 0.78, 1.2 * scale, ThemeAccent(context));
+  AddCircle(&result.scene, cx, cy, std::max(2.0, 3.0 * scale), ThemeAccent(context));
+  if (context.columns >= 4 && context.rows >= 4) {
+    AddText(&result.scene, cx - 40, cy + radius * 0.35, 80, 20,
+            ClockShort(local, false), 12 * std::max(1.0, scale * 1.2), 400,
+            ThemeMuted(context), "center");
+  }
+  result.next_update_ms = 250;
+  return result;
+}
+
+// ---- 日程 ----
+struct Event {
+  std::string date;
+  std::string start;
+  std::string end;
+  std::string title;
+};
+
+BuildResult BuildSchedule(const UiContext& context) {
+  BuildResult result;
+  AddPanel(context, &result);
+  const std::tm local = LocalNow(context.now_ms);
+  const std::string today = DateIso(local);
+  std::vector<Event> events;
+  const cJSON* root = nullptr;
+  json::Document document;
+  std::string error;
+  if (json::Document::Parse(context.widget->settings_json, json::Limits{}, &document, &error)) {
+    root = document.root();
+  }
+  const cJSON* array = root ? cJSON_GetObjectItemCaseSensitive(root, "events") : nullptr;
+  if (array && cJSON_IsArray(array)) {
+    const int count = std::min(cJSON_GetArraySize(array), 64);
+    for (int i = 0; i < count; ++i) {
+      const cJSON* item = cJSON_GetArrayItem(array, i);
+      const cJSON* date = item ? cJSON_GetObjectItemCaseSensitive(item, "date") : nullptr;
+      const cJSON* start = item ? cJSON_GetObjectItemCaseSensitive(item, "start") : nullptr;
+      const cJSON* end = item ? cJSON_GetObjectItemCaseSensitive(item, "end") : nullptr;
+      const cJSON* title = item ? cJSON_GetObjectItemCaseSensitive(item, "title") : nullptr;
+      if (!cJSON_IsString(date) || !cJSON_IsString(title)) continue;
+      if (!date->valuestring || std::string(date->valuestring) != today) continue;
+      Event event;
+      event.date = date->valuestring;
+      event.start = cJSON_IsString(start) && start->valuestring ? start->valuestring : "";
+      event.end = cJSON_IsString(end) && end->valuestring ? end->valuestring : "";
+      event.title = title->valuestring ? title->valuestring : "";
+      events.push_back(std::move(event));
+    }
+  }
+  std::sort(events.begin(), events.end(),
+            [](const Event& a, const Event& b) { return a.start < b.start; });
+  const double padding = 10.0;
+  const double header = AddHeader(context, &result, i18n::T(i18n::S::kTypeSchedule),
+                                  today.substr(5));
+  if (events.empty()) {
+    AddText(&result.scene, padding, header, context.width - 2 * padding,
+            context.height - header - padding, i18n::T(i18n::S::kScheduleEmpty),
+            12, 400, ThemeMuted(context), "center");
+    AddHit(&result, 0, 0, context.width, context.height, "schedule.manage",
+           i18n::T(i18n::S::kTypeSchedule));
+    return result;
+  }
+  const double row_height = std::max(20.0, (context.height - header - padding) /
+                                              std::min<double>(static_cast<double>(events.size()),
+                                                               6.0));
+  const int visible = std::min<int>(static_cast<int>(events.size()),
+                                    std::max(1, static_cast<int>((context.height - header - padding) /
+                                                                 row_height)));
+  for (int i = 0; i < visible; ++i) {
+    const Event& event = events[static_cast<size_t>(i)];
+    const double y = header + i * row_height;
+    AddText(&result.scene, padding, y, 48, row_height, event.start, 10.5, 600,
+            ThemeAccent(context), "left", false);
+    AddText(&result.scene, padding + 50, y, context.width - padding * 2 - 50, row_height,
+            event.title, 11.5, 400, ThemeText(context), "left", false);
+    AddLine(&result.scene, padding, y + row_height - 1, context.width - padding,
+            y + row_height - 1, 0.6, RGBA(0xFFFFFF18));
+  }
+  AddHit(&result, 0, 0, context.width, context.height, "schedule.manage",
+         i18n::T(i18n::S::kTypeSchedule));
+  result.next_update_ms = 60000;
+  return result;
+}
+
+// ---- 秒表 ----
+struct StopwatchState {
+  bool running = false;
+  int64_t elapsed = 0;
+  int64_t started = 0;
+};
+
+StopwatchState ReadStopwatch(const Settings& settings, int64_t now) {
+  StopwatchState state;
+  state.running = settings.GetBool("running", false);
+  state.elapsed = static_cast<int64_t>(settings.GetNumber("elapsed_ms", 0, 0, 864000000.0));
+  state.started = static_cast<int64_t>(settings.GetNumber("started_ms", 0, 0, 4102444800000.0));
+  if (state.running && state.started > 0 && now > state.started) {
+    state.elapsed += now - state.started;
+  }
+  return state;
+}
+
+BuildResult BuildStopwatch(const UiContext& context) {
+  BuildResult result;
+  AddPanel(context, &result);
+  const Settings settings(*context.widget);
+  const StopwatchState state = ReadStopwatch(settings, context.now_ms);
+  const double padding = 10.0;
+  const double text_height = context.rows == 1 ? context.height * 0.5 : context.height * 0.42;
+  AddText(&result.scene, padding, padding, context.width - 2 * padding, text_height,
+          DurationText(state.elapsed), std::min(context.width * 0.16, text_height * 0.62),
+          600, ThemeText(context), "center");
+  const double button_y = context.height - padding - 30;
+  const double button_width = (context.width - padding * 2 - 8) / 2.0;
+  const std::string toggle = state.running ? i18n::T(i18n::S::kAiStop)
+                                           : i18n::T(i18n::S::kStopwatchStart);
+  AddRoundRect(&result.scene, padding, button_y, button_width, 28, 8,
+               state.running ? RGBA(0xE0555518) : RGBA(0x3B82F630));
+  AddText(&result.scene, padding, button_y + 5, button_width, 20, toggle, 11, 600,
+          ThemeText(context), "center");
+  AddHit(&result, padding, button_y, button_width, 28,
+         state.running ? "stopwatch.pause" : "stopwatch.start", toggle);
+  AddRoundRect(&result.scene, padding + button_width + 8, button_y, button_width, 28, 8,
+               RGBA(0xFFFFFF14));
+  AddText(&result.scene, padding + button_width + 8, button_y + 5, button_width, 20,
+          i18n::T(i18n::S::kStopwatchReset), 11, 400, ThemeText(context), "center");
+  AddHit(&result, padding + button_width + 8, button_y, button_width, 28, "stopwatch.reset",
+         i18n::T(i18n::S::kStopwatchReset));
+  if (context.rows >= 2 && state.elapsed > 0) {
+    AddText(&result.scene, padding, text_height + 8, context.width - 2 * padding, 16,
+            i18n::T(i18n::S::kStopwatchHint), 10, 400, ThemeMuted(context), "center");
+  }
+  result.next_update_ms = state.running ? 100 : 0;
+  return result;
+}
+
+}  // namespace
+
+BuildResult BuildTimeWidgets(const UiContext& context) {
+  if (!context.widget) return BuildResult{};
+  switch (context.widget->type) {
+    case config::WidgetType::kDate: return BuildDate(context);
+    case config::WidgetType::kAnalogClock: return BuildAnalogClock(context);
+    case config::WidgetType::kSchedule: return BuildSchedule(context);
+    case config::WidgetType::kStopwatch: return BuildStopwatch(context);
+    default: return BuildResult{};
+  }
+}
+
+bool ApplyTimeAction(config::Widget* widget, const std::string& action, std::string* error) {
+  if (!widget) return false;
+  if (widget->type != config::WidgetType::kStopwatch) return false;
+  if (action != "stopwatch.start" && action != "stopwatch.pause" &&
+      action != "stopwatch.reset" && action != "stopwatch.lap") {
+    return false;
+  }
+  json::Document document;
+  std::string parse_error;
+  const std::string input = widget->settings_json.empty() ? "{}" : widget->settings_json;
+  if (!json::Document::Parse(input, json::Limits{}, &document, &parse_error) ||
+      !document.root() || !cJSON_IsObject(document.root())) {
+    if (error) *error = parse_error;
+    return false;
+  }
+  cJSON* root = document.root();
+  const int64_t now = NowMs();
+  const cJSON* running_item = cJSON_GetObjectItemCaseSensitive(root, "running");
+  bool running = running_item && cJSON_IsTrue(running_item);
+  double elapsed_number = 0;
+  if (const cJSON* item = cJSON_GetObjectItemCaseSensitive(root, "elapsed_ms");
+      item && cJSON_IsNumber(item)) {
+    elapsed_number = item->valuedouble;
+  }
+  double started_number = 0;
+  if (const cJSON* item = cJSON_GetObjectItemCaseSensitive(root, "started_ms");
+      item && cJSON_IsNumber(item)) {
+    started_number = item->valuedouble;
+  }
+  int64_t elapsed = static_cast<int64_t>(std::max(0.0, elapsed_number));
+  const int64_t started = static_cast<int64_t>(std::max(0.0, started_number));
+  if (running && started > 0 && now > started) elapsed += now - started;
+  if (action == "stopwatch.start") {
+    if (running) return false;
+    running = true;
+    started_number = static_cast<double>(now);
+  } else if (action == "stopwatch.pause") {
+    if (!running) return false;
+    running = false;
+    elapsed_number = static_cast<double>(elapsed);
+    started_number = 0;
+  } else if (action == "stopwatch.reset") {
+    running = false;
+    elapsed_number = 0;
+    started_number = 0;
+    cJSON_DeleteItemFromObjectCaseSensitive(root, "laps");
+  } else if (action == "stopwatch.lap") {
+    if (!running) return false;
+    cJSON* laps = cJSON_GetObjectItemCaseSensitive(root, "laps");
+    if (!laps || !cJSON_IsArray(laps)) {
+      cJSON_DeleteItemFromObjectCaseSensitive(root, "laps");
+      laps = cJSON_AddArrayToObject(root, "laps");
+    }
+    if (cJSON_GetArraySize(laps) >= 50) cJSON_DeleteItemFromArray(laps, 0);
+    cJSON_AddItemToArray(laps, cJSON_CreateNumber(static_cast<double>(elapsed)));
+  }
+  cJSON_DeleteItemFromObjectCaseSensitive(root, "running");
+  cJSON_AddBoolToObject(root, "running", running);
+  cJSON_DeleteItemFromObjectCaseSensitive(root, "elapsed_ms");
+  cJSON_AddNumberToObject(root, "elapsed_ms", elapsed_number);
+  cJSON_DeleteItemFromObjectCaseSensitive(root, "started_ms");
+  cJSON_AddNumberToObject(root, "started_ms", started_number);
+  widget->settings_json = json::PrintUnformatted(root);
+  return true;
+}
+
+}  // namespace dw::widget

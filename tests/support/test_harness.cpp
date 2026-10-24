@@ -78,7 +78,9 @@ int RunAll(int argc, wchar_t** argv) {
   int passed = 0;
   int failed = 0;
   std::string output;
-  std::string json = "{\"total\":0,\"passed\":0,\"failed\":0,\"tests\":[";
+  // 统计键只在末尾写入一次；旧实现同时在开头和结尾写 total/passed/failed，
+  // 产生重复键，读取方会得到不一致的计数。
+  std::string json = "{\"tests\":[";
   bool first_json = true;
   size_t total = 0;
   for (const Entry& entry : Entries()) {

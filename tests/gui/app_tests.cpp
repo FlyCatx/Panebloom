@@ -231,6 +231,96 @@ TEST_CASE(AppStartsRendersStaticWidgetOnceAndExits) {
   CHECK(log.find("app.shutdown.done") != std::string::npos);
 }
 
+TEST_CASE(AppUiSelfTestEditsLinksList) {
+  const std::filesystem::path work = WorkDir() / "app-ui-self-test";
+  std::error_code ec;
+  std::filesystem::remove_all(work, ec);
+  path::EnsureDirectory(work / L"config", nullptr);
+  WriteTheme(work / L"config");
+  WriteConfig(work / L"config", 1);
+  const std::filesystem::path diagnostics = work / L"diagnostics.json";
+  std::vector<std::wstring> arguments = AppArguments(work / L"config", work / L"data", diagnostics);
+  arguments.push_back(L"--ui-self-test");
+  Child child;
+  std::string error;
+  CHECK(Spawn(BinDir() / L"desktop_widget.exe", arguments, &child, &error));
+  const int exit_code = WaitChild(&child, 25000, &error);
+  CHECK_EQ(exit_code, 0);
+  const std::string log = ReadLog(work / L"data");
+  CHECK(log.find("\"event\":\"ui.self_test\"") != std::string::npos);
+  CHECK(log.find("\"ok\":\"true\"") != std::string::npos);
+}
+
+HWND FindAppHostWindow(DWORD process_id) {
+  HWND window = nullptr;
+  while ((window = FindWindowExW(HWND_MESSAGE, window, L"DesktopWidget.AppHost", nullptr))) {
+    DWORD owner = 0;
+    GetWindowThreadProcessId(window, &owner);
+    if (owner == process_id) return window;
+  }
+  return nullptr;
+}
+
+TEST_CASE(AppDisplayChangeReflowKeepsWindows) {
+  const std::filesystem::path work = WorkDir() / "app-display-change";
+  std::error_code ec;
+  std::filesystem::remove_all(work, ec);
+  path::EnsureDirectory(work / L"config", nullptr);
+  WriteTheme(work / L"config");
+  WriteConfig(work / L"config", 1);
+  const std::filesystem::path diagnostics = work / L"diagnostics.json";
+  std::vector<std::wstring> arguments = AppArguments(work / L"config", work / L"data", diagnostics);
+  arguments.push_back(L"--exit-after");
+  arguments.push_back(L"7000");
+  Child child;
+  std::string error;
+  CHECK(Spawn(BinDir() / L"desktop_widget.exe", arguments, &child, &error));
+  std::this_thread::sleep_for(std::chrono::milliseconds(2200));
+  HWND host = FindAppHostWindow(child.info.dwProcessId);
+  CHECK(host != nullptr);
+  if (host) {
+    SendMessageW(host, WM_DISPLAYCHANGE, 0, 0);
+    PostMessageW(host, WM_SETTINGCHANGE, SPI_SETWORKAREA, 0);
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+  CHECK(IsWindow(host) != FALSE);
+  const int exit_code = WaitChild(&child, 15000, &error);
+  CHECK_EQ(exit_code, 0);
+  CHECK_EQ(DiagnosticsWindowCount(diagnostics), 1);
+  const std::string log = ReadLog(work / L"data");
+  CHECK(log.find("app.shutdown.done") != std::string::npos);
+}
+
+TEST_CASE(AppSessionLockAndUnlockPauseRendering) {
+  const std::filesystem::path work = WorkDir() / "app-session-lock";
+  std::error_code ec;
+  std::filesystem::remove_all(work, ec);
+  path::EnsureDirectory(work / L"config", nullptr);
+  WriteTheme(work / L"config");
+  WriteConfig(work / L"config", 1);
+  const std::filesystem::path diagnostics = work / L"diagnostics.json";
+  std::vector<std::wstring> arguments = AppArguments(work / L"config", work / L"data", diagnostics);
+  arguments.push_back(L"--exit-after");
+  arguments.push_back(L"7000");
+  Child child;
+  std::string error;
+  CHECK(Spawn(BinDir() / L"desktop_widget.exe", arguments, &child, &error));
+  std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+  HWND host = FindAppHostWindow(child.info.dwProcessId);
+  CHECK(host != nullptr);
+  if (host) {
+    SendMessageW(host, WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK, 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    SendMessageW(host, WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK, 0);
+  }
+  const int exit_code = WaitChild(&child, 15000, &error);
+  CHECK_EQ(exit_code, 0);
+  const std::string log = ReadLog(work / L"data");
+  CHECK(log.find("app.session.locked") != std::string::npos);
+  CHECK(log.find("app.session.unlocked") != std::string::npos);
+  CHECK(log.find("app.shutdown.done") != std::string::npos);
+}
+
 TEST_CASE(AppReloadsValidConfigAndRejectsInvalidCandidate) {
   const std::filesystem::path work = WorkDir() / "app-reload";
   std::error_code ec;
@@ -374,8 +464,11 @@ TEST_CASE(AppCapturesManagementAndEditorShellSamples) {
   for (const auto& entry : std::filesystem::directory_iterator(shots, ec)) {
     if (entry.is_regular_file() && entry.path().extension() == L".png") ++png_count;
   }
-  CHECK_EQ(png_count, 58);
+  CHECK_EQ(png_count, 70);
   CHECK(path::PathExists(shots / L"manager-dark-zh-p0.png"));
+  CHECK(path::PathExists(shots / L"manager-dark-zh-p6.png"));
+  CHECK(path::PathExists(shots / L"manager-dark-zh-p7.png"));
+  CHECK(path::PathExists(shots / L"manager-dark-zh-p8.png"));
   CHECK(path::PathExists(shots / L"editor-shell-light-en.png"));
   CHECK(path::PathExists(shots / L"responsive-dark-p2-dpi192.png"));
   const std::string log = ReadLog(work / L"data");

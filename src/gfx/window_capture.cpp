@@ -223,6 +223,128 @@ bool CaptureWindowBgra(HWND hwnd, ID3D11Device* device, ID3D11DeviceContext* con
   return true;
 }
 
+bool CaptureMonitorBgra(HMONITOR monitor, ID3D11Device* device,
+                        ID3D11DeviceContext* context, std::vector<uint8_t>* pixels,
+                        UINT* width, UINT* height, std::string* error) {
+  if (!monitor || !device || !context || !pixels || !width || !height) {
+    if (error) *error = "invalid monitor capture arguments";
+    return false;
+  }
+  EnsureRuntimeInitialized();
+  ComPtr<WGD3::IDirect3DDevice> direct_device;
+  if (!CreateDirect3DDevice(device, &direct_device, error)) return false;
+  HStringReference item_class(RuntimeClass_Windows_Graphics_Capture_GraphicsCaptureItem);
+  ComPtr<IGraphicsCaptureItemInterop> interop;
+  HRESULT hr = RoGetActivationFactory(item_class.Get(), IID_PPV_ARGS(&interop));
+  if (FAILED(hr)) {
+    if (error) *error = "GraphicsCaptureItem interop failed";
+    return false;
+  }
+  ComPtr<WGC::IGraphicsCaptureItem> item;
+  hr = interop->CreateForMonitor(monitor, IID_PPV_ARGS(&item));
+  if (FAILED(hr)) {
+    if (error) *error = "CreateForMonitor failed: " + HresultText(static_cast<long>(hr));
+    return false;
+  }
+  ABI::Windows::Graphics::SizeInt32 size{};
+  hr = item->get_Size(&size);
+  if (FAILED(hr) || size.Width <= 0 || size.Height <= 0) {
+    if (error) *error = "monitor capture size is invalid";
+    return false;
+  }
+  HStringReference pool_class(RuntimeClass_Windows_Graphics_Capture_Direct3D11CaptureFramePool);
+  ComPtr<WGC::IDirect3D11CaptureFramePoolStatics2> pool_statics;
+  hr = RoGetActivationFactory(pool_class.Get(), IID_PPV_ARGS(&pool_statics));
+  if (FAILED(hr)) {
+    if (error) *error = "CaptureFramePool activation failed";
+    return false;
+  }
+  ComPtr<WGC::IDirect3D11CaptureFramePool> pool;
+  hr = pool_statics->CreateFreeThreaded(direct_device.Get(),
+                                        WGD::DirectXPixelFormat_B8G8R8A8UIntNormalized, 2,
+                                        size, &pool);
+  if (FAILED(hr)) {
+    if (error) *error = "CreateFreeThreaded failed";
+    return false;
+  }
+  ComPtr<WGC::IGraphicsCaptureSession> session;
+  hr = pool->CreateCaptureSession(item.Get(), &session);
+  if (FAILED(hr)) {
+    if (error) *error = "CreateCaptureSession failed";
+    return false;
+  }
+  hr = session->StartCapture();
+  if (FAILED(hr)) {
+    if (error) *error = "StartCapture failed";
+    return false;
+  }
+  ComPtr<WGC::IDirect3D11CaptureFrame> captured;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  while (std::chrono::steady_clock::now() < deadline && !captured) {
+    hr = pool->TryGetNextFrame(&captured);
+    if (FAILED(hr)) break;
+    if (!captured) std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  }
+  ComPtr<ABI::Windows::Foundation::IClosable> closable;
+  if (!captured) {
+    if (error) *error = "monitor capture frame timeout";
+    if (SUCCEEDED(session.As(&closable))) closable->Close();
+    if (SUCCEEDED(pool.As(&closable))) closable->Close();
+    return false;
+  }
+  ComPtr<WGD3::IDirect3DSurface> surface;
+  hr = captured->get_Surface(&surface);
+  if (FAILED(hr)) {
+    if (error) *error = "CaptureFrame::get_Surface failed";
+    return false;
+  }
+  ComPtr<Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess> access;
+  hr = surface.As(&access);
+  if (FAILED(hr)) {
+    if (error) *error = "DxgiInterfaceAccess failed";
+    return false;
+  }
+  ComPtr<ID3D11Texture2D> source;
+  hr = access->GetInterface(IID_PPV_ARGS(&source));
+  if (FAILED(hr)) {
+    if (error) *error = "GetInterface(ID3D11Texture2D) failed";
+    return false;
+  }
+  D3D11_TEXTURE2D_DESC desc{};
+  source->GetDesc(&desc);
+  D3D11_TEXTURE2D_DESC staging = desc;
+  staging.Usage = D3D11_USAGE_STAGING;
+  staging.BindFlags = 0;
+  staging.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+  staging.MiscFlags = 0;
+  ComPtr<ID3D11Texture2D> copy;
+  hr = device->CreateTexture2D(&staging, nullptr, &copy);
+  if (FAILED(hr)) {
+    if (error) *error = "staging texture failed";
+    return false;
+  }
+  context->CopyResource(copy.Get(), source.Get());
+  D3D11_MAPPED_SUBRESOURCE mapped{};
+  hr = context->Map(copy.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+  if (FAILED(hr)) {
+    if (error) *error = "Map staging texture failed";
+    return false;
+  }
+  pixels->resize(static_cast<size_t>(desc.Width) * desc.Height * 4);
+  for (UINT row = 0; row < desc.Height; ++row) {
+    std::memcpy(pixels->data() + static_cast<size_t>(row) * desc.Width * 4,
+                static_cast<const uint8_t*>(mapped.pData) +
+                    static_cast<size_t>(row) * mapped.RowPitch,
+                static_cast<size_t>(desc.Width) * 4);
+  }
+  context->Unmap(copy.Get(), 0);
+  *width = desc.Width;
+  *height = desc.Height;
+  if (SUCCEEDED(session.As(&closable))) closable->Close();
+  if (SUCCEEDED(pool.As(&closable))) closable->Close();
+  return true;
+}
+
 bool EncodeBgraPng(const std::vector<uint8_t>& pixels, UINT width, UINT height,
                    const std::wstring& path, std::string* error) {
   if (pixels.size() < static_cast<size_t>(width) * height * 4) {

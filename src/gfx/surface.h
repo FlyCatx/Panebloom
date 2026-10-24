@@ -32,6 +32,11 @@ class Surface {
                                         const scene::Scene& background, float width,
                                         float height, float radius,
                                         std::string* error) = 0;
+  // 功能：在圆角遮罩内直接绘制背景回调（已准备好的壁纸 GPU 位图），再绘制前景。
+  virtual bool DrawWithMaskedBackground(const DrawCallback& background,
+                                        const scene::Scene& scene_value, float width,
+                                        float height, float radius,
+                                        std::string* error) = 0;
 
   // 功能：在交换链或 DIB 上执行自定义 D2D 绘制，供非场景界面复用同一后端。
   // 线程：只在拥有窗口的 UI 线程调用；回调不得保留 target 引用。

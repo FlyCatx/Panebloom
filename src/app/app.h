@@ -14,7 +14,9 @@
 #include "app/editor_document.h"
 #include "app/editor_shell.h"
 #include "app/inline_note_editor.h"
+#include "app/layout_service.h"
 #include "app/management_host.h"
+#include "ai/ai_service.h"
 #include "app/management_window.h"
 #include "app/note_editor.h"
 #include "app/scene_builder.h"
@@ -23,15 +25,22 @@
 #include "config/settings.h"
 #include "content/content_store.h"
 #include "data/data.h"
+#include "data/weather.h"
 #include "desktop/desktop_layer.h"
 #include "gfx/render_device.h"
 #include "gfx/wallpaper.h"
+#include "gfx/host_image_cache.h"
 #include "i18n/localization.h"
 #include "plugin/supervisor.h"
+#include "runtime/panel_service.h"
+#include "system/system_services.h"
 #include "window/monitor.h"
 #include "window/widget_window.h"
 
 namespace dw::app {
+
+class ChatWindow;
+class ColorPickerWindow;
 
 struct AppOptions {
   std::filesystem::path config_dir;
@@ -48,14 +57,20 @@ struct AppOptions {
   bool simulate_device_rebuild = false;
   bool try_sandbox = false;
   bool open_manager = false;
+  bool ui_self_test = false;
+  bool ai_self_test = false;
+  bool ai_probe_self_test = false;
   bool fail_content_writes = false;
   std::filesystem::path capture_ui_dir;
+  std::filesystem::path capture_widgets_dir;
   std::filesystem::path capture_inline_note_dir;
   std::filesystem::path test_editor_dir;
   std::filesystem::path capture_menu_dir;
   std::filesystem::path test_inline_note_dir;
   std::filesystem::path test_win_d_dir;
   std::filesystem::path test_editor_interaction_dir;
+  std::filesystem::path test_todo_panel_dir;
+  std::filesystem::path test_weather_dir;
   int exit_after_ms = -1;
   bool validate_only = false;
   bool list_capabilities = false;
@@ -82,6 +97,33 @@ class App : public ManagementHost {
   config::UserSettings& Settings() override { return settings_; }
   bool ApplyWidget(const config::Widget& widget, std::string* error) override;
   bool AddWidget(config::WidgetType type, std::string* error) override;
+  // 0.2.0 网格布局入口：所有添加/移动/换尺寸都经过占位校验与配置事务。
+  bool AddWidgetOnScreen(config::WidgetType type, const std::string& screen_id,
+                         std::string* error) override;
+  bool SetWidgetPlacement(const std::string& id, const std::string& screen_id,
+                          const std::string& region_id,
+                          const layout::Placement& placement, std::string* error) override;
+  bool SetWidgetSpan(const std::string& id, const layout::Span& span,
+                     std::string* error) override;
+  bool PlaceWidget(const std::string& id, std::string* error) override;
+  bool SaveScreenRegion(const std::string& screen_id, const layout::Region& region,
+                        std::string* error) override;
+  layout::Region DefaultScreenRegion(const std::string& screen_id) const override;
+  std::vector<ScreenView> Screens() const override;
+  bool ExpandAiWidget(const std::string& id, std::string* error) override;
+  bool CollapseAiWidget(const std::string& id, std::string* error) override;
+  bool SaveLayoutScheme(const std::string& name, std::string* error) override;
+  std::vector<SchemeSummary> LayoutSchemes() const override;
+  bool ApplyLayoutScheme(const std::string& name, std::string* error) override;
+  bool DeleteLayoutScheme(const std::string& name, std::string* error) override;
+  bool ExportLayoutScheme(const std::string& name, const std::filesystem::path& path,
+                          std::string* error) override;
+  bool ImportLayoutScheme(const std::filesystem::path& path,
+                          std::string* error) override;
+  ai::Service* Ai() override { return ai_service_.get(); }
+  // 功能：按会话复用独立聊天窗口；同一 conversationId 不创建第二个发送者。
+  void OpenAiChat(const std::string& conversation_id);
+  void RefreshAiViews();
   bool RemoveWidget(const std::string& id, std::string* error) override;
   bool DuplicateWidget(const std::string& id, std::string* error) override;
   bool SetWidgetVisible(const std::string& id, bool visible, std::string* error) override;
@@ -115,6 +157,11 @@ class App : public ManagementHost {
   // 功能：在真实编辑器窗口里执行拖拽/撤销/重做/重开验收。
   bool RunEditorInteractionAcceptance(const std::filesystem::path& directory,
                                       std::string* error);
+  // 功能：待办卡片→详情面板→勾选→原子保存→关闭重开/Esc/失去激活的验收。
+  bool RunTodoPanelAcceptance(const std::filesystem::path& directory,
+                              std::string* error);
+  // 功能：真实天气服务验收（有网络才可执行）；失败记录 BLOCKED 证据。
+  bool RunWeatherAcceptance(const std::filesystem::path& directory, std::string* error);
   void OpenDataFolder() override;
   void OpenConfigFolder() override;
   void OpenPluginFolder() override;
@@ -161,6 +208,19 @@ class App : public ManagementHost {
   void OnWidgetMoved(window::WidgetWindow* window, const RECT& rect);
   bool OnWidgetHit(window::WidgetWindow* window, double x, double y);
   void HandleWidgetAction(window::WidgetWindow* window, const std::string& action);
+  // 功能：0.2.0 组件的宿主侧动作（打开路径/复制/媒体/取色/玻璃参数等）。
+  // 返回 false 表示动作失败或未实现；error 为空表示静默忽略。
+  bool HandleWidgetHostAction(window::WidgetWindow* window, const std::string& action,
+                              std::string* error);
+  bool OpenTarget(const std::string& target, std::string* error);
+  bool SetClipboardText(const std::string& text);
+  bool HandleAiAction(window::WidgetWindow* window, const std::string& action,
+                      std::string* error);
+  bool HandleSystemAction(window::WidgetWindow* window, const std::string& action,
+                          std::string* error);
+  // 功能：把音频/媒体/文件夹/剪贴板快照填入组件上下文；只在需要时查询服务。
+  void RefreshSystemServices();
+  bool PickFolder(HWND owner, std::string* selected);
   bool AddTaskForDate(HWND owner, const std::string& date,
                       const std::string& preferred_list_id, std::string* chosen_list_id);
   bool AddTaskForList(HWND owner, const std::string& list_id,
@@ -169,6 +229,12 @@ class App : public ManagementHost {
   void ShowTrayMenu(POINT point);
   void ShowWidgetContextMenu(HWND owner, const std::string& widget_id, POINT point);
   void OpenManagerForWidget(const std::string& widget_id);
+  // 功能：打开/关闭待办详情面板；面板由 PanelService 按 owner+key 单例管理。
+  void ToggleTodoPanel(const std::string& widget_id);
+  // 功能：打开/关闭天气详情面板，面板读取同一 WeatherProvider 快照。
+  void ToggleWeatherPanel(const std::string& widget_id);
+  void RequestWeatherFor(const config::Widget& widget, bool force);
+  void RepositionPanelsForWidget(const std::string& widget_id, const RECT& rect);
   void ToggleEditMode();
   void SetEditModeInternal(bool enabled);
   void RecheckDesktop();
@@ -179,6 +245,9 @@ class App : public ManagementHost {
   void CopyDiagnosticsToClipboard();
   void UpdateTrayTooltip();
   void RefreshScenes(bool include_clock = false);
+  // 功能：按窗口可见性/锁屏状态获取或释放系统数据订阅。
+  void SyncDataSubscription(const std::string& id);
+  void SyncAllDataSubscriptions();
   // 功能：推进倒计时提醒与番茄阶段；只在状态变化时提交配置。
   void TickTimedWidgets(int64_t now_ms);
   // 功能：应用组件内按钮动作（番茄钟开始/暂停、跳过、重置）。失败回滚保持旧配置。
@@ -204,7 +273,15 @@ class App : public ManagementHost {
   CalendarView& CalendarViewFor(const std::string& id);
   std::string NewWidgetId(config::WidgetType type) const;
   config::Widget MakeNewWidget(config::WidgetType type) const;
-  void CascadePlacement(config::Widget* widget) const;
+  // 功能：拖动预览只计算候选格与吸附矩形，不写配置；valid=false 时 UI 提示冲突。
+  RECT OnWidgetDragPreview(window::WidgetWindow* window, const RECT& proposed, bool* valid);
+  void OnWidgetNudge(window::WidgetWindow* window, int dx, int dy);
+  bool CommitPlacementFromRect(window::WidgetWindow* window, const RECT& rect,
+                               std::string* error);
+  bool ApplyCandidatePlacement(config::AppConfig* candidate, const std::string& id,
+                               const std::string& screen_id, const std::string& region_id,
+                               const layout::Placement& placement, std::string* error) const;
+  bool RefreshGridSizes();
   void ShowContentSaveError(const content::Result& result);
   window::WidgetWindow* FindWindowById(const std::string& id) const;
   bool WriteValidateResult(const std::filesystem::path& path, bool ok,
@@ -218,6 +295,8 @@ class App : public ManagementHost {
   bool running_ = false;
   bool shutting_down_ = false;
   bool device_rebuild_pending_ = false;
+  bool session_locked_ = false;
+  bool session_notifications_ = false;
   bool edit_mode_ = false;
   bool config_valid_ = false;
   bool content_ready_ = false;
@@ -225,7 +304,7 @@ class App : public ManagementHost {
   UINT hotkey_modifiers_ = MOD_CONTROL | MOD_ALT | MOD_SHIFT;
   UINT hotkey_virtual_key_ = 'W';
   int exit_code_ = 0;
-  std::string version_ = "0.0.4";
+  std::string version_ = "0.1.0";
   int64_t last_tick_wall_ms_ = 0;
   bool fresh_data_ = false;
 
@@ -248,10 +327,29 @@ class App : public ManagementHost {
   desktop::DesktopLayer desktop_layer_;
   std::unique_ptr<plugin::Supervisor> supervisor_;
   std::unique_ptr<data::Service> data_service_;
+  std::unique_ptr<data::WeatherProvider> weather_provider_;
+  class WeatherPanel* weather_panel_ = nullptr;
   std::unique_ptr<config::Watcher> config_watcher_;
   std::unique_ptr<class TrayIcon> tray_;
   std::unique_ptr<ManagementWindow> management_;
   std::unique_ptr<EditorShell> editor_shell_;
+  std::unique_ptr<runtime::PanelService> panel_service_;
+  std::unique_ptr<ai::Service> ai_service_;
+  ai::ChatView ai_view_;
+  std::map<std::string, std::unique_ptr<ChatWindow>> chat_windows_;
+  std::unique_ptr<system::AudioService> audio_service_;
+  std::unique_ptr<system::BrightnessService> brightness_service_;
+  std::unique_ptr<system::FolderService> folder_service_;
+  std::unique_ptr<system::ClipboardService> clipboard_service_;
+  std::unique_ptr<system::MediaService> media_service_;
+  std::unique_ptr<gfx::HostImageCache> image_cache_;
+  std::string folder_request_key_;
+  std::unique_ptr<ColorPickerWindow> color_picker_;
+  std::string color_picker_widget_;
+  uint64_t ai_self_test_started_ms_ = 0;
+  std::string ai_self_test_conversation_;
+  uint64_t ai_probe_started_ms_ = 0;
+  class TodoPanel* todo_panel_ = nullptr;
   std::unique_ptr<InlineNoteEditor> inline_note_editor_;
   std::map<std::string, InlineNoteDraft> inline_drafts_;
   // 仅用于没有桌面实例的游离便签；桌面便签默认在原组件内编辑。

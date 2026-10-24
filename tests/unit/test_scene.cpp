@@ -110,6 +110,41 @@ TEST_CASE(SceneRejectsMalformedCommands) {
       limits, &envelope, &error));
 }
 
+TEST_CASE(SceneValidatesHostSystemImagePaths) {
+  scene::Command image;
+  image.op = scene::Op::kImage;
+  image.width = 100;
+  image.height = 80;
+  image.fit = "contain";
+  std::string error;
+  image.system_path = true;
+  image.image = "C:\\Users\\Public\\Pictures\\sample.png";
+  CHECK(scene::ValidateCommand(image, scene::Limits{}, &error));
+  image.image = "relative\\sample.png";
+  CHECK(!scene::ValidateCommand(image, scene::Limits{}, &error));
+  image.image = "C:\\Users\\Public\\Pictures\\sample.txt";
+  CHECK(!scene::ValidateCommand(image, scene::Limits{}, &error));
+  // 插件场景不能设置 system_path；绝对路径仍按安全相对路径规则拒绝。
+  image.system_path = false;
+  image.image = "C:\\Users\\Public\\Pictures\\sample.png";
+  CHECK(!scene::ValidateCommand(image, scene::Limits{}, &error));
+  image.image = "wallpaper/sample.png";
+  CHECK(scene::ValidateCommand(image, scene::Limits{}, &error));
+
+  auto host = std::make_shared<scene::HostImage>();
+  host->id = 7;
+  host->width = 2;
+  host->height = 2;
+  host->pitch = 8;
+  host->bgra.assign(16, 0x80);
+  image.system_path = false;
+  image.image.clear();
+  image.image_data = host;
+  CHECK(scene::ValidateCommand(image, scene::Limits{}, &error));
+  host->bgra.resize(8);
+  CHECK(!scene::ValidateCommand(image, scene::Limits{}, &error));
+}
+
 TEST_CASE(SceneRejectsNonFiniteAndOversize) {
   scene::Limits limits;
   scene::Envelope envelope;

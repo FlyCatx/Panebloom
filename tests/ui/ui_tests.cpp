@@ -10,15 +10,61 @@
 
 #include <oleauto.h>
 
+#include "gfx/image_asset.h"
 #include "ui/accessibility.h"
+#include "ui/canvas.h"
+#include <wincodec.h>
 #include "ui/chrome.h"
 #include "ui/geometry.h"
 #include "ui/theme.h"
 #include "ui/tokens.h"
+#include "ui/ui_standard.h"
 #include "ui/types.h"
 
 using namespace dw;
 using namespace test;
+
+// 功能：用离屏软件目标检查窗口外壳与编辑器画布的嵌套裁剪，避免依赖截图肉眼判断。
+TEST_CASE(NestedRoundClipsFinishDraw) {
+  const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  struct ComScope { bool owns; ~ComScope() { if (owns) CoUninitialize(); } } scope{SUCCEEDED(initialized)};
+  Microsoft::WRL::ComPtr<IWICImagingFactory> wic;
+  CHECK(SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                  IID_PPV_ARGS(&wic))));
+  Microsoft::WRL::ComPtr<IWICBitmap> bitmap;
+  CHECK(SUCCEEDED(wic->CreateBitmap(128, 128, GUID_WICPixelFormat32bppPBGRA,
+                                   WICBitmapCacheOnLoad, &bitmap)));
+  Microsoft::WRL::ComPtr<ID2D1Factory> factory;
+  CHECK(SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory.GetAddressOf())));
+  Microsoft::WRL::ComPtr<ID2D1RenderTarget> target;
+  CHECK(SUCCEEDED(factory->CreateWicBitmapRenderTarget(bitmap.Get(),
+      D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE), &target)));
+  const auto tokens = ui::Tokens::Defaults();
+  ui::Canvas canvas(target.Get(), nullptr, tokens);
+  target->BeginDraw();
+  canvas.Clear({0, 0, 0, 0});
+  canvas.PushRoundClip({0, 0, 128, 128}, 12);
+  canvas.PushRoundClip({20, 20, 100, 100}, 10);
+  canvas.FillRect({0, 0, 128, 128}, {1, 0, 0, 1});
+  canvas.PopRoundClip();
+  canvas.PushRoundClip({20, 20, 20, 20}, 10);
+  canvas.FillRect({0, 0, 128, 128}, {0, 0, 1, 1});
+  canvas.PopRoundClip();
+  canvas.FillRect({105, 60, 115, 70}, {0, 1, 0, 1});
+  canvas.PopRoundClip();
+  CHECK(SUCCEEDED(target->EndDraw()));
+  WICRect lock_rect{0, 0, 128, 128};
+  Microsoft::WRL::ComPtr<IWICBitmapLock> locked;
+  CHECK(SUCCEEDED(bitmap->Lock(&lock_rect, WICBitmapLockRead, &locked)));
+  UINT stride = 0, length = 0;
+  BYTE* pixels = nullptr;
+  CHECK(SUCCEEDED(locked->GetStride(&stride)));
+  CHECK(SUCCEEDED(locked->GetDataPointer(&length, &pixels)));
+  CHECK(length >= stride * 128);
+  CHECK(pixels[60 * stride + 60 * 4 + 2] == 255);
+  CHECK(pixels[65 * stride + 110 * 4 + 1] == 255);
+  CHECK(pixels[0 * stride + 0 * 4 + 3] == 0);
+}
 
 namespace {
 
@@ -101,6 +147,72 @@ TEST_CASE(AccessibleProviderExposesNamesRolesStatesAndActions) {
   child.lVal = 2;
   CHECK(SUCCEEDED(accessible->accSelect(SELFLAG_TAKEFOCUS, child)));
   CHECK_EQ(host.focused, 41);
+}
+
+// 功能：图片后台解码、失败状态、target 上传与 Canvas 只读绘制；绘制不再读文件。
+TEST_CASE(ImageAssetServiceDecodesOffThreadAndCanvasDrawsBitmap) {
+  const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  struct ComScope { bool owns; ~ComScope() { if (owns) CoUninitialize(); } } scope{
+      SUCCEEDED(initialized)};
+  gfx::ImageAssetService service;
+  service.Start();
+  auto asset = service.Request(SourceDir() / L"tests" / L"fixtures" / L"assets" / L"pixel.png",
+                               2048);
+  for (int i = 0; i < 200 && asset->status() == gfx::ImageAssetState::kPending; ++i) {
+    Sleep(10);
+  }
+  CHECK(asset->status() == gfx::ImageAssetState::kReady);
+  CHECK_EQ(asset->pixels.width, 16u);
+  CHECK_EQ(asset->pixels.height, 16u);
+
+  auto missing = service.Request(
+      SourceDir() / L"tests" / L"fixtures" / L"assets" / L"missing.png", 2048);
+  for (int i = 0; i < 200 && missing->status() == gfx::ImageAssetState::kPending; ++i) {
+    Sleep(10);
+  }
+  CHECK(missing->status() == gfx::ImageAssetState::kError);
+  CHECK(!missing->error.empty());
+
+  Microsoft::WRL::ComPtr<IWICImagingFactory> wic;
+  CHECK(SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                  IID_PPV_ARGS(&wic))));
+  Microsoft::WRL::ComPtr<IWICBitmap> bitmap;
+  CHECK(SUCCEEDED(wic->CreateBitmap(64, 64, GUID_WICPixelFormat32bppPBGRA,
+                                   WICBitmapCacheOnLoad, &bitmap)));
+  Microsoft::WRL::ComPtr<ID2D1Factory> factory;
+  CHECK(SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                                    factory.GetAddressOf())));
+  Microsoft::WRL::ComPtr<ID2D1RenderTarget> target;
+  CHECK(SUCCEEDED(factory->CreateWicBitmapRenderTarget(
+      bitmap.Get(), D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE), &target)));
+  std::string error;
+  auto uploaded = service.AcquireBitmap(asset, target.Get(), &error);
+  CHECK(uploaded != nullptr);
+  CHECK(service.upload_count() == 1);
+  // 再次取得同一 target 的位图不应重复上传。
+  CHECK(service.AcquireBitmap(asset, target.Get(), &error).Get() == uploaded.Get());
+  CHECK(service.upload_count() == 1);
+
+  ui::Canvas canvas(target.Get(), nullptr, ui::Tokens::Defaults());
+  target->BeginDraw();
+  canvas.Clear({0, 0, 0, 0});
+  CHECK(canvas.DrawBitmap(uploaded.Get(), ui::RectF{0.0f, 0.0f, 32.0f, 16.0f},
+                          "contain", 1.0f));
+  CHECK(SUCCEEDED(target->EndDraw()));
+  WICRect lock_rect{0, 0, 64, 64};
+  Microsoft::WRL::ComPtr<IWICBitmapLock> locked;
+  CHECK(SUCCEEDED(bitmap->Lock(&lock_rect, WICBitmapLockRead, &locked)));
+  UINT stride = 0, length = 0;
+  BYTE* pixels = nullptr;
+  CHECK(SUCCEEDED(locked->GetStride(&stride)));
+  CHECK(SUCCEEDED(locked->GetDataPointer(&length, &pixels)));
+  CHECK(length >= stride * 64);
+  // 16x16 源图在 32x16 的 contain 区域中居中到 x=8..24。
+  CHECK_EQ(static_cast<int>(pixels[8 * stride + 2 * 4 + 3]), 0);
+  CHECK_EQ(static_cast<int>(pixels[8 * stride + 12 * 4 + 3]), 255);
+  CHECK_EQ(static_cast<int>(pixels[8 * stride + 29 * 4 + 3]), 0);
+  service.ReleaseTarget(target.Get());
+  service.Stop();
 }
 
 TEST_CASE(BezierRoundedRectUsesRequestedBoundsAndClampsRadius) {
@@ -233,4 +345,37 @@ TEST_CASE(ThemePreferenceAndColorParsingAreDeterministic) {
   CHECK_NEAR(color.a, 128.0 / 255.0, 0.0001);
   CHECK(!ui::ParseColor("#XYZ", &color));
   CHECK(!ui::ParseColor("0A84FF", &color));
+}
+
+TEST_CASE(UiStandardMeasuresSettingRowsAndStacksNarrowLayouts) {
+  const ui::Tokens tokens = ui::Tokens::Defaults();
+  const ui_standard::SettingRowMetrics metrics = ui_standard::Metrics(tokens);
+  const float control = ui_standard::ControlHeight(tokens);
+  CHECK(control >= 20.0f);
+  CHECK(ui_standard::ControlHeight(tokens, ui_standard::ControlTier::kSmall) < control);
+  CHECK(ui_standard::ControlHeight(tokens, ui_standard::ControlTier::kLarge) > control);
+
+  const ui_standard::RowLayout wide =
+      ui_standard::LayoutSettingRow(720.0f, metrics, 20.0f, control);
+  CHECK(!wide.stacked);
+  CHECK(wide.height >= metrics.min_height);
+  CHECK(wide.text.right < wide.action.left);
+  CHECK(wide.action.right <= 720.0f - metrics.padding + 0.001f);
+
+  const ui_standard::RowLayout narrow =
+      ui_standard::LayoutSettingRow(300.0f, metrics, 44.0f, control);
+  CHECK(narrow.stacked);
+  CHECK(narrow.action.top >= narrow.text.bottom);
+  CHECK(narrow.height >= narrow.action.bottom);
+
+  const ui_standard::RowLayout invalid =
+      ui_standard::LayoutSettingRow(-1.0f, metrics, 20.0f, control);
+  CHECK_EQ(invalid.height, 0.0f);
+  CHECK(invalid.text.Width() == 0.0f);
+
+  const ui::Palette& palette = tokens.dark;
+  CHECK_NEAR(ui_standard::ResolveColor(palette, ui_standard::ColorRole::kError).r,
+             palette.error.r, 0.0001);
+  CHECK_NEAR(ui_standard::ResolveText(tokens, ui_standard::TextRole::kTitle).size,
+             tokens.typography.title.size, 0.001);
 }

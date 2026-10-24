@@ -2,10 +2,21 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace dw::scene {
+
+// 功能：宿主后台解码后的 BGRA 图片。id 用于绘制线程按内容复用 GPU 位图；
+// 生命周期由 shared_ptr 管理，命令只读。
+struct HostImage {
+  uint64_t id = 0;
+  uint32_t width = 0;
+  uint32_t height = 0;
+  uint32_t pitch = 0;
+  std::vector<uint8_t> bgra;
+};
 
 enum class Op {
   kRect,
@@ -41,7 +52,12 @@ struct Command {
   int font_weight = 400;
   std::string align = "left";
   bool wrap = true;
-  std::string image;  // safe relative path
+  std::string image;  // safe relative path, or absolute host path when system_path
+  // 仅宿主构造的场景可置 true：图片来自用户显式选择的系统文件（轮播）。插件
+  // 场景反序列化不会设置该字段，仍只允许资源根内相对路径。
+  bool system_path = false;
+  // 后台解码完成的系统图片；绘制路径只上传，不 stat、不 WIC 解码。
+  std::shared_ptr<const HostImage> image_data;
   std::string fit = "stretch";  // contain | stretch | none
 };
 

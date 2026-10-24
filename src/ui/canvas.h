@@ -64,6 +64,12 @@ class Canvas {
                     const Color& color);
   D2D1_SIZE_F MeasureText(const std::wstring& text, const TextStyle& style, float max_width);
 
+  // 功能：绘制已准备好的位图，使用与场景绘制相同的 fit 规则。
+  // 参数：fit 支持 stretch/contain/none；opacity 为 0..1。
+  // 线程：只在拥有 target 的 UI 线程；不读文件、不解码、不等待。
+  bool DrawBitmap(ID2D1Bitmap* bitmap, const RectF& rect, const std::string& fit,
+                  float opacity);
+
   // 功能：绘制系统图标字体中的单个字形，供导航和状态使用。
   void DrawGlyph(wchar_t glyph, const RectF& rect, float size, const Color& color);
 
@@ -91,7 +97,9 @@ class Canvas {
   GeometryCache geometry_cache_;
   std::map<uint32_t, Microsoft::WRL::ComPtr<ID2D1SolidColorBrush>> brushes_;
   std::unordered_map<std::string, Microsoft::WRL::ComPtr<IDWriteTextLayout>> layouts_;
-  Microsoft::WRL::ComPtr<ID2D1Layer> round_layer_;
+  // 功能：每个活动深度独占图层；失败的圆角压栈用空裁剪保持配对且不泄漏内容。
+  std::vector<Microsoft::WRL::ComPtr<ID2D1Layer>> round_layers_;
+  std::vector<bool> round_clip_stack_;
   int clip_depth_ = 0;
   int layer_depth_ = 0;
 };

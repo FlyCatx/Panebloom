@@ -9,9 +9,12 @@
 #include <mutex>
 
 #include "app/scene_builder.h"
+#include "common/json.h"
+#include "cJSON.h"
 #include "common/log.h"
 #include "common/strings.h"
 #include "gfx/wallpaper.h"
+#include "runtime/activity_policy.h"
 #include "ui/geometry.h"
 
 namespace dw::window {
@@ -253,7 +256,15 @@ void WidgetWindow::ScheduleTimer(int64_t delay_ms) {
 
 void WidgetWindow::RenderNow() {
   if (!hwnd_ || !surface_ || destroying_ || rendering_) return;
-  if (width_px_ == 0 || height_px_ == 0 || IsIconic(hwnd_)) return;
+  if (width_px_ == 0 || height_px_ == 0) return;
+  // 隐藏、最小化、锁屏或监视器离线时不持续绘制；期限事件由 App 计时器单独推进。
+  runtime::ActivityInputs activity;
+  activity.window_visible = IsWindowVisible(hwnd_) != FALSE;
+  activity.window_minimized = IsIconic(hwnd_) != FALSE;
+  activity.session_locked = session_locked_;
+  activity.monitor_online = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONULL) != nullptr;
+  activity.stack_page_current = true;
+  if (!runtime::Evaluate(activity).render) return;
   rendering_ = true;
   try {
     scene::Scene built;
@@ -298,43 +309,79 @@ void WidgetWindow::RenderNow() {
       handle.color = accent;
       built.commands.push_back(handle);
     }
-    // 壁纸模糊先在贝塞尔圆角几何遮罩内绘制，再绘制半透明底色与前景；
-    // 透明角不会留下矩形壁纸。图片只在壁纸变化时重建。
+    // 壁纸背景已经准备好为 GPU 位图；绘制只引用资源，不查询、不解码、不编码。
+    // 位图在贝塞尔圆角遮罩内绘制，再叠加半透明底色与前景。
     std::string error;
-    scene::Scene background_scene;
-    bool has_background = false;
-    if (wallpaper_ && widget_.panel) {
-      RECT screen_rect{};
-      if (GetWindowRect(hwnd_, &screen_rect)) {
-        std::vector<gfx::WallpaperBackdrop::Slice> slices;
-        if (wallpaper_->GetSlices(screen_rect, static_cast<float>(dpi_), &slices)) {
-          for (const auto& slice : slices) {
-            scene::Command command;
-            command.op = scene::Op::kImage;
-            command.image = slice.image;
-            command.x = slice.x;
-            command.y = slice.y;
-            command.width = slice.width;
-            command.height = slice.height;
-            command.fit = "stretch";
-            command.opacity = 1.0;
-            background_scene.commands.push_back(std::move(command));
-          }
-          has_background = !background_scene.commands.empty();
-        }
-      }
-    }
+    RECT screen_rect{};
+    bool has_background = wallpaper_ && widget_.panel && wallpaper_->available() &&
+                          GetWindowRect(hwnd_, &screen_rect) != FALSE;
     const double width_dip = static_cast<double>(width_px_) / DpiScale();
     const double height_dip = static_cast<double>(height_px_) / DpiScale();
     const float radius =
         static_cast<float>(widget_.panel_radius >= 0.0 ? widget_.panel_radius
                                                        : theme_.corner_radius);
-    const bool ok =
-        has_background
-            ? surface_->DrawWithMaskedBackground(built, background_scene,
-                                                 static_cast<float>(width_dip),
-                                                 static_cast<float>(height_dip), radius, &error)
-            : surface_->Draw(built, &error);
+    bool ok = false;
+    if (has_background) {
+      const config::Widget glass_widget = widget_;
+      ok = surface_->DrawWithMaskedBackground(
+          [this, &screen_rect, &glass_widget](ID2D1RenderTarget* target,
+                                              std::string* draw_error) {
+            if (glass_widget.type == config::WidgetType::kGlass) {
+              // 仅 2x2 液态玻璃预览走真实折射；参数从已校验的 settings 读取。
+              json::Document document;
+              std::string parse_error;
+              if (json::Document::Parse(
+                      glass_widget.settings_json.empty() ? "{}" : glass_widget.settings_json,
+                      json::Limits{}, &document, &parse_error)) {
+                const cJSON* root = document.root();
+                auto number = [&](const char* key, float fallback, float low, float high) {
+                  const cJSON* item =
+                      root ? cJSON_GetObjectItemCaseSensitive(root, key) : nullptr;
+                  if (!item || !cJSON_IsNumber(item)) return fallback;
+                  return std::clamp(static_cast<float>(item->valuedouble), low, high);
+                };
+                const cJSON* mode =
+                    root ? cJSON_GetObjectItemCaseSensitive(root, "mode") : nullptr;
+                const bool plain = cJSON_IsString(mode) && mode->valuestring &&
+                                   std::string(mode->valuestring) == "plain";
+                if (!plain) {
+                  gfx::WallpaperBackdrop::GlassParams params;
+                  params.blur = number("blur", 18.0f, 0.0f, 48.0f);
+                  params.refraction = number("refraction", 10.0f, 0.0f, 40.0f);
+                  params.dispersion = number("dispersion", 1.5f, 0.0f, 8.0f);
+                  params.tint = number("tint", 0.18f, 0.0f, 0.9f);
+                  params.highlight = number("highlight", 0.55f, 0.0f, 1.0f);
+                  params.light_angle = number("light_angle", 45.0f, 0.0f, 360.0f);
+                  const float radius =
+                      static_cast<float>(glass_widget.panel_radius >= 0.0
+                                             ? glass_widget.panel_radius
+                                             : theme_.corner_radius);
+                  if (wallpaper_->DrawGlass(
+                          target, screen_rect, static_cast<float>(dpi_),
+                          static_cast<float>(width_px_) / static_cast<float>(DpiScale()),
+                          static_cast<float>(height_px_) / static_cast<float>(DpiScale()),
+                          radius, params, draw_error)) {
+                    return true;
+                  }
+                  // 能力不足或效果失败：明确回退普通壁纸，不把透明度当玻璃。
+                }
+              }
+            }
+            return wallpaper_->Draw(target, screen_rect, static_cast<float>(dpi_),
+                                    draw_error);
+          },
+          built, static_cast<float>(width_dip), static_cast<float>(height_dip), radius,
+          &error);
+    }
+    // 位图不可用时回退到场景自身的实色/半透明底色，不让一帧空白。
+    if (!ok) ok = surface_->Draw(built, &error);
+    if (widget_.type == config::WidgetType::kGlass && !glass_logged_) {
+      glass_logged_ = true;
+      LogInfo("glass.material",
+              {{"widget", widget_.id},
+               {"gpu", wallpaper_ && wallpaper_->glass_supported() ? "true" : "false"},
+               {"ok", ok ? "true" : "false"}});
+    }
     if (!ok) {
       last_ok_ = false;
       const long hr = surface_->last_hresult();
@@ -443,23 +490,26 @@ LRESULT WidgetWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPAR
       RenderNow();
       return 0;
     case WM_LBUTTONDOWN: {
-      if (edit_mode_ || inline_editing_) {
-        if (!inline_editing_) SetFocus(hwnd);
-        return 0;
-      }
+      if (inline_editing_) return 0;
       const POINT hit_point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
-      LogDebug("window.click",
-               {{"widget", widget_.id},
-                {"x", std::to_string(hit_point.x)},
-                {"y", std::to_string(hit_point.y)}});
-      if (callbacks_.on_hit_test &&
-          callbacks_.on_hit_test(this, hit_point.x / DpiScale(), hit_point.y / DpiScale())) {
-        return 0;
+      if (!edit_mode_) {
+        LogDebug("window.click",
+                 {{"widget", widget_.id},
+                  {"x", std::to_string(hit_point.x)},
+                  {"y", std::to_string(hit_point.y)}});
+        if (callbacks_.on_hit_test &&
+            callbacks_.on_hit_test(this, hit_point.x / DpiScale(), hit_point.y / DpiScale())) {
+          return 0;
+        }
+      } else {
+        SetFocus(hwnd);
       }
-      if (widget_.draggable && !inline_editing_) {
+      if (widget_.draggable) {
         dragging_ = true;
+        drag_preview_valid_ = true;
         GetCursorPos(&drag_start_cursor_);
         GetWindowRect(hwnd, &drag_start_rect_);
+        drag_preview_rect_ = drag_start_rect_;
         LogDebug("window.drag.down",
                  {{"widget", widget_.id},
                   {"cursor_x", std::to_string(drag_start_cursor_.x)},
@@ -478,8 +528,20 @@ LRESULT WidgetWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPAR
         GetCursorPos(&cursor);
         const int dx = cursor.x - drag_start_cursor_.x;
         const int dy = cursor.y - drag_start_cursor_.y;
-        int left = drag_start_rect_.left + dx;
-        int top = drag_start_rect_.top + dy;
+        RECT proposed = drag_start_rect_;
+        proposed.left += dx;
+        proposed.top += dy;
+        proposed.right += dx;
+        proposed.bottom += dy;
+        RECT target = proposed;
+        if (callbacks_.on_drag_preview) {
+          bool valid = true;
+          target = callbacks_.on_drag_preview(this, proposed, &valid);
+          drag_preview_valid_ = valid;
+        }
+        drag_preview_rect_ = target;
+        int left = target.left;
+        int top = target.top;
         if (desktop_attached_ && desktop_parent_) {
           POINT point{left, top};
           ScreenToClient(desktop_parent_, &point);
@@ -502,6 +564,21 @@ LRESULT WidgetWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPAR
       POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
       SendPluginEvent(2, point.x / DpiScale(), point.y / DpiScale());
       if (was_dragging) {
+        if (!drag_preview_valid_) {
+          // 预览格被占用或越界：恢复拖动前位置，不提交。
+          int left = drag_start_rect_.left;
+          int top = drag_start_rect_.top;
+          if (desktop_attached_ && desktop_parent_) {
+            POINT restore{left, top};
+            ScreenToClient(desktop_parent_, &restore);
+            left = restore.x;
+            top = restore.y;
+          }
+          SetWindowPos(hwnd, nullptr, left, top, 0, 0,
+                       SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+          RequestRender(0);
+          return 0;
+        }
         RECT final_rect{};
         GetWindowRect(hwnd, &final_rect);
         LogDebug("window.drag.up",
@@ -513,7 +590,10 @@ LRESULT WidgetWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPAR
       return 0;
     }
     case WM_CAPTURECHANGED:
-      dragging_ = false;
+      if (dragging_) {
+        dragging_ = false;
+        drag_preview_valid_ = false;
+      }
       return 0;
     case WM_RBUTTONUP:
       if (callbacks_.on_context_menu) callbacks_.on_context_menu(this);
@@ -563,24 +643,35 @@ LRESULT WidgetWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPAR
     case WM_WINDOWPOSCHANGED:
       return DefWindowProcW(hwnd, message, wparam, lparam);
     case WM_KEYDOWN:
+      if (dragging_ && wparam == VK_ESCAPE) {
+        dragging_ = false;
+        ReleaseCapture();
+        int left = drag_start_rect_.left;
+        int top = drag_start_rect_.top;
+        if (desktop_attached_ && desktop_parent_) {
+          POINT restore{left, top};
+          ScreenToClient(desktop_parent_, &restore);
+          left = restore.x;
+          top = restore.y;
+        }
+        SetWindowPos(hwnd, nullptr, left, top, 0, 0,
+                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        RequestRender(0);
+        return 0;
+      }
       if (edit_mode_) {
-        const int step = (GetKeyState(VK_SHIFT) & 0x8000) ? 10 : 1;
-        RECT rect{};
-        GetWindowRect(hwnd, &rect);
-        int dx = 0;
-        int dy = 0;
-        if (wparam == VK_LEFT) dx = -step;
-        if (wparam == VK_RIGHT) dx = step;
-        if (wparam == VK_UP) dy = -step;
-        if (wparam == VK_DOWN) dy = step;
         if (wparam == VK_ESCAPE) {
           SetEditMode(false);
           return 0;
         }
-        if (dx || dy) {
-          SetWindowPos(hwnd, nullptr, rect.left + dx, rect.top + dy, 0, 0,
-                       SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-          SaveMovedRect();
+        int dx = 0;
+        int dy = 0;
+        if (wparam == VK_LEFT) dx = -1;
+        if (wparam == VK_RIGHT) dx = 1;
+        if (wparam == VK_UP) dy = -1;
+        if (wparam == VK_DOWN) dy = 1;
+        if ((dx || dy) && callbacks_.on_nudge) {
+          callbacks_.on_nudge(this, dx, dy);
         }
         return 0;
       }

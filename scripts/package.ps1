@@ -1,5 +1,5 @@
 param(
-    [string]$Version = '0.03',
+    [string]$Version = '0.1.0',
     [string]$ArtifactsRoot = '',
     [string]$OutputRoot = '',
     [switch]$AllowDirty,

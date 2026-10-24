@@ -4,12 +4,15 @@
 
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "app/editor_document.h"
+#include "app/editor_layout.h"
 #include "config/config.h"
+#include "gfx/image_asset.h"
 #include "gfx/render_device.h"
 #include "ui/window.h"
 #include "window/widget_window.h"
@@ -50,6 +53,7 @@ class EditorShell final : public ui::Window {
   void OnMouseMove(float x, float y, bool down) override;
   void OnMouseUp(float x, float y, int button) override;
   bool OnKeyDown(UINT virtual_key, UINT repeat_count, UINT flags) override;
+  LRESULT OnMessage(UINT message, WPARAM wparam, LPARAM lparam) override;
   bool OnClose() override;
   void OnDestroyed() override;
 
@@ -92,19 +96,42 @@ class EditorShell final : public ui::Window {
   void DrawCanvas(ui::Canvas& canvas, const ui::RectF& center);
   void DrawInspector(ui::Canvas& canvas, const ui::RectF& inspector);
   void DrawNode(ui::Canvas& canvas, const editor::Node& node, const CanvasLayout& layout,
-                bool selected) const;
+                bool selected);
   void ShowStatus(const std::string& text, bool error);
   std::wstring DisplayName(const editor::Node& node) const;
 
+  // 工具条命令的文字、可用状态与溢出菜单；绘制、命中和菜单共用同一来源。
+  std::wstring CommandLabel(int command) const;
+  bool CommandEnabled(int command) const;
+  bool CommandPrimary(int command) const;
+  void ShowToolbarOverflow();
+  void DispatchCommand(int command);
+  void LogState(const char* event) const;
+
+  // 功能：编辑器图片资源的异步请求、定时轮询和文档代次清理。
+  struct ImageEntry {
+    std::string path;
+    uint64_t epoch = 0;
+    std::shared_ptr<gfx::ImageAsset> asset;
+  };
+  void EnsureImageAsset(const editor::Node& node);
+  void PollImageAssets();
+  void ClearImageAssets();
+  bool WaitForImages(int timeout_ms);
+  void RefreshNodeImage(editor::Node* node);
+
   gfx::RenderDevice* render_device_ = nullptr;
+  HWND owner_ = nullptr;
+  ui::ThemePreference theme_preference_;
+  std::string accent_;
   std::filesystem::path config_dir_;
   std::filesystem::path data_dir_;
   config::Theme scene_theme_;
   DeployCallback deploy_;
   editor::Document document_;
+  editor::DirtyTracker dirty_;
   std::vector<editor::Document> history_;
   size_t history_index_ = 0;
-  size_t save_index_ = 0;
   std::string selected_id_;
   std::string status_;
   bool status_error_ = false;
@@ -118,9 +145,19 @@ class EditorShell final : public ui::Window {
   int hover_id_ = 0;
   int pressed_id_ = 0;
   CanvasLayout layout_;
+  editor::EditorLayout panels_;
+  editor::ToolbarLayout toolbar_;
   std::vector<RectButton> buttons_;
   std::vector<std::pair<std::string, ui::RectF>> tree_hits_;
-  std::vector<std::pair<int, ui::RectF>> inspector_hits_;
+  std::vector<editor::InspectorHit> inspector_hits_;
+  // 只在显式验收中统计；正常绘制不记录用户正文。
+  int images_drawn_ = 0;
+  int image_errors_ = 0;
+  std::unique_ptr<gfx::ImageAssetService> image_service_;
+  std::map<std::string, ImageEntry> image_entries_;
+  uint64_t image_epoch_ = 1;
+  ID2D1RenderTarget* image_target_ = nullptr;
+  bool image_timer_ = false;
   std::unique_ptr<window::WidgetWindow> preview_;
 };
 

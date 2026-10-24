@@ -8,6 +8,7 @@
 #include "config/settings.h"
 #include "content/content_store.h"
 #include "data/data.h"
+#include "data/weather.h"
 #include "scene/scene.h"
 
 namespace dw::app {
@@ -25,6 +26,8 @@ struct SceneContext {
   const config::Widget* widget = nullptr;
   const config::Theme* theme = nullptr;
   const data::Snapshot* data_snapshot = nullptr;
+  // 天气快照只在 UI 线程从共享服务取一次，场景构建不发起网络请求。
+  const data::WeatherSnapshot* weather = nullptr;
   const content::Store* content = nullptr;
   const config::UserSettings* settings = nullptr;
   const scene::Scene* plugin_scene = nullptr;
@@ -33,6 +36,14 @@ struct SceneContext {
   CalendarView calendar;
   // 壁纸模糊作为组件背景时使用半透明深蓝黑底色和浅色文字。
   bool wallpaper_backdrop = false;
+  // AI 会话只读视图（ai::ChatView）；为空时组件显示未配置状态。
+  const void* ai_view = nullptr;
+  const void* image_cache = nullptr;
+  const void* audio_snapshot = nullptr;
+  const void* brightness_snapshot = nullptr;
+  const void* folder_snapshot = nullptr;
+  const void* media_snapshot = nullptr;
+  const void* clipboard_snapshot = nullptr;
 };
 
 // Builds the host-side scene for one widget. Runs only on the UI thread when the

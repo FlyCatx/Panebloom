@@ -46,8 +46,8 @@ Set `$env:CMAKE` or install `cmake` on PATH if it is not under Visual Studio.
 # Test (uses the existing build if -SkipBuild)
 .\scripts\test.ps1 -Configuration Debug -SkipBuild
 
-# Package the clean 0.03 release into the local releases record and dist
-.\scripts\package.ps1 -Version 0.03 -OutputRoot ..\Desktop-widget-local\dist
+# Package the clean 0.1.0 release into the local releases record and dist
+.\scripts\package.ps1 -Version 0.1.0 -OutputRoot ..\Desktop-widget-local\dist
 
 # Preview cleanup (no deletion without -Apply)
 .\scripts\clean.ps1

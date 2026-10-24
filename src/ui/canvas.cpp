@@ -14,6 +14,7 @@
 #include <cwchar>
 
 #include "common/strings.h"
+#include "gfx/image_decode.h"
 
 namespace dw::ui {
 namespace {
@@ -47,10 +48,7 @@ Canvas::Canvas(ID2D1RenderTarget* target, IDWriteFactory* dwrite, const Tokens& 
 }
 
 Canvas::~Canvas() {
-  while (layer_depth_ > 0) {
-    target_->PopLayer();
-    --layer_depth_;
-  }
+  while (!round_clip_stack_.empty()) PopRoundClip();
   while (clip_depth_ > 0) {
     target_->PopAxisAlignedClip();
     --clip_depth_;
@@ -156,22 +154,40 @@ void Canvas::PopClip() {
 }
 
 void Canvas::PushRoundClip(const RectF& rect, float radius) {
-  if (!target_ || rect.Width() <= 0.0f || rect.Height() <= 0.0f) return;
-  if (!round_layer_ && FAILED(target_->CreateLayer(&round_layer_))) return;
+  if (!target_) return;
+  const auto push_empty = [this] {
+    target_->PushAxisAlignedClip(D2D1::RectF(0, 0, 0, 0), D2D1_ANTIALIAS_MODE_ALIASED);
+    round_clip_stack_.push_back(false);
+  };
+  if (!std::isfinite(rect.left) || !std::isfinite(rect.top) ||
+      !std::isfinite(rect.right) || !std::isfinite(rect.bottom) ||
+      rect.Width() <= 0.0f || rect.Height() <= 0.0f || !std::isfinite(radius)) {
+    push_empty();
+    return;
+  }
   auto geometry = geometry_cache_.Get(rect.Width(), rect.Height(), radius);
-  if (!geometry) return;
+  if (!geometry) { push_empty(); return; }
+  const auto depth = static_cast<size_t>(layer_depth_);
+  if (round_layers_.size() <= depth) round_layers_.resize(depth + 1);
+  auto& layer = round_layers_[depth];
+  if (!layer && FAILED(target_->CreateLayer(&layer))) { push_empty(); return; }
+  D2D1_MATRIX_3X2_F previous;
+  target_->GetTransform(&previous);
   target_->SetTransform(D2D1::Matrix3x2F::Translation(rect.left, rect.top));
   const D2D1_LAYER_PARAMETERS parameters = D2D1::LayerParameters(
       D2D1::InfiniteRect(), geometry.Get(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-  target_->PushLayer(parameters, round_layer_.Get());
-  target_->SetTransform(D2D1::Matrix3x2F::Identity());
+  target_->PushLayer(parameters, layer.Get());
+  target_->SetTransform(previous);
+  round_clip_stack_.push_back(true);
   ++layer_depth_;
 }
 
 void Canvas::PopRoundClip() {
-  if (!target_ || layer_depth_ <= 0) return;
-  target_->PopLayer();
-  --layer_depth_;
+  if (!target_ || round_clip_stack_.empty()) return;
+  const bool is_layer = round_clip_stack_.back();
+  round_clip_stack_.pop_back();
+  if (is_layer) { target_->PopLayer(); --layer_depth_; }
+  else target_->PopAxisAlignedClip();
 }
 
 std::wstring Canvas::ResolveFamily(const std::wstring& text, const TextStyle& style) const {
@@ -253,6 +269,21 @@ D2D1_SIZE_F Canvas::MeasureText(const std::wstring& text, const TextStyle& style
   DWRITE_TEXT_METRICS metrics{};
   if (FAILED(layout->GetMetrics(&metrics))) return D2D1::SizeF(0.0f, style.size);
   return D2D1::SizeF(metrics.widthIncludingTrailingWhitespace, metrics.height);
+}
+
+bool Canvas::DrawBitmap(ID2D1Bitmap* bitmap, const RectF& rect, const std::string& fit,
+                        float opacity) {
+  if (!target_ || !bitmap || rect.Width() <= 0.0f || rect.Height() <= 0.0f ||
+      opacity <= 0.0f) {
+    return false;
+  }
+  const D2D1_SIZE_U pixel_size = bitmap->GetPixelSize();
+  const D2D1_RECT_F destination = gfx::FitImageRect(
+      rect.left, rect.top, rect.Width(), rect.Height(), fit, pixel_size.width,
+      pixel_size.height);
+  target_->DrawBitmap(bitmap, destination, std::clamp(opacity, 0.0f, 1.0f),
+                      D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+  return true;
 }
 
 void Canvas::DrawGlyph(wchar_t glyph, const RectF& rect, float size, const Color& color) {

@@ -275,6 +275,30 @@ class CompositionSurface final : public Surface {
     return PresentFrame(error);
   }
 
+  bool DrawWithMaskedBackground(const DrawCallback& background,
+                                const scene::Scene& scene_value, float width, float height,
+                                float radius, std::string* error) override {
+    if (width_ == 0 || height_ == 0 || !context_ || !target_bitmap_) return true;
+    context_->SetTarget(target_bitmap_.Get());
+    context_->SetDpi(dpi_, dpi_);
+    context_->BeginDraw();
+    const bool painted = painter_->DrawWithMaskedBackground(background, scene_value, width,
+                                                            height, radius, error);
+    const HRESULT end = context_->EndDraw();
+    last_hresult_ = static_cast<long>(end);
+    if (FAILED(end)) {
+      last_ok_ = false;
+      if (error) *error = "D2D EndDraw failed: " + HresultText(static_cast<long>(end));
+      return false;
+    }
+    if (!painted) {
+      last_ok_ = false;
+      return false;
+    }
+    ++frames_;
+    return PresentFrame(error);
+  }
+
   bool DrawCallbackFrame(const DrawCallback& draw, std::string* error) override {
     if (!RenderCallbackFrame(draw, error)) return false;
     return PresentFrame(error);
@@ -484,6 +508,19 @@ class LayeredSurface final : public Surface {
          radius](ID2D1RenderTarget* target, std::string* draw_error) {
           (void)target;
           return painter_->DrawWithMaskedBackground(scene_value, background, width, height,
+                                                    radius, draw_error);
+        },
+        error);
+  }
+
+  bool DrawWithMaskedBackground(const DrawCallback& background,
+                                const scene::Scene& scene_value, float width, float height,
+                                float radius, std::string* error) override {
+    return DrawCallbackFrame(
+        [this, &scene_value, &background, width, height,
+         radius](ID2D1RenderTarget* target, std::string* draw_error) {
+          (void)target;
+          return painter_->DrawWithMaskedBackground(background, scene_value, width, height,
                                                     radius, draw_error);
         },
         error);

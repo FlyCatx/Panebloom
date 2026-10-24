@@ -22,7 +22,6 @@
 #include "common/path.h"
 #include "common/strings.h"
 #include "common/time_util.h"
-#include "ui/geometry.h"
 
 namespace dw::app::editor {
 namespace {
@@ -321,6 +320,99 @@ std::string SerializeDocument(const Document& document, std::string* error) {
   const std::string output = json::PrintUnformatted(root);
   cJSON_Delete(root);
   return output;
+}
+
+std::string AllocateNodeId(const Document& document, NodeType type) {
+  const char* prefix = "node";
+  switch (type) {
+    case NodeType::kText: prefix = "text"; break;
+    case NodeType::kRect: prefix = "rect"; break;
+    case NodeType::kImage: prefix = "image"; break;
+    case NodeType::kDataText: prefix = "data"; break;
+  }
+  const std::string stem = std::string(prefix) + "-";
+  std::set<std::string> used;
+  uint64_t next = 1;
+  for (const Node& node : document.nodes) {
+    used.insert(node.id);
+    if (node.id.rfind(stem, 0) != 0) continue;
+    const std::string suffix = node.id.substr(stem.size());
+    if (suffix.empty()) continue;
+    uint64_t value = 0;
+    bool digits = true;
+    for (char c : suffix) {
+      if (c < '0' || c > '9' || value > 1000000000ull) {
+        digits = false;
+        break;
+      }
+      value = value * 10 + static_cast<uint64_t>(c - '0');
+    }
+    if (digits && value >= next) next = value + 1;
+  }
+  // 已有节点可能使用了自定义 ID；继续递增直到找到空位，保证文档校验不会重复。
+  while (used.count(stem + std::to_string(next)) != 0) ++next;
+  return stem + std::to_string(next);
+}
+
+uint64_t DocumentSignature(const Document& document) {
+  std::string error;
+  const std::string serialized = SerializeDocument(document, &error);
+  if (serialized.empty()) return 0;
+  // FNV-1a 64：只用于本地脏状态比较，不作为安全或去重哈希。
+  uint64_t hash = 1469598103934665603ull;
+  for (unsigned char c : serialized) {
+    hash ^= static_cast<uint64_t>(c);
+    hash *= 1099511628211ull;
+  }
+  return hash == 0 ? 1 : hash;
+}
+
+void DirtyTracker::MarkSaved(const Document& document) {
+  saved_signature_ = DocumentSignature(document);
+  has_saved_ = saved_signature_ != 0;
+}
+
+bool DirtyTracker::Dirty(const Document& document) const {
+  if (!has_saved_) return true;
+  return DocumentSignature(document) != saved_signature_;
+}
+
+void DirtyTracker::Reset() {
+  saved_signature_ = 0;
+  has_saved_ = false;
+}
+
+bool ResolveTemplateRelative(const std::filesystem::path& asset_root,
+                             const std::string& relative,
+                             std::filesystem::path* resolved, std::string* error) {
+  if (!resolved) {
+    if (error) *error = "no output path";
+    return false;
+  }
+  std::filesystem::path safe;
+  std::string path_error;
+  if (!path::SafeRelativePath(relative, &safe, &path_error)) {
+    if (error) *error = "unsafe image path: " + path_error;
+    return false;
+  }
+  const std::filesystem::path full = asset_root / safe;
+  if (!path::IsWithin(asset_root, full)) {
+    if (error) *error = "image path escapes the config directory";
+    return false;
+  }
+  *resolved = full;
+  return true;
+}
+
+bool ResolveTemplateAsset(const std::filesystem::path& asset_root,
+                          const std::string& relative,
+                          std::filesystem::path* resolved, std::string* error) {
+  if (!ResolveTemplateRelative(asset_root, relative, resolved, error)) return false;
+  if (!path::PathExists(*resolved)) {
+    if (error) *error = "image does not exist: " + relative;
+    return false;
+  }
+  return true;
 }
 
 std::filesystem::path TemplatesDirectory(const std::filesystem::path& data_dir) {

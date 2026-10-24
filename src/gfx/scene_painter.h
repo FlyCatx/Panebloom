@@ -40,6 +40,11 @@ class ScenePainter {
   bool DrawWithMaskedBackground(const scene::Scene& scene_value,
                                 const scene::Scene& background, float width, float height,
                                 float radius, std::string* error);
+  // 功能：在贝塞尔遮罩内直接调用背景绘制回调（壁纸 GPU 位图），再绘制前景。
+  // 线程：拥有 target 的 UI 线程；回调不得保留 target 引用。
+  bool DrawWithMaskedBackground(const BackgroundDraw& background,
+                                const scene::Scene& scene_value, float width, float height,
+                                float radius, std::string* error);
   void InvalidateCaches();
 
  private:
@@ -48,8 +53,10 @@ class ScenePainter {
   Microsoft::WRL::ComPtr<IDWriteTextFormat> Format(const std::string& family, float size,
                                                    int weight);
   Microsoft::WRL::ComPtr<IDWriteTextLayout> Layout(const scene::Command& command);
-  Microsoft::WRL::ComPtr<ID2D1Bitmap> Image(const std::string& relative_path,
+  Microsoft::WRL::ComPtr<ID2D1Bitmap> Image(const scene::Command& command,
                                             std::string* error);
+  Microsoft::WRL::ComPtr<ID2D1Bitmap> UploadHostImage(const scene::HostImage& image,
+                                                     std::string* error);
 
   RenderDevice& device_;
   ID2D1RenderTarget* target_ = nullptr;
@@ -60,6 +67,7 @@ class ScenePainter {
   std::map<std::string, Microsoft::WRL::ComPtr<IDWriteTextFormat>> formats_;
   std::map<std::string, Microsoft::WRL::ComPtr<IDWriteTextLayout>> layouts_;
   std::map<std::string, Microsoft::WRL::ComPtr<ID2D1Bitmap>> images_;
+  std::unordered_map<uint64_t, Microsoft::WRL::ComPtr<ID2D1Bitmap>> host_images_;
   Microsoft::WRL::ComPtr<ID2D1Layer> mask_layer_;
 };
 

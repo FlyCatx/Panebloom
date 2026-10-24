@@ -11,6 +11,8 @@
 #include <thread>
 #include <vector>
 
+#include "layout/grid.h"
+
 namespace dw::config {
 
 enum class Anchor {
@@ -28,6 +30,8 @@ enum class Anchor {
 enum class LayerMode { kOverlay, kDesktop };
 enum class InputMode { kNone, kDrag, kInteractive, kLocal };
 enum class TextAlign { kLeft, kCenter, kRight };
+// 功能：稳定组件类型。新增类型只追加，不复用旧名称；序列化使用名称而不是
+// 枚举数值。kUnknown 保留无法识别的类型名，避免加载时丢失用户配置。
 enum class WidgetType {
   kRect,
   kText,
@@ -42,6 +46,37 @@ enum class WidgetType {
   kPomodoro,
   kQuickLaunch,
   kTemplate,
+  kWeather,
+  kAnalogClock,
+  kDate,
+  kSchedule,
+  kStopwatch,
+  kHabit,
+  kTimetable,
+  kGoal,
+  kBattery,
+  kControlCenter,
+  kToggle,
+  kFolder,
+  kLinks,
+  kSearch,
+  kMedia,
+  kSlideshow,
+  kQuote,
+  kCalculator,
+  kConverter,
+  kColorPicker,
+  kClipboard,
+  kTranslate,
+  kAiChat,
+  kDice,
+  kGame2048,
+  kMinesweeper,
+  kTicTacToe,
+  kStack,
+  kGroup,
+  kGlass,
+  kUnknown,
 };
 
 // 功能：快捷启动项的持久化数据。目标、参数与类型分开保存，启动时使用
@@ -138,9 +173,34 @@ struct Widget {
   std::vector<LaunchItem> launches;
   std::string plugin_id;
   std::string plugin_settings_json = "{}";
+  // 天气：地点坐标、显示名、单位和刷新分钟数。缓存键只用这些值，不含窗口尺寸。
+  double weather_latitude = 31.2304;
+  double weather_longitude = 121.4737;
+  std::string weather_location = "上海";
+  std::string weather_unit = "celsius";  // celsius | fahrenheit
+  int weather_refresh_minutes = 10;
   // 编辑器模板实例：引用用户数据目录中的模板文档，不复制用户内容。
   std::string template_id;
   std::vector<HitRegion> hit_regions;
+  // ---- 0.2.0 网格布局（权威位置）----
+  // 行列整数是唯一可写位置来源；width/height 与窗口矩形都是派生结果。
+  std::string screen_id;
+  std::string region_id = "main";
+  int grid_column = 0;
+  int grid_row = 0;
+  int span_columns = 2;
+  int span_rows = 2;
+  std::string placement = "unplaced";  // placed | unplaced
+  // AI 展开书签：仅在从图标尺寸展开为 4x2 时存在，常规尺寸切换会清除。
+  bool has_collapse_bookmark = false;
+  std::string collapse_screen_id;
+  std::string collapse_region_id = "main";
+  int collapse_column = 0;
+  int collapse_row = 0;
+  int collapse_span_columns = 0;
+  int collapse_span_rows = 0;
+  // 0.2.0 新组件的类型化设置 JSON：有界、逐键校验；旧组件继续使用强类型字段。
+  std::string settings_json = "{}";
 };
 
 struct Theme {
@@ -157,15 +217,30 @@ struct Theme {
   double corner_radius = 10;
 };
 
+// 功能：一个显示器上的网格区域。screen id 使用稳定的显示器设备名，不使用
+// 易变的数组索引；monitor 字段保留同一设备名用于解析。
+struct ScreenLayout {
+  std::string id;
+  std::string monitor;
+  layout::Region region;
+};
+
 struct AppConfig {
-  int schema_version = 1;
+  int schema_version = 2;
   std::string theme_file = "theme.json";
   Theme theme;
   std::vector<Widget> widgets;
+  // 每屏一个默认区域；region_id 为后续多区域扩展保留稳定标识。
+  std::vector<ScreenLayout> screens;
+  uint64_t layout_revision = 0;
+  // 旧版 anchor/offset/size 配置读入后置位，由宿主用真实显示器完成迁移。
+  bool needs_layout_migration = false;
   std::filesystem::path config_dir;
   std::filesystem::path schema_dir;
 
   const Widget* FindWidget(const std::string& id) const;
+  const ScreenLayout* FindScreen(const std::string& id) const;
+  ScreenLayout* FindScreen(const std::string& id);
 };
 
 struct LoadError {

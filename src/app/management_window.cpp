@@ -11,6 +11,7 @@
 #include <wincodec.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdlib>
 #include <cwchar>
@@ -22,15 +23,18 @@
 
 #include "app/input_dialog.h"
 #include "app/scene_builder.h"
+#include "common/json.h"
 #include "common/log.h"
 #include "common/path.h"
 #include "common/strings.h"
 #include "common/time_util.h"
+#include "cJSON.h"
 #include "i18n/localization.h"
 #include "ui/controls.h"
 #include "ui/geometry.h"
+#include "widget/registry.h"
+#include "widget/widget_settings.h"
 #include "window/monitor.h"
-
 #pragma comment(lib, "comctl32.lib")
 
 namespace dw::app {
@@ -112,11 +116,11 @@ constexpr int kDraftSave = 662;
 constexpr int kDraftScaleBase = 670;
 constexpr int kDraftAnchorBase = 680;
 constexpr int kLaunchItemBase = 800;
-constexpr int kLaunchAddItem = 850;
-constexpr int kLaunchEditBase = 860;
-constexpr int kLaunchDeleteBase = 870;
-constexpr int kLaunchUpBase = 880;
-constexpr int kLaunchDownBase = 890;
+constexpr int kLaunchAddItem = 790;
+constexpr int kLaunchEditBase = 820;
+constexpr int kLaunchDeleteBase = 840;
+constexpr int kLaunchUpBase = 860;
+constexpr int kLaunchDownBase = 880;
 constexpr int kCountdownTargetEdit = 900;
 constexpr int kCountdownRemindToggle = 901;
 constexpr int kCountdownReset = 902;
@@ -263,7 +267,7 @@ bool ManagementWindow::Show(HWND owner, ManagementHost* host, gfx::RenderDevice*
   if (ui::Window::hwnd()) {
     host_ = host;
     if (render_device) render_device_ = render_device;
-    if (page >= 0) SetPage(std::clamp(page, 0, 5));
+    if (page >= 0) SetPage(std::clamp(page, 0, 8));
     ShowWindow(ui::Window::hwnd(), SW_SHOWNORMAL);
     SetForegroundWindow(ui::Window::hwnd());
     sync_pending_ = false;
@@ -497,7 +501,7 @@ void ManagementWindow::RebuildTodoIds() {
 
 void ManagementWindow::SelectWidget(const std::string& id) {
   selected_widget_id_ = id;
-  property_tab_ = std::min(property_tab_, 4);
+  property_tab_ = std::min(property_tab_, 5);
   property_scroll_ = 0.0f;
   dirty_edits_.clear();
   opacity_from_slider_ = false;
@@ -561,20 +565,8 @@ bool ManagementWindow::DraftBarVisible() const {
 float ManagementWindow::PageWidth() const { return ContentViewport().Width(); }
 
 std::wstring ManagementWindow::TypeLabel(config::WidgetType type) const {
-  switch (type) {
-    case config::WidgetType::kNote: return WF(S::kTypeNote);
-    case config::WidgetType::kTodo: return WF(S::kTypeTodo);
-    case config::WidgetType::kCalendar: return WF(S::kTypeCalendar);
-    case config::WidgetType::kClock: return WF(S::kTypeClock);
-    case config::WidgetType::kData: return WF(S::kTypeData);
-    case config::WidgetType::kText: return WF(S::kTypeText);
-    case config::WidgetType::kRect: return WF(S::kTypeRect);
-    case config::WidgetType::kImage: return WF(S::kTypeImage);
-    case config::WidgetType::kPlugin: return WF(S::kTypePlugin);
-    case config::WidgetType::kCountdown: return WF(S::kTypeCountdown);
-    case config::WidgetType::kPomodoro: return WF(S::kTypePomodoro);
-    case config::WidgetType::kQuickLaunch: return WF(S::kTypeQuickLaunch);
-    case config::WidgetType::kTemplate: return WF(S::kTypeTemplate);
+  if (const widget::WidgetDefinition* definition = widget::Find(type)) {
+    return WF(definition->name);
   }
   return WF(S::kTypeUnknown);
 }
@@ -598,11 +590,11 @@ std::wstring ManagementWindow::ThemeLabel() const {
 int ManagementWindow::NavIdForPage(int page) const { return kNavBase + page; }
 
 bool ManagementWindow::IsPageNav(int id) const {
-  return id >= kNavBase && id < kNavBase + 6;
+  return id >= kNavBase && id < kNavBase + 9;
 }
 
 void ManagementWindow::SetPage(int page) {
-  const int clamped = std::clamp(page, 0, 5);
+  const int clamped = std::clamp(page, 0, 8);
   if (clamped != page_) {
     ClosePopup();
     property_scroll_ = 0.0f;
@@ -610,8 +602,9 @@ void ManagementWindow::SetPage(int page) {
     DestroyNativeEdits();
   }
   page_ = clamped;
-  const S titles[] = {S::kNavDesktop, S::kNavAdd,       S::kNavAppearance,
-                      S::kNavExtensions, S::kNavSettings, S::kNavAbout};
+  const S titles[] = {S::kNavDesktop, S::kNavLibrary, S::kNavScreens,  S::kNavGeneral,
+                      S::kNavServices, S::kNavAppearance, S::kNavSchemes,
+                      S::kNavAdvanced, S::kNavAbout};
   SetTitle(Utf8ToUtf16(std::string(T(S::kAppTitle)) + " - " + T(titles[page_])));
   if (hwnd_) NotifyWinEvent(EVENT_OBJECT_REORDER, hwnd_, OBJID_CLIENT, CHILDID_SELF);
   Invalidate();
@@ -627,11 +620,14 @@ void ManagementWindow::OnPaint(ui::Canvas& canvas) {
   const ui::Palette& palette = theme().palette;
 
   RenderSidebar(canvas, body);
-  const S titles[] = {S::kNavDesktop, S::kNavAdd,       S::kNavAppearance,
-                      S::kNavExtensions, S::kNavSettings, S::kNavAbout};
-  const S subtitles[] = {S::kPageDesktopSubtitle, S::kPageAddSubtitle,
-                         S::kPageAppearanceSubtitle, S::kPageExtensionsSubtitle,
-                         S::kPageSettingsSubtitle, S::kPageAboutSubtitle};
+  const S titles[] = {S::kNavDesktop, S::kNavLibrary, S::kNavScreens,  S::kNavGeneral,
+                      S::kNavServices, S::kNavAppearance, S::kNavSchemes,
+                      S::kNavAdvanced, S::kNavAbout};
+  const S subtitles[] = {S::kPageDesktopSubtitle, S::kPageLibrarySubtitle,
+                         S::kPageScreensSubtitle, S::kPageGeneralSubtitle,
+                         S::kPageServicesSubtitle, S::kPageAppearanceSubtitle,
+                         S::kPageSchemesSubtitle, S::kPageAdvancedSubtitle,
+                         S::kPageAboutSubtitle};
   RenderHeader(canvas, body, static_cast<int>(titles[page_]), static_cast<int>(subtitles[page_]),
                page_ == 0);
 
@@ -644,11 +640,14 @@ void ManagementWindow::OnPaint(ui::Canvas& canvas) {
   current_clip_ = viewport;
   switch (page_) {
     case 0: content_height = RenderDesktopPage(canvas, viewport, scroll_[page_]); break;
-    case 1: content_height = RenderAddPage(canvas, viewport, scroll_[page_]); break;
-    case 2: content_height = RenderAppearancePage(canvas, viewport, scroll_[page_]); break;
-    case 3: content_height = RenderExtensionsPage(canvas, viewport, scroll_[page_]); break;
-    case 4: content_height = RenderSettingsPage(canvas, viewport, scroll_[page_]); break;
-    case 5: content_height = RenderAboutPage(canvas, viewport, scroll_[page_]); break;
+    case 1: content_height = RenderLibraryPage(canvas, viewport, scroll_[page_]); break;
+    case 2: content_height = RenderScreensPage(canvas, viewport, scroll_[page_]); break;
+    case 3: content_height = RenderGeneralPage(canvas, viewport, scroll_[page_]); break;
+    case 4: content_height = RenderServicesPage(canvas, viewport, scroll_[page_]); break;
+    case 5: content_height = RenderAppearancePage(canvas, viewport, scroll_[page_]); break;
+    case 6: content_height = RenderSchemesPage(canvas, viewport, scroll_[page_]); break;
+    case 7: content_height = RenderAdvancedPage(canvas, viewport, scroll_[page_]); break;
+    case 8: content_height = RenderAboutPage(canvas, viewport, scroll_[page_]); break;
     default: break;
   }
   current_clip_ = body;
@@ -724,10 +723,12 @@ void ManagementWindow::RenderSidebar(ui::Canvas& canvas, const RectF& body) {
   const float nav_x = sidebar.left + 12.0f;
   const float nav_width = sidebar.Width() - 24.0f;
   float nav_y = body.top + 76.0f;
-  const S nav_items[] = {S::kNavDesktop, S::kNavAdd,     S::kNavAppearance,
-                         S::kNavExtensions, S::kNavSettings, S::kNavAbout};
-  const wchar_t glyphs[] = {0xE7F4, 0xE710, 0xE790, 0xE74C, 0xE713, 0xE946};
-  for (int i = 0; i < 6; ++i) {
+  const S nav_items[] = {S::kNavDesktop,  S::kNavLibrary,  S::kNavScreens,
+                         S::kNavGeneral,  S::kNavServices, S::kNavAppearance,
+                         S::kNavSchemes,  S::kNavAdvanced, S::kNavAbout};
+  const wchar_t glyphs[] = {0xE7F4, 0xE8F1, 0xE7F8, 0xE713, 0xE774,
+                            0xE790, 0xE74E, 0xE74C, 0xE946};
+  for (int i = 0; i < 9; ++i) {
     const RectF item{nav_x, nav_y, nav_x + nav_width, nav_y + 36.0f};
     ui::ControlState state;
     state.selected = page_ == i;
@@ -779,7 +780,7 @@ void ManagementWindow::RenderHeader(ui::Canvas& canvas, const RectF& body, int t
     const RectF add_rect{right - add_width, body.top + 22.0f, right, body.top + 54.0f};
     DrawActionButton(canvas, kOpenEditorHeader, editor_rect, WF(S::kEditorOpen),
                      ui::ButtonKind::kSecondary);
-    DrawActionButton(canvas, kAddWidget, add_rect, L"+ " + WF(S::kNavAdd),
+    DrawActionButton(canvas, kAddWidget, add_rect, L"+ " + WF(S::kNavLibrary),
                      ui::ButtonKind::kPrimary);
     right -= total + 16.0f;
   }
@@ -1127,6 +1128,7 @@ float ManagementWindow::RenderDesktopPage(ui::Canvas& canvas, const RectF& viewp
           case config::WidgetType::kCalendar: return L'\uE787';
           case config::WidgetType::kClock: return L'\uE823';
           case config::WidgetType::kData: return L'\uE9D9';
+          case config::WidgetType::kWeather: return L'\uE753';
           default: return L'\uE7C3';
         }
       }();
@@ -1229,10 +1231,10 @@ void ManagementWindow::RenderDesktopProperties(ui::Canvas& canvas, const RectF& 
 
   const float tabs_top = panel.top + 82.0f;
   const float gap = 4.0f;
-  const float tab_width = (panel.Width() - 32.0f - gap * 4.0f) / 5.0f;
+  const float tab_width = (panel.Width() - 32.0f - gap * 5.0f) / 6.0f;
   const S tabs[] = {S::kPropContentTab, S::kPropAppearanceTab, S::kPropPositionTab,
-                    S::kPropInteractionTab, S::kPropLayerTab};
-  for (int i = 0; i < 5; ++i) {
+                    S::kPropInteractionTab, S::kPropLayerTab, S::kPropParamsTab};
+  for (int i = 0; i < 6; ++i) {
     const int id = kPropTabBase + i;
     const RectF tab{panel.left + 16.0f + i * (tab_width + gap), tabs_top,
                     panel.left + 16.0f + i * (tab_width + gap) + tab_width,
@@ -1664,6 +1666,8 @@ float ManagementWindow::RenderPropertiesForTab(ui::Canvas& canvas, const RectF& 
       }
       break;
     }
+    case 5:
+      return RenderComponentSettingsPage(canvas, area, widget);
     default: break;
   }
   return y + property_scroll_ - area.top;
@@ -1691,6 +1695,7 @@ float ManagementWindow::RenderAddPage(ui::Canvas& canvas, const RectF& viewport,
       {S::kTypePomodoro, S::kAddPomodoroDesc, config::WidgetType::kPomodoro, 0xE916},
       {S::kTypeQuickLaunch, S::kAddQuickLaunchDesc, config::WidgetType::kQuickLaunch,
        0xE774},
+      {S::kAddWeatherTitle, S::kAddWeatherDesc, config::WidgetType::kWeather, 0xE753},
   };
   float y = viewport.top - scroll;
   int index = 0;
@@ -2760,7 +2765,7 @@ bool ManagementWindow::OnKeyDown(UINT virtual_key, UINT repeat_count, UINT flags
   }
   if ((flags & (1u << 29)) != 0 && (GetKeyState(VK_CONTROL) & 0x8000)) {
     if (virtual_key == VK_TAB) {
-      SetPage((page_ + 1) % 6);
+      SetPage((page_ + 1) % 9);
       return true;
     }
   }
@@ -2917,7 +2922,7 @@ void ManagementWindow::Activate(int id) {
     SetPage(id - kNavBase);
     return;
   }
-  if (id >= kPopupItemBase) {
+  if (popup_.owner != 0 && id >= kPopupItemBase) {
     const int index = id - kPopupItemBase;
     if (index >= 0 && index < static_cast<int>(popup_.entries.size())) {
       popup_.selected = index;
@@ -2939,19 +2944,20 @@ void ManagementWindow::Activate(int id) {
     }
     return;
   }
-  if (id >= kPropTabBase && id < kPropTabBase + 5) {
+  if (id >= kPropTabBase && id < kPropTabBase + 6) {
     property_tab_ = id - kPropTabBase;
     // 切换标签不销毁草稿：字段原始值保存在 WidgetDraft.fields 中。
     Invalidate();
     return;
   }
-  if (id >= kAddTypeBase && id < kAddTypeBase + 8) {
+  if (id >= kAddTypeBase && id < kAddTypeBase + 9) {
     const config::WidgetType types[] = {config::WidgetType::kNote, config::WidgetType::kTodo,
                                         config::WidgetType::kCalendar,
                                         config::WidgetType::kClock, config::WidgetType::kData,
                                         config::WidgetType::kCountdown,
                                         config::WidgetType::kPomodoro,
-                                        config::WidgetType::kQuickLaunch};
+                                        config::WidgetType::kQuickLaunch,
+                                        config::WidgetType::kWeather};
     AddWidget(types[id - kAddTypeBase]);
     return;
   }
@@ -2997,6 +3003,21 @@ void ManagementWindow::Activate(int id) {
     SetWeekStart(id == kWeekBase ? calendar::WeekStart::kMonday
                                  : calendar::WeekStart::kSunday);
     return;
+  }
+  if (id >= kComponentFieldBase && id < kComponentFieldBase + 256) {
+    if (HandleComponentSettingAction(id)) return;
+  }
+  // 快捷启动的每行按钮使用 20 个连续 ID；先换算到对应基址，复用统一 case。
+  if (id >= kLaunchEditBase && id < kLaunchDownBase + 20) {
+    int base = 0;
+    if (id >= kLaunchEditBase && id < kLaunchEditBase + 20) base = kLaunchEditBase;
+    if (id >= kLaunchDeleteBase && id < kLaunchDeleteBase + 20) base = kLaunchDeleteBase;
+    if (id >= kLaunchUpBase && id < kLaunchUpBase + 20) base = kLaunchUpBase;
+    if (id >= kLaunchDownBase && id < kLaunchDownBase + 20) base = kLaunchDownBase;
+    if (base != 0) {
+      launch_action_index_ = id - base;
+      id = base;
+    }
   }
   switch (id) {
     case kOpenEditor:
@@ -3217,12 +3238,17 @@ void ManagementWindow::Activate(int id) {
     case kLaunchUpBase:
     case kLaunchDownBase: {
       config::Widget* widget = DraftWidget();
-      if (!widget) return;
+      if (!widget) {
+        launch_action_index_ = -1;
+        return;
+      }
       int base = kLaunchEditBase;
-      if (id >= kLaunchDeleteBase && id < kLaunchDeleteBase + 200) base = kLaunchDeleteBase;
-      if (id >= kLaunchUpBase && id < kLaunchUpBase + 200) base = kLaunchUpBase;
-      if (id >= kLaunchDownBase && id < kLaunchDownBase + 200) base = kLaunchDownBase;
-      const int index = id - base;
+      if (id >= kLaunchDeleteBase && id < kLaunchDeleteBase + 20) base = kLaunchDeleteBase;
+      if (id >= kLaunchUpBase && id < kLaunchUpBase + 20) base = kLaunchUpBase;
+      if (id >= kLaunchDownBase && id < kLaunchDownBase + 20) base = kLaunchDownBase;
+      const int index =
+          launch_action_index_ >= 0 ? launch_action_index_ : id - base;
+      launch_action_index_ = -1;
       if (index < 0 || index >= static_cast<int>(widget->launches.size())) return;
       if (base == kLaunchDeleteBase) {
         widget->launches.erase(widget->launches.begin() + index);
@@ -3401,11 +3427,13 @@ void ManagementWindow::Activate(int id) {
     case kCopyDiag: CopyDiagnostics(); return;
     case kExportDiag: ExportDiagnostics(); return;
     case kOpenConfig: host_->OpenConfigFolder(); return;
-    case kSettingsOpenAppearance: SetPage(2); return;
-    case kSettingsOpenExtensions: SetPage(3); return;
-    case kSettingsOpenAbout: SetPage(5); return;
+    case kSettingsOpenAppearance: SetPage(5); return;
+    case kSettingsOpenExtensions: SetPage(7); return;
+    case kSettingsOpenAbout: SetPage(8); return;
     case kTrashEmpty: EmptyTrash(); return;
-    default: break;
+    default:
+      if (HandlePageAction(id)) return;
+      break;
   }
   SetStatus(WF(S::kStatusLoaded));
 }
@@ -3569,6 +3597,75 @@ bool ManagementWindow::CommitDraft(WidgetDraft& draft, std::string* error) {
           widget.pomodoro_remaining_ms > 240 * 60000) {
         widget.pomodoro_remaining_ms = duration;
       }
+    }
+  }
+
+  const std::vector<widget::Field>& component_fields = widget::Fields(widget.type);
+  for (size_t i = 0; i < component_fields.size(); ++i) {
+    const int id = kComponentFieldBase + static_cast<int>(i);
+    std::string value;
+    if (!read_field(id, &value)) continue;
+    std::string field_error;
+    if (!widget::SetFieldValue(&widget, component_fields[i], value, &field_error)) {
+      return fail(id, field_error.empty() ? i18n::T(i18n::S::kParamsInvalid) : field_error);
+    }
+  }
+
+  if (const widget::ListSpec* list_spec = widget::List(widget.type)) {
+    json::Document document;
+    std::string list_error;
+    if (!json::Document::Parse(widget.settings_json.empty() ? "{}" : widget.settings_json,
+                               json::Limits{}, &document, &list_error) ||
+        !document.root() || !cJSON_IsObject(document.root())) {
+      return fail(0, list_error);
+    }
+    cJSON* array =
+        cJSON_GetObjectItemCaseSensitive(document.root(), list_spec->array_key);
+    if (array && cJSON_IsArray(array)) {
+      const int count = std::min(cJSON_GetArraySize(array), list_spec->maximum_items);
+      for (int row = 0; row < count; ++row) {
+        cJSON* item = cJSON_GetArrayItem(array, row);
+        if (!item) continue;
+        for (size_t column = 0; column < list_spec->fields.size(); ++column) {
+          const widget::ListField& field = list_spec->fields[column];
+          const int id = kListEditBase + row * 8 + static_cast<int>(column);
+          std::string value;
+          if (!read_field(id, &value)) continue;
+          if (value.size() > static_cast<size_t>(field.maximum_length)) {
+            return fail(id, i18n::T(i18n::S::kListInvalid));
+          }
+          if (field.numeric) {
+            char* end = nullptr;
+            const long day_value = std::strtol(value.c_str(), &end, 10);
+            if (!end || *end != '\0' || day_value < 1 || day_value > 7) {
+              return fail(id, i18n::T(i18n::S::kListInvalid));
+            }
+            cJSON_DeleteItemFromObjectCaseSensitive(item, field.key);
+            cJSON_AddNumberToObject(item, field.key, day_value);
+            continue;
+          }
+          const bool time_field = std::string(field.key) == "start" ||
+                                  std::string(field.key) == "end";
+          const bool date_field = std::string(field.key) == "date";
+          if (time_field && !value.empty()) {
+            if (value.size() != 5 || value[2] != ':' ||
+                !std::isdigit(static_cast<unsigned char>(value[0])) ||
+                !std::isdigit(static_cast<unsigned char>(value[1])) ||
+                !std::isdigit(static_cast<unsigned char>(value[3])) ||
+                !std::isdigit(static_cast<unsigned char>(value[4]))) {
+              return fail(id, i18n::T(i18n::S::kListInvalid));
+            }
+          }
+          if (date_field && !value.empty()) {
+            if (value.size() != 10 || value[4] != '-' || value[7] != '-') {
+              return fail(id, i18n::T(i18n::S::kListInvalid));
+            }
+          }
+          cJSON_DeleteItemFromObjectCaseSensitive(item, field.key);
+          cJSON_AddStringToObject(item, field.key, value.c_str());
+        }
+      }
+      widget.settings_json = json::PrintUnformatted(document.root());
     }
   }
 
@@ -4022,8 +4119,9 @@ bool ManagementWindow::CapturePageToPng(const std::filesystem::path& path, int p
   target->BeginDraw();
   canvas.Clear(theme().palette.window);
   OnPaint(canvas);
-  const S titles[] = {S::kNavDesktop, S::kNavAdd,       S::kNavAppearance,
-                      S::kNavExtensions, S::kNavSettings, S::kNavAbout};
+  const S titles[] = {S::kNavDesktop, S::kNavLibrary, S::kNavScreens,  S::kNavGeneral,
+                      S::kNavServices, S::kNavAppearance, S::kNavSchemes,
+                      S::kNavAdvanced, S::kNavAbout};
   const std::wstring title =
       Utf8ToUtf16(std::string(T(S::kAppTitle)) + " - " + T(titles[page]));
   ui::DrawChrome(canvas, theme().palette, tokens(), ui::LayoutChrome(width_dip, tokens()), title,
@@ -4079,6 +4177,301 @@ bool ManagementWindow::CapturePageToPng(const std::filesystem::path& path, int p
   return true;
 }
 
+bool ManagementWindow::RunInteractionSelfTest(std::string* error) {
+  if (!host_ || !hwnd_) {
+    if (error) *error = "management host is not ready";
+    return false;
+  }
+  SetPage(0);
+  const config::Widget* link = nullptr;
+  for (const config::Widget& widget : host_->Config().widgets) {
+    if (widget.type == config::WidgetType::kLinks) link = &widget;
+  }
+  if (!link) {
+    std::string add_error;
+    if (!host_->AddWidget(config::WidgetType::kLinks, &add_error)) {
+      if (error) *error = add_error;
+      return false;
+    }
+    for (const config::Widget& widget : host_->Config().widgets) {
+      if (widget.type == config::WidgetType::kLinks) link = &widget;
+    }
+  }
+  if (!link) {
+    if (error) *error = "cannot create links widget";
+    return false;
+  }
+  const std::string widget_id = link->id;
+  SelectWidget(widget_id);
+  property_tab_ = 5;
+  RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+  const auto click = [this](int id) {
+    const HitTarget* target = nullptr;
+    for (const HitTarget& hit : hits_) {
+      if (hit.id == id) {
+        target = &hit;
+        break;
+      }
+    }
+    if (!target) return false;
+    const HitTarget* verify = HitTest(target->rect.Center().x, target->rect.Center().y);
+    if (!verify || verify->id != id) {
+      LogInfo("ui.self_test.hit_mismatch",
+              {{"wanted", std::to_string(id)},
+               {"actual", verify ? std::to_string(verify->id) : std::string("none")}});
+      return false;
+    }
+    // 命中区域已确认后发送真实鼠标消息，验证“命中 → 按下/抬起 → Activate”整条链路。
+    const float scale = static_cast<float>(GetDpiForWindow(hwnd_)) / 96.0f;
+    const int x = static_cast<int>(std::lround(target->rect.Center().x * scale));
+    const int y = static_cast<int>(std::lround(target->rect.Center().y * scale));
+    const LPARAM position = MAKELPARAM(x, y);
+    SendMessageW(hwnd_, WM_LBUTTONDOWN, MK_LBUTTON, position);
+    SendMessageW(hwnd_, WM_LBUTTONUP, 0, position);
+    RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+    return true;
+  };
+  const auto item_count = [&]() -> int {
+    const config::Widget* current = host_->Config().FindWidget(widget_id);
+    if (!current) return -1;
+    json::Document document;
+    if (!json::Document::Parse(current->settings_json.empty() ? "{}" : current->settings_json,
+                               json::Limits{}, &document, nullptr) ||
+        !document.root()) {
+      return -1;
+    }
+    const cJSON* items = cJSON_GetObjectItemCaseSensitive(document.root(), "items");
+    return items && cJSON_IsArray(items) ? cJSON_GetArraySize(items) : 0;
+  };
+  if (item_count() != 0) {
+    if (error) *error = "links self-test requires an empty list";
+    return false;
+  }
+  if (!click(kListAdd)) {
+    if (error) *error = "add-item hit region is missing";
+    return false;
+  }
+  if (item_count() != 1) {
+    const config::Widget* current = host_->Config().FindWidget(widget_id);
+    LogInfo("ui.self_test.debug",
+            {{"draft", CurrentDraft() ? "1" : "0"},
+             {"selected", selected_widget_id_},
+             {"type", current ? current->type_name : std::string("missing")},
+             {"status", page_status_},
+             {"status_error", page_status_error_ ? "1" : "0"},
+             {"items", std::to_string(item_count())}});
+    if (error) *error = "clicking add did not create an item";
+    return false;
+  }
+  if (!click(kListRemoveBase)) {
+    if (error) *error = "remove-item hit region is missing";
+    return false;
+  }
+  if (item_count() != 0) {
+    if (error) *error = "clicking remove did not delete the item";
+    return false;
+  }
+
+  // 页面动作回归：屏幕页调整列数并应用，确认按钮确实进入 ManagementHost 写入，
+  // 而不是被弹窗/其它 ID 区间提前吞掉。
+  if (!host_->Config().screens.empty()) {
+    const std::string screen_id = host_->Config().screens.front().id;
+    const double original_gap = host_->Config().screens.front().region.gap;
+    SetPage(2);
+    RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+    if (!click(kScreenGapMinus)) {
+      if (error) *error = "gap-minus hit region is missing";
+      return false;
+    }
+    if (!click(kScreenApply)) {
+      if (error) *error = "screen-apply hit region is missing";
+      return false;
+    }
+    const config::ScreenLayout* screen = host_->Config().FindScreen(screen_id);
+    if (!screen || std::fabs(screen->region.gap - (original_gap - 2.0)) > 0.01) {
+      LogInfo("ui.self_test.screen_debug",
+              {{"screens", std::to_string(host_->Config().screens.size())},
+               {"draft_id", screen_draft_id_},
+               {"draft_gap", std::to_string(screen_draft_.gap)},
+               {"popup", std::to_string(popup_.owner)},
+               {"saved_gap", screen ? std::to_string(screen->region.gap)
+                                    : std::string("missing")},
+               {"status", page_status_}});
+      if (error) *error = "screen apply did not persist the new gap";
+      return false;
+    }
+    SetPage(2);
+    RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+    if (!click(kScreenGapPlus)) {
+      if (error) *error = "gap-plus hit region is missing";
+      return false;
+    }
+    if (!click(kScreenApply)) {
+      if (error) *error = "screen-apply restore hit region is missing";
+      return false;
+    }
+    screen = host_->Config().FindScreen(screen_id);
+    if (!screen || std::fabs(screen->region.gap - original_gap) > 0.01) {
+      if (error) *error = "screen apply restore failed";
+      return false;
+    }
+  }
+
+  // 快捷启动行按钮回归：第二行删除必须映射到索引 1，而不是只响应索引 0。
+  const config::Widget* launch = nullptr;
+  for (const config::Widget& widget : host_->Config().widgets) {
+    if (widget.type == config::WidgetType::kQuickLaunch) launch = &widget;
+  }
+  if (!launch) {
+    std::string add_error;
+    if (!host_->AddWidget(config::WidgetType::kQuickLaunch, &add_error)) {
+      if (error) *error = add_error;
+      return false;
+    }
+    for (const config::Widget& widget : host_->Config().widgets) {
+      if (widget.type == config::WidgetType::kQuickLaunch) launch = &widget;
+    }
+  }
+  if (launch) {
+    config::Widget updated = *launch;
+    updated.launches.clear();
+    for (int i = 0; i < 2; ++i) {
+      config::LaunchItem item;
+      item.id = "self-test-" + std::to_string(i);
+      item.name = "Item " + std::to_string(i);
+      item.target = "C:\\Windows\\notepad.exe";
+      item.kind = "app";
+      updated.launches.push_back(item);
+    }
+    std::string apply_error;
+    if (!host_->ApplyWidget(updated, &apply_error)) {
+      if (error) *error = apply_error;
+      return false;
+    }
+    SelectWidget(updated.id);
+    SetPage(0);
+    property_tab_ = 0;
+    RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+    if (!click(kLaunchDeleteBase + 1)) {
+      const config::Widget* current = host_->Config().FindWidget(updated.id);
+      std::string ids;
+      for (const HitTarget& hit : hits_) {
+        if (hit.id >= 780 && hit.id < 910) {
+          if (!ids.empty()) ids += ",";
+          ids += std::to_string(hit.id);
+        }
+      }
+      LogInfo("ui.self_test.launch_debug",
+              {{"launches", std::to_string(current ? current->launches.size() : 0)},
+               {"draft_launches",
+                std::to_string(DraftWidget() ? DraftWidget()->launches.size() : 0)},
+               {"hits", std::to_string(hits_.size())},
+               {"ids", ids},
+               {"tab", std::to_string(property_tab_)}});
+      if (error) *error = "second launch-row delete hit is missing";
+      return false;
+    }
+    if (!click(kDraftApply)) {
+      if (error) *error = "apply-properties hit is missing";
+      return false;
+    }
+    const config::Widget* applied = host_->Config().FindWidget(updated.id);
+    if (!applied || applied->launches.size() != 1 ||
+        applied->launches.front().id != "self-test-0") {
+      if (error) *error = "launch-row delete did not remove index 1";
+      return false;
+    }
+  }
+
+  // 组件库首张类型卡的添加按钮回归：必须进入 AddWidgetOnScreen 并增加组件。
+  const size_t widgets_before = host_->Config().widgets.size();
+  SetPage(1);
+  RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+  if (!click(kLibTypeBase)) {
+    if (error) *error = "library type card hit is missing";
+    return false;
+  }
+  if (!click(kLibAdd)) {
+    if (error) *error = "library add hit is missing";
+    return false;
+  }
+  if (host_->Config().widgets.size() != widgets_before + 1) {
+    if (error) *error = "library add did not create a widget";
+    return false;
+  }
+
+  // AI 连接页“新建 → 保存”回归：保存必须真正写入 ai.json 配置。
+  if (ai::Service* service = host_->Ai()) {
+    const size_t connections_before = service->Config().config().connections.size();
+    SetPage(4);
+    RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+    if (!click(kAiAdd)) {
+      if (error) *error = "AI add hit is missing";
+      return false;
+    }
+    scroll_[4] = 10000.0f;
+    RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+    if (!click(kAiSave)) {
+      if (error) *error = "AI save hit is missing";
+      return false;
+    }
+    if (service->Config().config().connections.size() != connections_before + 1) {
+      if (error) *error = "AI save did not create a connection";
+      return false;
+    }
+    if (!click(kAiTest)) {
+      if (error) *error = "AI test hit is missing";
+      return false;
+    }
+    if (!page_status_error_ || page_status_.empty()) {
+      if (error) *error = "AI test without a key did not report an error";
+      return false;
+    }
+  }
+
+  // 配置方案保存/删除回归：保存按钮必须写盘，删除按钮必须移除对应方案。
+  const std::vector<SchemeSummary> schemes_before = host_->LayoutSchemes();
+  SetPage(6);
+  scheme_name_ = "self-test-scheme";
+  RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+  if (!click(kSchemeSave)) {
+    if (error) *error = "scheme save hit is missing";
+    return false;
+  }
+  if (host_->LayoutSchemes().size() != schemes_before.size() + 1) {
+    if (error) *error = "scheme save did not create a scheme";
+    return false;
+  }
+  const std::filesystem::path export_path =
+      host_->Config().config_dir / L"self-test-scheme-export.json";
+  std::string scheme_error;
+  if (!host_->ExportLayoutScheme("self-test-scheme", export_path, &scheme_error)) {
+    if (error) *error = "scheme export failed: " + scheme_error;
+    return false;
+  }
+  RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+  if (!click(kSchemeDeleteBase)) {
+    if (error) *error = "scheme delete hit is missing";
+    return false;
+  }
+  if (host_->LayoutSchemes().size() != schemes_before.size()) {
+    if (error) *error = "scheme delete did not remove the scheme";
+    return false;
+  }
+  if (!host_->ImportLayoutScheme(export_path, &scheme_error)) {
+    if (error) *error = "scheme import failed: " + scheme_error;
+    return false;
+  }
+  if (host_->LayoutSchemes().size() != schemes_before.size() + 1) {
+    if (error) *error = "scheme import did not restore the scheme";
+    return false;
+  }
+  host_->DeleteLayoutScheme("self-test-scheme", &scheme_error);
+  std::error_code cleanup_error;
+  std::filesystem::remove(export_path, cleanup_error);
+  return true;
+}
+
 bool ManagementWindow::CapturePages(const std::filesystem::path& directory,
                                     std::string* error) {
   if (!host_) {
@@ -4096,7 +4489,7 @@ bool ManagementWindow::CapturePages(const std::filesystem::path& directory,
   const i18n::Locale locales[] = {i18n::Locale::kZhCN, i18n::Locale::kEnUS};
   for (int t = 0; t < 2; ++t) {
     i18n::SetLocale(locales[0]);
-    for (int page = 0; page < 6; ++page) {
+    for (int page = 0; page < 9; ++page) {
       std::filesystem::path path =
           directory / (std::string("manager-") + theme_names[t] + "-zh-p" +
                        std::to_string(page) + ".png");
@@ -4109,7 +4502,7 @@ bool ManagementWindow::CapturePages(const std::filesystem::path& directory,
       }
     }
     i18n::SetLocale(locales[1]);
-    for (int page = 0; page < 6; ++page) {
+    for (int page = 0; page < 9; ++page) {
       std::filesystem::path path =
           directory / (std::string("manager-") + theme_names[t] + "-en-p" +
                        std::to_string(page) + ".png");
@@ -4189,9 +4582,9 @@ bool ManagementWindow::AccessibleChild(int index, ui::AccessibleNode* node) cons
       node->selected = false;
       node->name = WF(S::kTrashRestore);
     }
-  } else if (hit.id >= kPropTabBase && hit.id < kPropTabBase + 5) {
+  } else if (hit.id >= kPropTabBase && hit.id < kPropTabBase + 6) {
     node->selected = property_tab_ == hit.id - kPropTabBase;
-  } else if (hit.id >= kNavBase && hit.id < kNavBase + 6) {
+  } else if (hit.id >= kNavBase && hit.id < kNavBase + 9) {
     node->selected = page_ == hit.id - kNavBase;
   } else if (hit.id == kThemeBase || (hit.id > kThemeBase && hit.id < kThemeBase + 3)) {
     const int selected = host_ && host_->Settings().ui_theme == "dark"

@@ -103,35 +103,59 @@ bool CheckId(const std::string& id) {
 
 bool ParseWidgetType(const std::string& name, WidgetType* type) {
   if (!type) return false;
-  if (name == "rect") {
-    *type = WidgetType::kRect;
-  } else if (name == "text") {
-    *type = WidgetType::kText;
-  } else if (name == "clock") {
-    *type = WidgetType::kClock;
-  } else if (name == "image") {
-    *type = WidgetType::kImage;
-  } else if (name == "data") {
-    *type = WidgetType::kData;
-  } else if (name == "plugin") {
-    *type = WidgetType::kPlugin;
-  } else if (name == "note") {
-    *type = WidgetType::kNote;
-  } else if (name == "todo") {
-    *type = WidgetType::kTodo;
-  } else if (name == "calendar") {
-    *type = WidgetType::kCalendar;
-  } else if (name == "countdown") {
-    *type = WidgetType::kCountdown;
-  } else if (name == "pomodoro") {
-    *type = WidgetType::kPomodoro;
-  } else if (name == "quick-launch" || name == "quick_launch") {
-    *type = WidgetType::kQuickLaunch;
-  } else if (name == "template") {
-    *type = WidgetType::kTemplate;
-  } else {
-    return false;
+  static const std::map<std::string, WidgetType> kTypes = {
+      {"rect", WidgetType::kRect},
+      {"text", WidgetType::kText},
+      {"clock", WidgetType::kClock},
+      {"image", WidgetType::kImage},
+      {"data", WidgetType::kData},
+      {"plugin", WidgetType::kPlugin},
+      {"note", WidgetType::kNote},
+      {"todo", WidgetType::kTodo},
+      {"calendar", WidgetType::kCalendar},
+      {"countdown", WidgetType::kCountdown},
+      {"pomodoro", WidgetType::kPomodoro},
+      {"quick-launch", WidgetType::kQuickLaunch},
+      {"quick_launch", WidgetType::kQuickLaunch},
+      {"template", WidgetType::kTemplate},
+      {"weather", WidgetType::kWeather},
+      {"analog-clock", WidgetType::kAnalogClock},
+      {"date", WidgetType::kDate},
+      {"schedule", WidgetType::kSchedule},
+      {"stopwatch", WidgetType::kStopwatch},
+      {"habit", WidgetType::kHabit},
+      {"timetable", WidgetType::kTimetable},
+      {"goal", WidgetType::kGoal},
+      {"battery", WidgetType::kBattery},
+      {"control-center", WidgetType::kControlCenter},
+      {"toggle", WidgetType::kToggle},
+      {"folder", WidgetType::kFolder},
+      {"links", WidgetType::kLinks},
+      {"search", WidgetType::kSearch},
+      {"media", WidgetType::kMedia},
+      {"slideshow", WidgetType::kSlideshow},
+      {"quote", WidgetType::kQuote},
+      {"calculator", WidgetType::kCalculator},
+      {"converter", WidgetType::kConverter},
+      {"color-picker", WidgetType::kColorPicker},
+      {"clipboard", WidgetType::kClipboard},
+      {"translate", WidgetType::kTranslate},
+      {"ai-chat", WidgetType::kAiChat},
+      {"dice", WidgetType::kDice},
+      {"game-2048", WidgetType::kGame2048},
+      {"minesweeper", WidgetType::kMinesweeper},
+      {"tic-tac-toe", WidgetType::kTicTacToe},
+      {"stack", WidgetType::kStack},
+      {"group", WidgetType::kGroup},
+      {"glass", WidgetType::kGlass},
+  };
+  const auto found = kTypes.find(name);
+  if (found != kTypes.end()) {
+    *type = found->second;
+    return true;
   }
+  // 未知类型保留名称并标记 kUnknown；宿主不创建窗口，但配置和内容不丢失。
+  *type = WidgetType::kUnknown;
   return true;
 }
 
@@ -150,8 +174,39 @@ const char* WidgetTypeName(WidgetType type) {
     case WidgetType::kPomodoro: return "pomodoro";
     case WidgetType::kQuickLaunch: return "quick-launch";
     case WidgetType::kTemplate: return "template";
+    case WidgetType::kWeather: return "weather";
+    case WidgetType::kAnalogClock: return "analog-clock";
+    case WidgetType::kDate: return "date";
+    case WidgetType::kSchedule: return "schedule";
+    case WidgetType::kStopwatch: return "stopwatch";
+    case WidgetType::kHabit: return "habit";
+    case WidgetType::kTimetable: return "timetable";
+    case WidgetType::kGoal: return "goal";
+    case WidgetType::kBattery: return "battery";
+    case WidgetType::kControlCenter: return "control-center";
+    case WidgetType::kToggle: return "toggle";
+    case WidgetType::kFolder: return "folder";
+    case WidgetType::kLinks: return "links";
+    case WidgetType::kSearch: return "search";
+    case WidgetType::kMedia: return "media";
+    case WidgetType::kSlideshow: return "slideshow";
+    case WidgetType::kQuote: return "quote";
+    case WidgetType::kCalculator: return "calculator";
+    case WidgetType::kConverter: return "converter";
+    case WidgetType::kColorPicker: return "color-picker";
+    case WidgetType::kClipboard: return "clipboard";
+    case WidgetType::kTranslate: return "translate";
+    case WidgetType::kAiChat: return "ai-chat";
+    case WidgetType::kDice: return "dice";
+    case WidgetType::kGame2048: return "game-2048";
+    case WidgetType::kMinesweeper: return "minesweeper";
+    case WidgetType::kTicTacToe: return "tic-tac-toe";
+    case WidgetType::kStack: return "stack";
+    case WidgetType::kGroup: return "group";
+    case WidgetType::kGlass: return "glass";
+    case WidgetType::kUnknown: return "unknown";
   }
-  return "text";
+  return "unknown";
 }
 
 namespace {
@@ -601,6 +656,70 @@ bool ReadSettings(const cJSON* widget, const cJSON* settings, Widget* out,
     if (get_bool("panel", &panel)) out->panel = panel;
     double radius = out->panel_radius;
     if (get_number("radius", &radius) && radius >= 0 && radius <= 128) out->panel_radius = radius;
+  } else if (out->type == WidgetType::kWeather) {
+    reject_unknown({"location", "latitude", "longitude", "unit", "refresh_minutes",
+                    "font_family", "font_size", "font_weight", "align", "color",
+                    "opacity", "radius", "panel", "padding"});
+    std::string location;
+    if (get_string("location", &location)) {
+      if (location.empty() || location.size() > 96) {
+        errors->push_back(MakeError("widget.json", settings_path + ".location",
+                                    "1..96 bytes", std::to_string(location.size()),
+                                    "weather location is invalid"));
+      } else {
+        out->weather_location = location;
+      }
+    }
+    double latitude = out->weather_latitude;
+    if (get_number("latitude", &latitude)) {
+      if (!std::isfinite(latitude) || latitude < -90.0 || latitude > 90.0) {
+        errors->push_back(MakeError("widget.json", settings_path + ".latitude",
+                                    "-90..90", FormatDouble(latitude),
+                                    "weather latitude out of range"));
+      } else {
+        out->weather_latitude = latitude;
+      }
+    }
+    double longitude = out->weather_longitude;
+    if (get_number("longitude", &longitude)) {
+      if (!std::isfinite(longitude) || longitude < -180.0 || longitude > 180.0) {
+        errors->push_back(MakeError("widget.json", settings_path + ".longitude",
+                                    "-180..180", FormatDouble(longitude),
+                                    "weather longitude out of range"));
+      } else {
+        out->weather_longitude = longitude;
+      }
+    }
+    std::string unit;
+    if (get_string("unit", &unit)) {
+      if (unit != "celsius" && unit != "fahrenheit") {
+        errors->push_back(MakeError("widget.json", settings_path + ".unit",
+                                    "celsius|fahrenheit", unit,
+                                    "unsupported weather unit"));
+      } else {
+        out->weather_unit = unit;
+      }
+    }
+    double refresh = out->weather_refresh_minutes;
+    if (get_number("refresh_minutes", &refresh) && std::isfinite(refresh) &&
+        refresh >= 5 && refresh <= 120 && std::floor(refresh) == refresh) {
+      out->weather_refresh_minutes = static_cast<int>(refresh);
+    } else if (Opt(settings, "refresh_minutes")) {
+      errors->push_back(MakeError("widget.json", settings_path + ".refresh_minutes",
+                                  "5..120 whole minutes", FormatDouble(refresh),
+                                  "weather refresh interval out of range"));
+    }
+    get_string("font_family", &out->font_family);
+    double font_size = out->font_size;
+    if (get_number("font_size", &font_size) && font_size >= 6 && font_size <= 256) {
+      out->font_size = font_size;
+    }
+    std::string color;
+    if (get_string("color", &color) && !color.empty()) out->color = color;
+    bool panel = out->panel;
+    if (get_bool("panel", &panel)) out->panel = panel;
+    double radius = out->panel_radius;
+    if (get_number("radius", &radius) && radius >= 0 && radius <= 128) out->panel_radius = radius;
   } else if (out->type == WidgetType::kCalendar) {
     reject_unknown({"font_family", "font_size", "font_weight", "color", "opacity",
                     "radius", "panel", "padding"});
@@ -870,6 +989,64 @@ bool ReadSettings(const cJSON* widget, const cJSON* settings, Widget* out,
                                     "plugin settings are too large"));
       }
     }
+  } else {
+    // 0.2.0 新组件与未知类型：通用外观键在这里读取，类型专属参数保存在
+    // settings 对象中，由组件模块按自己的上下界逐键校验。未知类型同样保留
+    // 原始设置，升级/回退不会丢失用户配置。
+    reject_unknown({"settings", "font_family", "font_size", "font_weight", "align",
+                    "color", "opacity", "radius", "panel", "padding"});
+    get_string("font_family", &out->font_family);
+    double font_size = out->font_size;
+    if (get_number("font_size", &font_size) && font_size >= 6 && font_size <= 256) {
+      out->font_size = font_size;
+    }
+    int weight = out->font_weight;
+    if (ReadOptionalInt(settings, "font_weight", settings_path, &weight, &error) &&
+        weight >= 100 && weight <= 900 && weight % 100 == 0) {
+      out->font_weight = weight;
+    }
+    std::string align;
+    if (get_string("align", &align) && !align.empty() && ParseTextAlign(align, &out->align)) {
+      // parsed
+    } else if (!align.empty()) {
+      errors->push_back(MakeError("widget.json", settings_path + ".align", "left|center|right",
+                                  align, "invalid alignment"));
+    }
+    std::string color;
+    if (get_string("color", &color) && !color.empty()) out->color = color;
+    double opacity = 1.0;
+    if (get_number("opacity", &opacity) && opacity >= 0 && opacity <= 1) {
+      out->text_opacity = opacity;
+    }
+    bool panel = out->panel;
+    if (get_bool("panel", &panel)) out->panel = panel;
+    double radius = out->panel_radius;
+    if (get_number("radius", &radius) && radius >= 0 && radius <= 128) {
+      out->panel_radius = radius;
+    }
+    double padding = out->padding;
+    if (get_number("padding", &padding) && padding >= 0 && padding <= 64) {
+      out->padding = padding;
+    }
+    const cJSON* opaque = settings ? Opt(settings, "settings") : nullptr;
+    if (opaque) {
+      if (!cJSON_IsObject(opaque)) {
+        errors->push_back(MakeError("widget.json", settings_path + ".settings", "object",
+                                    json::TypeName(opaque), "component settings must be an object"));
+      } else {
+        out->settings_json = json::PrintUnformatted(opaque);
+        if (out->settings_json.size() > 32 * 1024) {
+          errors->push_back(MakeError("widget.json", settings_path + ".settings",
+                                      "at most 32 KiB",
+                                      std::to_string(out->settings_json.size()),
+                                      "component settings are too large"));
+        }
+        if (!IsValidUtf8(out->settings_json)) {
+          errors->push_back(MakeError("widget.json", settings_path + ".settings", "UTF-8", "",
+                                      "component settings are not valid UTF-8"));
+        }
+      }
+    }
   }
   if (!out->font_family.empty() && out->font_family.size() > 128) {
     errors->push_back(MakeError("widget.json", settings_path + ".font_family",
@@ -884,6 +1061,96 @@ bool ReadSettings(const cJSON* widget, const cJSON* settings, Widget* out,
     // Type conversion helper errors are reported once above; avoid losing context.
   }
   return true;
+}
+
+bool CheckScreenId(const std::string& id) {
+  return !id.empty() && id.size() <= 128 && IsValidUtf8(id);
+}
+
+bool ReadPlacementObject(const cJSON* object, const std::string& path, const std::string& file,
+                         bool require_screen, Widget* out, std::vector<LoadError>* errors,
+                         bool collapse) {
+  if (!object || !cJSON_IsObject(object)) {
+    errors->push_back(MakeError(file, path, "object", json::TypeName(object),
+                                "placement must be an object"));
+    return false;
+  }
+  std::string error;
+  std::string screen;
+  std::string region = "main";
+  int column = 0;
+  int row = 0;
+  int columns = 2;
+  int rows = 2;
+  const bool ok =
+      ReadOptionalString(object, "screen", path, &screen, &error) &&
+      ReadOptionalString(object, "region", path, &region, &error) &&
+      ReadOptionalInt(object, "column", path, &column, &error) &&
+      ReadOptionalInt(object, "row", path, &row, &error) &&
+      ReadOptionalInt(object, "columns", path, &columns, &error) &&
+      ReadOptionalInt(object, "rows", path, &rows, &error);
+  if (!ok) {
+    errors->push_back(MakeError(file, path, "screen/region/column/row/columns/rows", "", error));
+    return false;
+  }
+  if (require_screen && !CheckScreenId(screen)) {
+    errors->push_back(MakeError(file, path + ".screen", "1..128 UTF-8 bytes", screen,
+                                "grid placement requires a screen id"));
+  }
+  if (!CheckScreenId(region) || region.size() > 64) {
+    errors->push_back(MakeError(file, path + ".region", "1..64 UTF-8 bytes", region,
+                                "invalid region id"));
+  }
+  if (column < 0 || column > 63 || row < 0 || row > 63) {
+    errors->push_back(MakeError(file, path, "0..63 column/row",
+                                Format("%d/%d", column, row), "grid coordinate out of range"));
+  }
+  if (columns < 1 || columns > 16 || rows < 1 || rows > 16 ||
+      !layout::LegalSpan(layout::Span{columns, rows})) {
+    errors->push_back(MakeError(file, path, "legal span up to 16x16",
+                                Format("%dx%d", columns, rows), "illegal grid span"));
+  }
+  if (!collapse) {
+    out->screen_id = screen;
+    out->region_id = region;
+    out->grid_column = column;
+    out->grid_row = row;
+    out->span_columns = columns;
+    out->span_rows = rows;
+  } else {
+    out->has_collapse_bookmark = true;
+    out->collapse_screen_id = screen;
+    out->collapse_region_id = region;
+    out->collapse_column = column;
+    out->collapse_row = row;
+    out->collapse_span_columns = columns;
+    out->collapse_span_rows = rows;
+  }
+  return true;
+}
+
+void ReadWidgetLayout(const cJSON* root, const std::string& path, const std::string& file,
+                      Widget* out, std::vector<LoadError>* errors) {
+  std::string error;
+  std::string placement = "unplaced";
+  if (!ReadOptionalString(root, "placement", path, &placement, &error)) {
+    errors->push_back(MakeError(file, path + ".placement", "string", "", error));
+  } else if (placement != "placed" && placement != "unplaced") {
+    errors->push_back(MakeError(file, path + ".placement", "placed|unplaced", placement,
+                                "invalid placement state"));
+  }
+  const cJSON* grid = Opt(root, "grid");
+  if (grid) {
+    ReadPlacementObject(grid, path + ".grid", file, true, out, errors, false);
+    // grid 存在即表示已放置；placement 字段用于明确未放置。
+    out->placement = placement == "unplaced" ? "unplaced" : "placed";
+  } else {
+    out->placement = "unplaced";
+  }
+  const cJSON* collapse = Opt(root, "collapse");
+  if (collapse) {
+    ReadPlacementObject(collapse, path + ".collapse", file, true, out, errors, true);
+  }
 }
 
 bool ReadWidget(const cJSON* root, const std::string& path, const std::string& file,
@@ -1119,6 +1386,7 @@ bool ReadWidget(const cJSON* root, const std::string& path, const std::string& f
     }
   }
   const cJSON* settings = Opt(root, "settings");
+  ReadWidgetLayout(root, path, file, out, errors);
   ReadSettings(root, settings, out, path, errors);
   return true;
 }
@@ -1137,6 +1405,20 @@ std::string LoadError::ToString() const {
 const Widget* AppConfig::FindWidget(const std::string& id) const {
   for (const auto& widget : widgets) {
     if (widget.id == id) return &widget;
+  }
+  return nullptr;
+}
+
+const ScreenLayout* AppConfig::FindScreen(const std::string& id) const {
+  for (const auto& screen : screens) {
+    if (screen.id == id) return &screen;
+  }
+  return nullptr;
+}
+
+ScreenLayout* AppConfig::FindScreen(const std::string& id) {
+  for (auto& screen : screens) {
+    if (screen.id == id) return &screen;
   }
   return nullptr;
 }
@@ -1282,20 +1564,119 @@ LoadResult Load(const std::filesystem::path& config_dir,
   candidate.schema_dir = schema_dir;
   const cJSON* root = document.root();
   if (!json::GetInt(root, "schema_version", "$", &candidate.schema_version, &error)) {
-    result.errors.push_back(MakeError(widget_file, "$.schema_version", "integer 1", "", error));
+    result.errors.push_back(MakeError(widget_file, "$.schema_version", "integer 1 or 2", "", error));
     return result;
   }
-  if (candidate.schema_version != 1) {
-    result.errors.push_back(MakeError(widget_file, "$.schema_version", "1",
+  if (candidate.schema_version != 1 && candidate.schema_version != 2) {
+    result.errors.push_back(MakeError(widget_file, "$.schema_version", "1 or 2",
                                       std::to_string(candidate.schema_version),
-                                      "unsupported configuration schema version (no migration available)"));
+                                      "unsupported configuration schema version"));
     return result;
   }
+  candidate.needs_layout_migration = candidate.schema_version == 1;
   if (!json::GetString(root, "theme", "$", &candidate.theme_file, &error)) {
     result.errors.push_back(MakeError(widget_file, "$.theme", "theme file name", "", error));
     return result;
   }
   ReadThemeFile(config_dir, schema_dir, &candidate, candidate.theme_file, &result.errors);
+
+  double layout_revision = 0;
+  if (ReadOptionalNumber(root, "layout_revision", "$", &layout_revision, &error)) {
+    if (layout_revision < 0 || layout_revision > 9007199254740992.0 ||
+        std::floor(layout_revision) != layout_revision) {
+      result.errors.push_back(MakeError(widget_file, "$.layout_revision", "non-negative integer",
+                                        FormatDouble(layout_revision), "invalid layout revision"));
+    } else {
+      candidate.layout_revision = static_cast<uint64_t>(layout_revision);
+    }
+  } else {
+    result.errors.push_back(MakeError(widget_file, "$.layout_revision", "number", "", error));
+  }
+
+  // 屏幕区域：v2 必须提供；v1 由宿主在迁移时按真实显示器生成。
+  const cJSON* screens = Opt(root, "screens");
+  if (screens) {
+    if (!cJSON_IsArray(screens)) {
+      result.errors.push_back(MakeError(widget_file, "$.screens", "array",
+                                        json::TypeName(screens), "screens must be an array"));
+    } else {
+      const int count = cJSON_GetArraySize(screens);
+      if (count > 16) {
+        result.errors.push_back(MakeError(widget_file, "$.screens", "at most 16 screens",
+                                          std::to_string(count), "too many screens"));
+      }
+      std::set<std::string> screen_ids;
+      int index = 0;
+      for (const cJSON* screen = screens->child; screen; screen = screen->next, ++index) {
+        const std::string screen_path = json::IndexPath("$.screens", static_cast<size_t>(index));
+        if (!cJSON_IsObject(screen)) {
+          result.errors.push_back(MakeError(widget_file, screen_path, "object",
+                                            json::TypeName(screen), "screen must be an object"));
+          continue;
+        }
+        ScreenLayout parsed;
+        std::string id;
+        std::string monitor;
+        if (!ReadOptionalString(screen, "id", screen_path, &id, &error) ||
+            !CheckScreenId(id)) {
+          result.errors.push_back(MakeError(widget_file, screen_path + ".id",
+                                            "1..128 UTF-8 bytes", id, "invalid screen id"));
+          continue;
+        }
+        if (!screen_ids.insert(id).second) {
+          result.errors.push_back(MakeError(widget_file, screen_path + ".id", "unique id", id,
+                                            "duplicate screen id"));
+        }
+        parsed.id = id;
+        if (!ReadOptionalString(screen, "monitor", screen_path, &monitor, &error) ||
+            monitor.empty() || monitor.size() > 128) {
+          result.errors.push_back(MakeError(widget_file, screen_path + ".monitor",
+                                            "1..128 bytes", monitor, "invalid monitor id"));
+          monitor = id;
+        }
+        parsed.monitor = monitor;
+        const cJSON* region = Opt(screen, "region");
+        if (!region || !cJSON_IsObject(region)) {
+          result.errors.push_back(MakeError(widget_file, screen_path + ".region", "object",
+                                            json::TypeName(region), "region must be an object"));
+          continue;
+        }
+        double origin_x = parsed.region.origin_x;
+        double origin_y = parsed.region.origin_y;
+        double pitch = parsed.region.pitch;
+        double gap = parsed.region.gap;
+        int columns = parsed.region.columns;
+        int rows = parsed.region.rows;
+        const bool ok =
+            ReadOptionalNumber(region, "origin_x", screen_path + ".region", &origin_x, &error) &&
+            ReadOptionalNumber(region, "origin_y", screen_path + ".region", &origin_y, &error) &&
+            ReadOptionalNumber(region, "pitch", screen_path + ".region", &pitch, &error) &&
+            ReadOptionalNumber(region, "gap", screen_path + ".region", &gap, &error) &&
+            ReadOptionalInt(region, "columns", screen_path + ".region", &columns, &error) &&
+            ReadOptionalInt(region, "rows", screen_path + ".region", &rows, &error);
+        if (!ok) {
+          result.errors.push_back(MakeError(widget_file, screen_path + ".region",
+                                            "numeric region fields", "", error));
+          continue;
+        }
+        parsed.region.origin_x = origin_x;
+        parsed.region.origin_y = origin_y;
+        parsed.region.pitch = pitch;
+        parsed.region.gap = gap;
+        parsed.region.columns = columns;
+        parsed.region.rows = rows;
+        std::string region_error;
+        if (!layout::ValidateRegion(parsed.region, &region_error)) {
+          result.errors.push_back(MakeError(widget_file, screen_path + ".region",
+                                            "valid grid region", "", region_error));
+        }
+        candidate.screens.push_back(std::move(parsed));
+      }
+    }
+  } else if (candidate.schema_version == 2) {
+    result.errors.push_back(MakeError(widget_file, "$.screens", "array (required for schema 2)",
+                                      json::TypeName(screens), "schema 2 requires screens"));
+  }
 
   const cJSON* widgets = Opt(root, "widgets");
   if (!widgets || !cJSON_IsArray(widgets)) {
@@ -1303,8 +1684,8 @@ LoadResult Load(const std::filesystem::path& config_dir,
                                       "widgets must be an array"));
   } else {
     const int count = cJSON_GetArraySize(widgets);
-    if (count > 20) {
-      result.errors.push_back(MakeError(widget_file, "$.widgets", "at most 20 widgets",
+    if (count > 64) {
+      result.errors.push_back(MakeError(widget_file, "$.widgets", "at most 64 widgets",
                                         std::to_string(count), "too many widgets"));
     }
     int index = 0;
@@ -1322,6 +1703,21 @@ LoadResult Load(const std::filesystem::path& config_dir,
         if (!ids.insert(parsed.id).second) {
           result.errors.push_back(MakeError(widget_file, path + ".id", "unique id", parsed.id,
                                             "duplicate widget id"));
+        }
+      }
+      if (candidate.schema_version == 2) {
+        if (!layout::LegalSpan(layout::Span{parsed.span_columns, parsed.span_rows})) {
+          result.errors.push_back(MakeError(widget_file, path + ".grid",
+                                            "one of the seven legal spans",
+                                            Format("%dx%d", parsed.span_columns,
+                                                   parsed.span_rows),
+                                            "unsupported widget span"));
+        }
+        if (parsed.placement == "placed" &&
+            !candidate.FindScreen(parsed.screen_id)) {
+          result.errors.push_back(MakeError(widget_file, path + ".grid.screen",
+                                            "existing screen id", parsed.screen_id,
+                                            "placed widget references an unknown screen"));
         }
       }
       candidate.widgets.push_back(std::move(parsed));
@@ -1381,7 +1777,9 @@ std::string SerializeWidget(const Widget& widget, std::string* error) {
   AppendKey(&out, "id");
   out += "\"" + JsonEscape(widget.id) + "\",\n      ";
   AppendKey(&out, "type");
-  out += "\"" + std::string(WidgetTypeName(widget.type)) + "\",\n      ";
+  out += "\"" + JsonEscape(widget.type == WidgetType::kUnknown ? widget.type_name
+                                                               : WidgetTypeName(widget.type)) +
+         "\",\n      ";
   if (!widget.display_name.empty()) {
     AppendKey(&out, "display_name");
     out += "\"" + JsonEscape(widget.display_name) + "\",\n      ";
@@ -1390,13 +1788,30 @@ std::string SerializeWidget(const Widget& widget, std::string* error) {
     AppendKey(&out, "template_id");
     out += "\"" + JsonEscape(widget.template_id) + "\",\n      ";
   }
-  AppendKey(&out, "monitor");
-  out += "\"" + JsonEscape(widget.monitor) + "\",\n      ";
-  AppendKey(&out, "anchor");
-  out += "\"" + std::string(AnchorName(widget.anchor)) + "\",\n      ";
-  AppendKey(&out, "offset");
-  out += "{\"x\": " + FormatDouble(widget.offset_x) + ", \"y\": " +
-         FormatDouble(widget.offset_y) + "},\n      ";
+  // 网格位置是唯一可写位置来源；size 只是派生结果，读回时会按网格重算。
+  if (widget.placement == "placed" && !widget.screen_id.empty()) {
+    AppendKey(&out, "grid");
+    out += "{\"screen\": \"" + JsonEscape(widget.screen_id) + "\", \"region\": \"" +
+           JsonEscape(widget.region_id) + "\", \"column\": " +
+           std::to_string(widget.grid_column) + ", \"row\": " +
+           std::to_string(widget.grid_row) + ", \"columns\": " +
+           std::to_string(widget.span_columns) + ", \"rows\": " +
+           std::to_string(widget.span_rows) + "},\n      ";
+  }
+  AppendKey(&out, "placement");
+  out += "\"" + JsonEscape(widget.placement == "placed" && !widget.screen_id.empty()
+                               ? std::string("placed")
+                               : std::string("unplaced")) +
+         "\",\n      ";
+  if (widget.has_collapse_bookmark) {
+    AppendKey(&out, "collapse");
+    out += "{\"screen\": \"" + JsonEscape(widget.collapse_screen_id) + "\", \"region\": \"" +
+           JsonEscape(widget.collapse_region_id) + "\", \"column\": " +
+           std::to_string(widget.collapse_column) + ", \"row\": " +
+           std::to_string(widget.collapse_row) + ", \"columns\": " +
+           std::to_string(widget.collapse_span_columns) + ", \"rows\": " +
+           std::to_string(widget.collapse_span_rows) + "},\n      ";
+  }
   AppendKey(&out, "size");
   out += "{\"width\": " + FormatDouble(widget.width) + ", \"height\": " +
          FormatDouble(widget.height) + "},\n      ";
@@ -1547,6 +1962,16 @@ std::string SerializeWidget(const Widget& widget, std::string* error) {
     case WidgetType::kTemplate:
       add_color();
       break;
+    case WidgetType::kWeather:
+      AppendStringSetting(&out, "location", widget.weather_location, &first);
+      AppendNumberSetting(&out, "latitude", widget.weather_latitude, &first);
+      AppendNumberSetting(&out, "longitude", widget.weather_longitude, &first);
+      AppendStringSetting(&out, "unit", widget.weather_unit, &first);
+      AppendNumberSetting(&out, "refresh_minutes",
+                          static_cast<double>(widget.weather_refresh_minutes), &first);
+      add_font();
+      add_color();
+      break;
     case WidgetType::kCountdown:
       if (!widget.text.empty()) AppendStringSetting(&out, "title", widget.text, &first);
       if (widget.countdown_target_unix_ms > 0) {
@@ -1607,6 +2032,26 @@ std::string SerializeWidget(const Widget& widget, std::string* error) {
       add_font();
       add_color();
       break;
+    default: {
+      // 0.2.0 新组件与未知类型：通用外观字段 + 组件自己的设置对象。
+      add_font();
+      add_color();
+      const std::string settings =
+          widget.settings_json.empty() ? std::string("{}") : widget.settings_json;
+      json::Document settings_document;
+      std::string settings_error;
+      if (!json::Document::Parse(settings, json::Limits{}, &settings_document,
+                                 &settings_error) ||
+          !cJSON_IsObject(settings_document.root())) {
+        if (error) *error = "component settings are not a valid JSON object: " + settings_error;
+        break;
+      }
+      if (!first) out += ",";
+      first = false;
+      out += "\n        \"settings\": ";
+      out += json::PrintUnformatted(settings_document.root());
+      break;
+    }
   }
   if (first) {
     out += "}\n    }";
@@ -1623,9 +2068,24 @@ std::string SerializeWidget(const Widget& widget, std::string* error) {
 
 std::string Serialize(const AppConfig& config, std::string* error) {
   if (error) error->clear();
-  std::string out = "{\n  \"schema_version\": 1,\n  \"theme\": \"";
+  std::string out = "{\n  \"schema_version\": 2,\n  \"layout_revision\": ";
+  out += std::to_string(config.layout_revision);
+  out += ",\n  \"theme\": \"";
   out += JsonEscape(config.theme_file);
-  out += "\",\n  \"widgets\": [";
+  out += "\",\n  \"screens\": [";
+  for (size_t i = 0; i < config.screens.size(); ++i) {
+    const ScreenLayout& screen = config.screens[i];
+    if (i) out += ",";
+    out += "\n    {\"id\": \"" + JsonEscape(screen.id) + "\", \"monitor\": \"" +
+           JsonEscape(screen.monitor) + "\", \"region\": {\"origin_x\": " +
+           FormatDouble(screen.region.origin_x) + ", \"origin_y\": " +
+           FormatDouble(screen.region.origin_y) + ", \"pitch\": " +
+           FormatDouble(screen.region.pitch) + ", \"columns\": " +
+           std::to_string(screen.region.columns) + ", \"rows\": " +
+           std::to_string(screen.region.rows) + ", \"gap\": " +
+           FormatDouble(screen.region.gap) + "}}";
+  }
+  out += "\n  ],\n  \"widgets\": [";
   for (size_t i = 0; i < config.widgets.size(); ++i) {
     if (i) out += ",";
     out += "\n";

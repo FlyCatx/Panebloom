@@ -35,6 +35,11 @@ struct WindowCallbacks {
   // Returns true when a content control consumed the click; the window then
   // does not start a drag.
   std::function<bool(WidgetWindow*, double x_dip, double y_dip)> on_hit_test;
+  // 功能：拖动中的网格预览。返回吸附后的物理矩形；valid 表示该格可提交。
+  // 宿主只在松开时提交，预览本身不写配置。
+  std::function<RECT(WidgetWindow*, const RECT& proposed, bool* valid)> on_drag_preview;
+  // 功能：编辑模式下方向键按格移动（dx/dy 为 ±1）；不自由移动像素。
+  std::function<void(WidgetWindow*, int dx, int dy)> on_nudge;
 };
 
 class WidgetWindow {
@@ -78,6 +83,8 @@ class WidgetWindow {
   void SetWallpaper(gfx::WallpaperBackdrop* wallpaper) { wallpaper_ = wallpaper; }
   void SetVisible(bool visible);
   bool visible() const;
+  // 功能：会话锁定期间停止持续绘制；期限事件仍由宿主计时器按绝对时间处理。
+  void SetSessionLocked(bool locked) { session_locked_ = locked; }
   void RequestRender(int64_t delay_ms = 0);
   void RenderNow();
   void SetEditMode(bool edit_mode);
@@ -143,13 +150,18 @@ class WidgetWindow {
   bool layered_backend_ = false;
   bool edit_mode_ = false;
   bool inline_editing_ = false;
+  bool session_locked_ = false;
   bool dragging_ = false;
   bool render_posted_ = false;
   bool rendering_ = false;
   bool destroying_ = false;
   bool last_ok_ = true;
+  bool glass_logged_ = false;
   POINT drag_start_cursor_{};
   RECT drag_start_rect_{};
+  RECT drag_preview_rect_{};
+  bool drag_preview_valid_ = true;
+  bool dragging_started_ = false;
   UINT_PTR timer_id_ = 1;
   uint64_t render_failures_ = 0;
 };

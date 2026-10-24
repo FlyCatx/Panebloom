@@ -97,6 +97,18 @@ TEST_CASE(ConfigSerializesNewWidgetTypesAndRoundTrips) {
   source.widgets[4].background_color = "#11223344";
   source.widgets[4].background_opacity = 0.5;
   source.widgets[4].text_color = "#F0F0F0FF";
+  config::Widget weather;
+  weather.id = "weather-home";
+  weather.type = config::WidgetType::kWeather;
+  weather.type_name = "weather";
+  weather.width = 320;
+  weather.height = 210;
+  weather.weather_location = "上海";
+  weather.weather_latitude = 31.2304;
+  weather.weather_longitude = 121.4737;
+  weather.weather_unit = "celsius";
+  weather.weather_refresh_minutes = 10;
+  source.widgets.push_back(weather);
   std::string error;
   CHECK(config::Save(source, &error));
   config::AppConfig roundtrip;
@@ -112,6 +124,13 @@ TEST_CASE(ConfigSerializesNewWidgetTypesAndRoundTrips) {
   CHECK(!roundtrip.FindWidget("clock")->clock_24h);
   CHECK_EQ(roundtrip.FindWidget("sysmon")->background_color, std::string("#11223344"));
   CHECK_NEAR(roundtrip.FindWidget("sysmon")->background_opacity, 0.5, 0.0001);
+  const config::Widget* weather_roundtrip = roundtrip.FindWidget("weather-home");
+  CHECK(weather_roundtrip != nullptr);
+  CHECK_EQ(weather_roundtrip->weather_location, std::string("上海"));
+  CHECK_NEAR(weather_roundtrip->weather_latitude, 31.2304, 0.0001);
+  CHECK_NEAR(weather_roundtrip->weather_longitude, 121.4737, 0.0001);
+  CHECK_EQ(weather_roundtrip->weather_unit, std::string("celsius"));
+  CHECK_EQ(weather_roundtrip->weather_refresh_minutes, 10);
 }
 
 TEST_CASE(ConfigRejectsNewTypeSpecificMistakes) {
@@ -142,6 +161,23 @@ TEST_CASE(ConfigRejectsNewTypeSpecificMistakes) {
   CHECK(load_widget(
             "{\"id\":\"c\",\"type\":\"calendar\",\"size\":{\"width\":200,\"height\":200},"
             "\"settings\":{\"plugin_id\":\"x\"}}")
+            .ok == false);
+  CHECK(load_widget(
+            "{\"id\":\"w\",\"type\":\"weather\",\"size\":{\"width\":320,\"height\":210},"
+            "\"settings\":{\"location\":\"上海\",\"latitude\":31.2,\"longitude\":121.5,"
+            "\"unit\":\"celsius\",\"refresh_minutes\":10}}")
+            .ok);
+  CHECK(load_widget(
+            "{\"id\":\"w\",\"type\":\"weather\",\"size\":{\"width\":320,\"height\":210},"
+            "\"settings\":{\"latitude\":95}}")
+            .ok == false);
+  CHECK(load_widget(
+            "{\"id\":\"w\",\"type\":\"weather\",\"size\":{\"width\":320,\"height\":210},"
+            "\"settings\":{\"unit\":\"kelvin\"}}")
+            .ok == false);
+  CHECK(load_widget(
+            "{\"id\":\"w\",\"type\":\"weather\",\"size\":{\"width\":320,\"height\":210},"
+            "\"settings\":{\"location\":\"上海\",\"unknown\":1}}")
             .ok == false);
 }
 

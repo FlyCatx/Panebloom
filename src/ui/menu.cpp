@@ -914,3 +914,4 @@ bool PopupMenu::CapturePreview(const std::filesystem::path& path, bool dark,
 }
 
 }  // namespace dw::ui
+

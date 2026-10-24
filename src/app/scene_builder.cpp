@@ -1,9 +1,12 @@
 #include "app/scene_builder.h"
 
+#include "app/widget_metrics.h"
+
 #include <windows.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <ctime>
 #include <map>
 #include <vector>
@@ -11,6 +14,8 @@
 #include "common/strings.h"
 #include "common/time_util.h"
 #include "i18n/localization.h"
+#include "widget/registry.h"
+#include "widget/widget_ui.h"
 
 namespace dw::app {
 namespace {
@@ -178,6 +183,8 @@ struct Frame {
   double radius = 10;
   std::string family;
   double base = 14;
+  // 尺寸档位决定信息密度与正文最低字号；逐帧绘制只读该结果。
+  widget_layout::SizeTier tier = widget_layout::SizeTier::kMedium;
 };
 
 Frame MakeFrame(const config::Widget& widget, const config::Theme& theme) {
@@ -188,7 +195,9 @@ Frame MakeFrame(const config::Widget& widget, const config::Theme& theme) {
   frame.radius = widget.panel_radius >= 0 ? widget.panel_radius : theme.corner_radius;
   frame.family = widget.font_family.empty() ? theme.font_family : widget.font_family;
   if (frame.family.empty()) frame.family = "Microsoft YaHei UI";
-  frame.base = widget.font_size > 0 ? widget.font_size : theme.font_size;
+  frame.tier = widget_layout::TierFor(widget.width, widget.height);
+  const double requested = widget.font_size > 0 ? widget.font_size : theme.font_size;
+  frame.base = widget_layout::ClampBodyFont(requested, frame.tier);
   return frame;
 }
 
@@ -301,6 +310,10 @@ struct TodoLayout {
   double add_h = 22;
   double add_x = 0;
   double add_y = 0;
+  double details_w = 44;
+  double details_h = 22;
+  double details_x = 0;
+  double details_y = 0;
   double filter_h = 20;
   double filter_w = 96;
   double filter_x = 0;
@@ -324,6 +337,10 @@ TodoLayout MakeTodoLayout(const SceneContext& context, const Frame& frame) {
   layout.add_h = std::clamp(frame.base + 8, 20.0, 26.0);
   layout.add_x = frame.width - frame.padding - layout.add_w;
   layout.add_y = frame.padding + (layout.header - layout.add_h) / 2;
+  layout.details_h = layout.add_h;
+  layout.details_w = std::clamp(frame.base * 3.2, 38.0, 52.0);
+  layout.details_x = layout.add_x - layout.details_w - 4;
+  layout.details_y = layout.add_y;
   layout.filter_h = 18;
   layout.filter_w = std::clamp(frame.base * 7.0, 76.0, 112.0);
   layout.filter_x = frame.width - frame.padding - layout.filter_w;
@@ -342,9 +359,13 @@ void BuildTodo(scene::Scene* output, const SceneContext& context, const Frame& f
   const TodoLayout layout = MakeTodoLayout(context, frame);
   const std::string list_name = list ? list->name : T(S::kTodoNoLists);
   AddText(output, frame.padding, frame.padding,
-          std::max(10.0, layout.add_x - frame.padding - 6), layout.header, list_name,
+          std::max(10.0, layout.details_x - frame.padding - 6), layout.header, list_name,
           std::min(frame.base + 1, 17.0), 600, "left", PrimaryText(widget, *context.theme),
           frame.family, false);
+  // 详情是独立命中区，不依赖点击标题的隐式行为。
+  AddText(output, layout.details_x, layout.details_y, layout.details_w, layout.details_h,
+          T(S::kTodoDetails), std::min(frame.base - 1, 12.0), 500, "center",
+          MutedText(widget, *context.theme), frame.family, false);
   AddCircle(output, layout.add_x + layout.add_w / 2, layout.add_y + layout.add_h / 2,
             layout.add_h / 2, ToScene(context.theme->accent, 0.22));
   AddText(output, layout.add_x, layout.add_y, layout.add_w, layout.add_h, "+",
@@ -809,20 +830,9 @@ std::string FormatDataRow(const data::Snapshot* snapshot, data::Key key, bool de
 }  // namespace
 
 std::string DefaultWidgetName(const config::Widget& widget) {
-  switch (widget.type) {
-    case config::WidgetType::kNote: return T(S::kTypeNote);
-    case config::WidgetType::kTodo: return T(S::kTypeTodo);
-    case config::WidgetType::kCalendar: return T(S::kTypeCalendar);
-    case config::WidgetType::kClock: return T(S::kTypeClock);
-    case config::WidgetType::kData: return T(S::kTypeData);
-    case config::WidgetType::kText: return T(S::kTypeText);
-    case config::WidgetType::kRect: return T(S::kTypeRect);
-    case config::WidgetType::kImage: return T(S::kTypeImage);
-    case config::WidgetType::kPlugin: return T(S::kTypePlugin);
-    case config::WidgetType::kCountdown: return T(S::kTypeCountdown);
-    case config::WidgetType::kPomodoro: return T(S::kTypePomodoro);
-    case config::WidgetType::kQuickLaunch: return T(S::kTypeQuickLaunch);
-    case config::WidgetType::kTemplate: return T(S::kTypeTemplate);
+  // 注册表是名称与类型的单一来源；旧类型也走同一表，避免新增组件显示“未知类型”。
+  if (const widget::WidgetDefinition* definition = widget::Find(widget.type)) {
+    return i18n::T(definition->name);
   }
   return T(S::kTypeUnknown);
 }
@@ -894,6 +904,107 @@ std::string FormatDataValue(const data::Value& value, data::Key key) {
   return "--";
 }
 
+// ---------------------------------------------------------------------------
+// Weather
+
+struct WeatherLayout {
+  double header = 28;
+  double details_w = 44;
+  double details_h = 20;
+  double details_x = 0;
+  double details_y = 0;
+  double refresh_w = 44;
+  double refresh_x = 0;
+};
+
+WeatherLayout MakeWeatherLayout(const Frame& frame) {
+  WeatherLayout layout;
+  layout.header = std::clamp(frame.base + 12, 26.0, 36.0);
+  layout.details_h = 20;
+  layout.details_w = std::clamp(frame.base * 3.2, 38.0, 52.0);
+  layout.refresh_w = layout.details_w;
+  layout.details_x = frame.width - frame.padding - layout.details_w;
+  layout.details_y = frame.padding + (layout.header - layout.details_h) / 2;
+  layout.refresh_x = layout.details_x - layout.refresh_w - 4;
+  return layout;
+}
+
+void BuildWeather(scene::Scene* output, const SceneContext& context, const Frame& frame) {
+  const config::Widget& widget = *context.widget;
+  const data::WeatherSnapshot* weather = context.weather;
+  const WeatherLayout layout = MakeWeatherLayout(frame);
+  const bool chinese = i18n::CurrentLocale() == i18n::Locale::kZhCN;
+  const std::string title =
+      weather && !weather->location.empty() ? weather->location : widget.weather_location;
+  AddText(output, frame.padding, frame.padding,
+          std::max(10.0, layout.refresh_x - frame.padding - 6), layout.header, title,
+          std::min(frame.base + 2, 18.0), 600, "left", PrimaryText(widget, *context.theme),
+          frame.family, false);
+  AddText(output, layout.refresh_x, layout.details_y, layout.refresh_w, layout.details_h,
+          T(S::kWeatherRefresh), std::min(frame.base - 1, 12.0), 500, "center",
+          MutedText(widget, *context.theme), frame.family, false);
+  AddText(output, layout.details_x, layout.details_y, layout.details_w, layout.details_h,
+          T(S::kWeatherDetails), std::min(frame.base - 1, 12.0), 500, "center",
+          MutedText(widget, *context.theme), frame.family, false);
+
+  const double body_top = frame.padding + layout.header + 2;
+  if (!weather || weather->status == data::WeatherStatus::kLoading) {
+    AddText(output, frame.padding, body_top, frame.width - frame.padding * 2,
+            std::max(20.0, frame.height - body_top - frame.padding), T(S::kWeatherLoading),
+            frame.base, 400, "left", MutedText(widget, *context.theme), frame.family);
+    return;
+  }
+  if (weather->status == data::WeatherStatus::kError) {
+    AddText(output, frame.padding, body_top, frame.width - frame.padding * 2,
+            std::max(20.0, frame.height - body_top - frame.padding),
+            T(S::kWeatherUnavailable), frame.base + 2, 500, "left",
+            PrimaryText(widget, *context.theme), frame.family);
+    return;
+  }
+  const std::string suffix = weather->unit == "fahrenheit" ? "°F" : "°C";
+  const double temperature = weather->temperature;
+  char temperature_text[32] = {};
+  std::snprintf(temperature_text, sizeof(temperature_text), "%.0f%s", temperature,
+                suffix.c_str());
+  AddText(output, frame.padding, body_top, frame.width * 0.55, frame.height * 0.34,
+          temperature_text, std::clamp(frame.height * 0.24, 26.0, 52.0), 600, "left",
+          PrimaryText(widget, *context.theme), frame.family, false);
+  AddText(output, frame.width * 0.46, body_top + 6, frame.width * 0.52,
+          std::max(18.0, frame.height * 0.2),
+          data::WeatherProvider::CodeText(weather->code, chinese), frame.base + 1, 500,
+          "right", PrimaryText(widget, *context.theme), frame.family, false);
+  char range[64] = {};
+  std::snprintf(range, sizeof(range), "H %.0f°  L %.0f°", weather->daily_maximum,
+                weather->daily_minimum);
+  AddText(output, frame.padding, body_top + frame.height * 0.34 - 2,
+          frame.width - frame.padding * 2, 18, range, frame.base - 1, 400, "left",
+          MutedText(widget, *context.theme), frame.family, false);
+  if (weather->status == data::WeatherStatus::kStale) {
+    AddText(output, frame.padding, frame.height - frame.padding - 14,
+            frame.width - frame.padding * 2, 14,
+            i18n::F(S::kWeatherStale, FormatLocalDateTimeMs(weather->fetched_at_unix_ms,
+                                                             false)),
+            10, 400, "left", MutedText(widget, *context.theme), frame.family, false);
+  } else if (frame.tier != widget_layout::SizeTier::kSmall) {
+    // 中/大卡显示接下来几小时；小卡只保留主指标，不缩成一排小字。
+    const double hourly_top = frame.height - frame.padding - 34;
+    const int columns = std::min<int>(4, static_cast<int>(weather->hourly.size()));
+    if (columns > 0 && hourly_top > body_top + frame.height * 0.55) {
+      const double width = (frame.width - frame.padding * 2) / columns;
+      for (int i = 0; i < columns; ++i) {
+        const data::WeatherHour& hour = weather->hourly[static_cast<size_t>(i)];
+        const double left = frame.padding + width * i;
+        AddText(output, left, hourly_top, width, 14, hour.time, 10, 400, "center",
+                MutedText(widget, *context.theme), frame.family, false);
+        char value[32] = {};
+        std::snprintf(value, sizeof(value), "%.0f°", hour.temperature);
+        AddText(output, left, hourly_top + 14, width, 18, value, frame.base - 1, 500,
+                "center", PrimaryText(widget, *context.theme), frame.family, false);
+      }
+    }
+  }
+}
+
 scene::Scene BuildWidgetScene(const SceneContext& context) {
   scene::Scene output;
   output.clear = scene::Color{0, 0, 0, 0};
@@ -911,6 +1022,32 @@ scene::Scene BuildWidgetScene(const SceneContext& context) {
   }
   const config::Widget& widget = *context.widget;
   const config::Theme& theme = *local.theme;
+  if (widget::Handles(widget.type)) {
+    // 0.2.0 组件由独立模块统一返回场景与命中区域；这里只做只读快照映射。
+    widget::UiContext ui;
+    ui.widget = &widget;
+    ui.theme = &theme;
+    ui.data = context.data_snapshot;
+    ui.weather = context.weather;
+    ui.content = context.content;
+    ui.settings = context.settings;
+    ui.now_ms = context.now_unix_ms;
+    ui.width = widget.width;
+    ui.height = widget.height;
+    ui.columns = std::max(1, widget.span_columns);
+    ui.rows = std::max(1, widget.span_rows);
+    ui.wallpaper_backdrop = context.wallpaper_backdrop;
+    ui.ai_snapshot = context.ai_view;
+    ui.image_cache = context.image_cache;
+    ui.audio_snapshot = context.audio_snapshot;
+    ui.brightness_snapshot = context.brightness_snapshot;
+    ui.folder_snapshot = context.folder_snapshot;
+    ui.media_snapshot = context.media_snapshot;
+    ui.clipboard_snapshot = context.clipboard_snapshot;
+    widget::BuildResult built = widget::Build(ui);
+    built.scene.clear = scene::Color{0, 0, 0, 0};
+    return built.scene;
+  }
   const Frame frame = MakeFrame(widget, theme);
   const bool panel = widget.type == config::WidgetType::kRect ? false : widget.panel;
   if (panel) {
@@ -933,7 +1070,10 @@ scene::Scene BuildWidgetScene(const SceneContext& context) {
       break;
     }
     case config::WidgetType::kClock: {
-      const std::string date_text = ClockDateText(widget);
+      // 小尺寸只保留时间主指标；日期属于次要信息，不在同一卡片里压缩显示。
+      const std::string requested_date = ClockDateText(widget);
+      const std::string date_text =
+          widget_layout::ShowSecondaryDetails(frame.tier) ? requested_date : std::string();
       const double date_height = date_text.empty() ? 0 : 18;
       const double label_height = date_text.empty() ? 16 : 0;
       const double time_height =
@@ -983,9 +1123,14 @@ scene::Scene BuildWidgetScene(const SceneContext& context) {
               widget.text.empty() ? T(S::kDataSystemTitle) : widget.text,
               std::min(12.0, frame.base * 0.9), 600, "left", MutedText(widget, theme),
               frame.family, false);
-      const int row_count = static_cast<int>(widget.rows.size());
+      const int available_rows = static_cast<int>(widget.rows.size());
+      // 小/中尺寸显示重点行，其余行用汇总说明，不把全部行等比压到不可读。
+      const int row_count = widget_layout::DataRowLimit(frame.tier, available_rows);
+      const int hidden_rows = available_rows - row_count;
       if (row_count > 0) {
-        const double rows_height = frame.height - frame.padding * 2 - title_height;
+        const double summary_height = hidden_rows > 0 ? 16.0 : 0.0;
+        const double rows_height =
+            frame.height - frame.padding * 2 - title_height - summary_height;
         const double row_height = std::max(16.0, rows_height / row_count);
         for (int index = 0; index < row_count; ++index) {
           const std::string& key_name = widget.rows[static_cast<size_t>(index)];
@@ -1006,6 +1151,12 @@ scene::Scene BuildWidgetScene(const SceneContext& context) {
                   frame.base, valid ? 600 : 400, "right",
                   valid ? PrimaryText(widget, theme) : MutedText(widget, theme),
                   frame.family, false);
+        }
+        if (hidden_rows > 0) {
+          AddText(&output, frame.padding, frame.height - frame.padding - 14.0,
+                  frame.width - frame.padding * 2, 14.0,
+                  "+" + std::to_string(hidden_rows), 10.0, 400, "right",
+                  MutedText(widget, theme), frame.family, false);
         }
       }
       break;
@@ -1044,6 +1195,9 @@ scene::Scene BuildWidgetScene(const SceneContext& context) {
     case config::WidgetType::kQuickLaunch:
       BuildQuickLaunch(&output, local, frame);
       break;
+    case config::WidgetType::kWeather:
+      BuildWeather(&output, local, frame);
+      break;
     case config::WidgetType::kTemplate:
       AddText(&output, frame.padding, frame.height / 2 - 10, frame.width - frame.padding * 2,
               20, T(S::kTypeTemplate), frame.base, 400, "center",
@@ -1059,6 +1213,17 @@ scene::Scene BuildWidgetScene(const SceneContext& context) {
 }
 
 int64_t NextWidgetDeadlineMs(const config::Widget& widget, int64_t now_unix_ms) {
+  if (widget::Handles(widget.type)) {
+    switch (widget.type) {
+      case config::WidgetType::kStopwatch: return 100;
+      case config::WidgetType::kAnalogClock:
+      case config::WidgetType::kDate: return 1000;
+      case config::WidgetType::kSchedule: return 60000;
+      case config::WidgetType::kQuote:
+      case config::WidgetType::kSlideshow: return 1000;
+      default: return 0;
+    }
+  }
   if (widget.type == config::WidgetType::kClock) {
     const bool seconds = widget.clock_show_seconds || widget.clock_format.find("%S") !=
                                                           std::string::npos;
@@ -1121,6 +1286,11 @@ bool HitTestWidget(const config::Widget& widget, const config::Theme& theme,
     }
     case config::WidgetType::kTodo: {
       const TodoLayout layout = MakeTodoLayout(context, frame);
+      if (x >= layout.details_x && x <= layout.details_x + layout.details_w &&
+          y >= layout.details_y && y <= layout.details_y + layout.details_h) {
+        *action = "todo.details";
+        return true;
+      }
       if (x >= layout.add_x && x <= layout.add_x + layout.add_w && y >= layout.add_y &&
           y <= layout.add_y + layout.add_h) {
         *action = "todo.add";
@@ -1148,6 +1318,20 @@ bool HitTestWidget(const config::Widget& widget, const config::Theme& theme,
       }
       if (layout.tasks.empty() && y >= layout.rows_top && y < layout.rows_bottom) {
         *action = "todo.add";
+        return true;
+      }
+      return false;
+    }
+    case config::WidgetType::kWeather: {
+      const WeatherLayout layout = MakeWeatherLayout(frame);
+      if (x >= layout.details_x && x <= layout.details_x + layout.details_w &&
+          y >= layout.details_y && y <= layout.details_y + layout.details_h) {
+        *action = "weather.details";
+        return true;
+      }
+      if (x >= layout.refresh_x && x <= layout.refresh_x + layout.refresh_w &&
+          y >= layout.details_y && y <= layout.details_y + layout.details_h) {
+        *action = "weather.refresh";
         return true;
       }
       return false;

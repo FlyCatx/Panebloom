@@ -28,6 +28,12 @@ bool CaptureWindowBgra(HWND hwnd, ID3D11Device* device, ID3D11DeviceContext* con
                        std::vector<uint8_t>* pixels, UINT* width, UINT* height,
                        std::string* error);
 
+// 功能：抓取整个监视器的合成结果（含壁纸与桌面组件），用于无法按窗口抓取的
+// DirectComposition 组件验收截图；调用方负责按窗口矩形裁剪。
+bool CaptureMonitorBgra(HMONITOR monitor, ID3D11Device* device,
+                        ID3D11DeviceContext* context, std::vector<uint8_t>* pixels,
+                        UINT* width, UINT* height, std::string* error);
+
 // 功能：把 BGRA 像素编码为 PNG；失败时返回 false。
 bool EncodeBgraPng(const std::vector<uint8_t>& pixels, UINT width, UINT height,
                    const std::wstring& path, std::string* error);

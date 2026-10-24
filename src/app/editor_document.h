@@ -46,6 +46,43 @@ bool ParseDocument(const std::string& text, Document* document, std::string* err
 std::string SerializeDocument(const Document& document, std::string* error);
 bool ValidateDocument(const Document& document, std::string* error);
 
+// 功能：为文档分配稳定唯一节点 ID。
+// 规则：按类型前缀扫描现有数字后缀，从最大值加一开始并跳过已占用值；删除节点后
+// 再新增不会与仍存在的节点或历史 ID 冲突。仅在 UI 线程修改文档时调用。
+std::string AllocateNodeId(const Document& document, NodeType type);
+
+// 功能：文档内容签名，用于判断“是否与已保存版本相同”。签名基于规范化 JSON，
+// 不依赖撤销历史索引，因此撤销回已保存内容或从撤销点新建分支都能正确判断。
+// 返回：有效文档返回非零 64 位 FNV-1a 值；无效文档返回 0。
+uint64_t DocumentSignature(const Document& document);
+
+// 功能：跟踪草稿与最近一次持久化内容是否一致。
+// 生命周期：与编辑器窗口同寿命；保存成功、打开或新建时调用 MarkSaved。
+class DirtyTracker {
+ public:
+  void MarkSaved(const Document& document);
+  bool Dirty(const Document& document) const;
+  void Reset();
+
+ private:
+  uint64_t saved_signature_ = 0;
+  bool has_saved_ = false;
+};
+
+// 功能：把模板中的相对资源路径解析到配置根目录内。
+// 参数：asset_root 是只读配置根；relative 必须是安全相对路径。
+// 返回：路径存在且位于根内时写入 resolved 并返回 true；否则返回 false 和错误。
+// 编辑器绘制和场景编译使用同一规则，避免“预览能显示、部署不显示”。
+bool ResolveTemplateAsset(const std::filesystem::path& asset_root,
+                          const std::string& relative,
+                          std::filesystem::path* resolved, std::string* error);
+
+// 功能：只做安全相对路径解析，不检查文件存在性/时间；绘制路径不得做文件 IO。
+// 存在性、尺寸和解码失败由异步 ImageAssetService 报告。
+bool ResolveTemplateRelative(const std::filesystem::path& asset_root,
+                             const std::string& relative,
+                             std::filesystem::path* resolved, std::string* error);
+
 // 功能：用户数据目录下的 templates 仓库。保存使用临时文件后原子替换。
 std::filesystem::path TemplatesDirectory(const std::filesystem::path& data_dir);
 bool SaveDocument(const std::filesystem::path& directory, const Document& document,

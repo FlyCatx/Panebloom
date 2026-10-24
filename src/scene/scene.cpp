@@ -316,10 +316,36 @@ bool ValidateCommand(const Command& command, const Limits& limits, std::string* 
         return false;
       }
       if (command.width < 0 || command.height < 0) return Fail(error, "image size must be non-negative");
-      std::filesystem::path relative;
-      std::string path_error;
-      if (!path::SafeRelativePath(command.image, &relative, &path_error)) {
-        return Fail(error, "image path rejected: " + path_error);
+      if (command.image_data) {
+        const scene::HostImage& bitmap = *command.image_data;
+        if (bitmap.width == 0 || bitmap.height == 0 || bitmap.width > 8192 ||
+            bitmap.height > 8192 || bitmap.pitch < bitmap.width * 4) {
+          return Fail(error, "host image dimensions are invalid");
+        }
+        if (bitmap.bgra.size() < static_cast<size_t>(bitmap.pitch) * bitmap.height) {
+          return Fail(error, "host image pixels are truncated");
+        }
+      } else if (command.system_path) {
+        if (command.image.empty() || command.image.size() > 32767 ||
+            !IsValidUtf8(command.image)) {
+          return Fail(error, "system image path is invalid");
+        }
+        const std::filesystem::path absolute = path::FromUtf8(command.image);
+        if (!absolute.is_absolute()) return Fail(error, "system image path must be absolute");
+        std::string extension = absolute.extension().string();
+        for (char& c : extension) {
+          if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        }
+        if (extension != ".png" && extension != ".jpg" && extension != ".jpeg" &&
+            extension != ".bmp" && extension != ".gif" && extension != ".webp") {
+          return Fail(error, "system image extension is not supported");
+        }
+      } else {
+        std::filesystem::path relative;
+        std::string path_error;
+        if (!path::SafeRelativePath(command.image, &relative, &path_error)) {
+          return Fail(error, "image path rejected: " + path_error);
+        }
       }
       if (!ValidOpacity(command.opacity)) return Fail(error, "image opacity must be 0..1");
       if (command.fit != "contain" && command.fit != "stretch" && command.fit != "none") {

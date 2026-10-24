@@ -6,6 +6,12 @@
 #include "config/config.h"
 #include "config/settings.h"
 #include "content/content_store.h"
+#include "layout/grid.h"
+#include "window/monitor.h"
+
+namespace dw::ai {
+class Service;
+}
 
 namespace dw::app {
 
@@ -14,6 +20,26 @@ struct PluginSummary {
   std::string version;
   std::string status;
   std::string capability;
+};
+
+// 功能：设置页需要的屏幕摘要。有效格数是裁剪到工作区后的结果，可能小于配置值。
+struct ScreenView {
+  std::string id;
+  std::string label;
+  bool connected = false;
+  bool primary = false;
+  int columns = 0;
+  int rows = 0;
+  int effective_columns = 0;
+  int effective_rows = 0;
+  double pitch_dip = 0.0;
+  int dpi = 96;
+};
+
+struct SchemeSummary {
+  std::string name;
+  uint64_t saved_ms = 0;
+  int widget_count = 0;
 };
 
 // Interface between the native management window and the host. The host is the
@@ -30,6 +56,33 @@ class ManagementHost {
 
   virtual bool ApplyWidget(const config::Widget& widget, std::string* error) = 0;
   virtual bool AddWidget(config::WidgetType type, std::string* error) = 0;
+  virtual bool AddWidgetOnScreen(config::WidgetType type, const std::string& screen_id,
+                                 std::string* error) = 0;
+  virtual bool SetWidgetPlacement(const std::string& id, const std::string& screen_id,
+                                  const std::string& region_id,
+                                  const layout::Placement& placement,
+                                  std::string* error) = 0;
+  virtual bool SetWidgetSpan(const std::string& id, const layout::Span& span,
+                             std::string* error) = 0;
+  virtual bool PlaceWidget(const std::string& id, std::string* error) = 0;
+  virtual bool SaveScreenRegion(const std::string& screen_id,
+                                const layout::Region& region, std::string* error) = 0;
+  virtual layout::Region DefaultScreenRegion(const std::string& screen_id) const = 0;
+  virtual std::vector<ScreenView> Screens() const = 0;
+  virtual bool ExpandAiWidget(const std::string& id, std::string* error) = 0;
+  virtual bool CollapseAiWidget(const std::string& id, std::string* error) = 0;
+  // 配置方案：只保存布局与非敏感设置；应用前完整校验，不静默清空缺失内容。
+  virtual bool SaveLayoutScheme(const std::string& name, std::string* error) = 0;
+  virtual std::vector<SchemeSummary> LayoutSchemes() const = 0;
+  virtual bool ApplyLayoutScheme(const std::string& name, std::string* error) = 0;
+  virtual bool DeleteLayoutScheme(const std::string& name, std::string* error) = 0;
+  virtual bool ExportLayoutScheme(const std::string& name,
+                                  const std::filesystem::path& path,
+                                  std::string* error) = 0;
+  virtual bool ImportLayoutScheme(const std::filesystem::path& path,
+                                  std::string* error) = 0;
+  // 功能：AI 配置/会话服务；页面在 UI 线程直接调用，网络仍由服务内部 worker 执行。
+  virtual ai::Service* Ai() = 0;
   virtual bool RemoveWidget(const std::string& id, std::string* error) = 0;
   virtual bool DuplicateWidget(const std::string& id, std::string* error) = 0;
   virtual bool SetWidgetVisible(const std::string& id, bool visible, std::string* error) = 0;

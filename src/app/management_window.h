@@ -11,12 +11,40 @@
 #include <vector>
 
 #include "app/management_host.h"
+#include "ai/ai_service.h"
 #include "gfx/wallpaper.h"
 #include "ui/canvas.h"
 #include "ui/controls.h"
 #include "ui/window.h"
 
 namespace dw::app {
+
+// 功能：组件参数表单的稳定命中 ID 基址；每个字段占一个 ID。
+constexpr int kComponentFieldBase = 12000;
+// 功能：屏幕页的列数/应用按钮 ID；自测与页面渲染共用，避免字符串重复。
+constexpr int kScreenColumnsMinus = 20410;
+constexpr int kScreenColumnsPlus = 20411;
+constexpr int kScreenGapMinus = 20416;
+constexpr int kScreenGapPlus = 20417;
+constexpr int kScreenApply = 20430;
+// 功能：组件库类型卡与添加按钮 ID，自测与页面共用。
+constexpr int kLibTypeBase = 20100;
+constexpr int kLibAdd = 20220;
+// 功能：AI 连接页动作 ID；自测与页面渲染共用。
+constexpr int kAiAdd = 21020;
+constexpr int kAiDelete = 21021;
+constexpr int kAiSave = 21023;
+constexpr int kAiTest = 21024;
+// 功能：配置方案保存/删除动作 ID；自测与页面渲染共用。
+constexpr int kSchemeSave = 20300;
+constexpr int kSchemeDeleteBase = 20330;
+// 功能：容器子项编辑的命中 ID；删除按索引偏移，添加使用固定 ID。
+constexpr int kContainerAdd = 12100;
+constexpr int kContainerRemoveBase = 12110;
+// 功能：列表型设置（链接/日程/习惯/课程表）的添加、删除和单元格编辑 ID。
+constexpr int kListAdd = 12200;
+constexpr int kListRemoveBase = 12210;
+constexpr int kListEditBase = 12300;
 
 // 功能：管理中心窗口。自绘标题栏、导航、页面和属性面板，业务变更全部经
 // ManagementHost 提交；窗口不直接写 JSON、不直接加载插件。
@@ -48,6 +76,9 @@ class ManagementWindow : public ui::Window {
   // 功能：按主题和语言离屏渲染所有管理页 PNG，用于视觉验收。
   // 参数：directory 必须可写；临时切换语言后恢复，不写入用户设置。
   bool CapturePages(const std::filesystem::path& directory, std::string* error);
+  // 功能：自动化验收。选中/新建链接组件，切到参数页，用真实鼠标消息点击
+  // “添加一项/移除”，并校验配置写入结果。仅测试/诊断调用，不进入产品交互。
+  bool RunInteractionSelfTest(std::string* error);
 
  protected:
   void OnPaint(ui::Canvas& canvas) override;
@@ -130,11 +161,26 @@ class ManagementWindow : public ui::Window {
   void RenderHeader(ui::Canvas& canvas, const ui::RectF& body, int title_id, int subtitle_id,
                     bool desktop_actions);
   float RenderDesktopPage(ui::Canvas& canvas, const ui::RectF& viewport, float scroll);
-  float RenderAddPage(ui::Canvas& canvas, const ui::RectF& viewport, float scroll);
+  float RenderLibraryPage(ui::Canvas& canvas, const ui::RectF& viewport, float scroll);
+  float RenderScreensPage(ui::Canvas& canvas, const ui::RectF& viewport, float scroll);
+  float RenderGeneralPage(ui::Canvas& canvas, const ui::RectF& viewport, float scroll);
+  float RenderServicesPage(ui::Canvas& canvas, const ui::RectF& viewport, float scroll);
   float RenderAppearancePage(ui::Canvas& canvas, const ui::RectF& viewport, float scroll);
-  float RenderExtensionsPage(ui::Canvas& canvas, const ui::RectF& viewport, float scroll);
-  float RenderSettingsPage(ui::Canvas& canvas, const ui::RectF& viewport, float scroll);
+  float RenderSchemesPage(ui::Canvas& canvas, const ui::RectF& viewport, float scroll);
+  float RenderAdvancedPage(ui::Canvas& canvas, const ui::RectF& viewport, float scroll);
   float RenderAboutPage(ui::Canvas& canvas, const ui::RectF& viewport, float scroll);
+  // 功能：新组件的类型化参数页；字段来自 widget::Fields，不在此硬编码键。
+  float RenderComponentSettingsPage(ui::Canvas& canvas, const ui::RectF& area,
+                                    const config::Widget& widget);
+  float RenderListSettingsPage(ui::Canvas& canvas, const ui::RectF& area,
+                               const config::Widget& widget);
+  bool HandleComponentSettingAction(int id);
+  // 旧页面实现保留为共享内容：常规页复用设置内容，高级页复用扩展/诊断内容。
+  float RenderSettingsPage(ui::Canvas& canvas, const ui::RectF& viewport, float scroll);
+  float RenderExtensionsPage(ui::Canvas& canvas, const ui::RectF& viewport, float scroll);
+  // 功能：0.2.0 页面动作（库/屏幕/方案/高级/AI 表单）。返回 true 表示已处理。
+  bool HandlePageAction(int id);
+  float RenderAddPage(ui::Canvas& canvas, const ui::RectF& viewport, float scroll);
   void RenderDesktopProperties(ui::Canvas& canvas, const ui::RectF& panel);
   float RenderPropertiesForTab(ui::Canvas& canvas, const ui::RectF& area, int tab,
                                const config::Widget& widget);
@@ -274,6 +320,7 @@ class ManagementWindow : public ui::Window {
   float opacity_value_ = 1.0f;
   int scale_percent_ = 100;
   int pending_anchor_ = -1;
+  int launch_action_index_ = -1;
   bool dirty_ = false;
   bool discard_all_on_close_ = false;
   bool opacity_from_slider_ = false;
@@ -288,8 +335,32 @@ class ManagementWindow : public ui::Window {
   ui::RectF opacity_track_;
   float property_scroll_ = 0.0f;
   float list_scroll_ = 0.0f;
-  float scroll_[6] = {};
-  PageMetrics metrics_[6];
+  float scroll_[9] = {};
+  PageMetrics metrics_[9];
+  // 组件库与屏幕页的临时状态；不写入配置，只有明确“添加/应用”才提交。
+  int library_category_ = -1;
+  std::string library_search_;
+  std::string library_size_;
+  std::string library_screen_;
+  std::string screen_id_;
+  int library_size_columns_ = 2;
+  int library_size_rows_ = 2;
+  config::WidgetType library_type_ = config::WidgetType::kClock;
+  ui::RectF library_category_anchor_;
+  ui::RectF library_screen_anchor_;
+  ui::RectF params_anchor_;
+  ui::RectF container_anchor_;
+  int selected_screen_ = 0;
+  layout::Region screen_draft_;
+  std::string screen_draft_id_;
+  std::string scheme_name_;
+  std::vector<config::WidgetType> library_visible_;
+  std::string page_status_;
+  bool page_status_error_ = false;
+  // AI 连接草稿：普通编辑先写草稿，保存时才更新 ai.json；密钥单独即时写入。
+  ai::Connection ai_draft_;
+  bool ai_draft_new_ = false;
+  std::string ai_selected_id_;
   std::vector<HitTarget> hits_;
   std::vector<int> focus_order_;
   std::vector<EditSpec> desired_edits_;

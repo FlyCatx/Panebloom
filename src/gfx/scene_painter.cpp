@@ -14,6 +14,7 @@
 #include "common/log.h"
 #include "common/path.h"
 #include "common/strings.h"
+#include "gfx/image_decode.h"
 #include "gfx/render_device.h"
 
 namespace dw::gfx {
@@ -134,64 +135,90 @@ Microsoft::WRL::ComPtr<IDWriteTextLayout> ScenePainter::Layout(const scene::Comm
   return layout;
 }
 
-Microsoft::WRL::ComPtr<ID2D1Bitmap> ScenePainter::Image(const std::string& relative_path,
+Microsoft::WRL::ComPtr<ID2D1Bitmap> ScenePainter::Image(const scene::Command& command,
                                                         std::string* error) {
-  std::filesystem::path relative;
-  std::string path_error;
-  if (!path::SafeRelativePath(relative_path, &relative, &path_error)) {
-    if (error) *error = "image path rejected: " + path_error;
-    return nullptr;
+  if (command.image_data) return UploadHostImage(*command.image_data, error);
+  const std::string& image_path = command.image;
+  const bool system_path = command.system_path;
+  std::filesystem::path full;
+  std::string key;
+  if (system_path) {
+    // 用户显式选择的轮播图片：绝对路径只由宿主场景设置；限制大小与扩展名，
+    // 按路径+修改时间缓存，后续帧只复用 GPU 位图。
+    const std::filesystem::path absolute = path::FromUtf8(image_path);
+    if (!absolute.is_absolute()) {
+      if (error) *error = "system image path must be absolute";
+      return nullptr;
+    }
+    if (!path::PathExists(absolute)) {
+      if (error) *error = "system image does not exist";
+      return nullptr;
+    }
+    if (path::FileSize(absolute) > 64ull * 1024ull * 1024ull) {
+      if (error) *error = "system image is too large";
+      return nullptr;
+    }
+    full = absolute;
+    key = "system|" + full.string() + "|" + std::to_string(path::FileModifiedTime(full));
+  } else {
+    std::filesystem::path relative;
+    std::string path_error;
+    if (!path::SafeRelativePath(image_path, &relative, &path_error)) {
+      if (error) *error = "image path rejected: " + path_error;
+      return nullptr;
+    }
+    const bool cache_image = StartsWith(image_path, "wallpaper/");
+    const std::filesystem::path base = cache_image ? device_.cache_root() : asset_root_;
+    if (base.empty()) {
+      if (error) *error = "image root is unavailable";
+      return nullptr;
+    }
+    full = base / relative;
+    if (!path::IsWithin(base, full)) {
+      if (error) *error = "image path escapes its root";
+      return nullptr;
+    }
+    if (!path::PathExists(full)) {
+      if (error) *error = "image does not exist: " + image_path;
+      return nullptr;
+    }
+    key = base.string() + "|" + image_path + "|" +
+          std::to_string(path::FileModifiedTime(full));
   }
-  const bool cache_image = StartsWith(relative_path, "wallpaper/");
-  const std::filesystem::path base = cache_image ? device_.cache_root() : asset_root_;
-  if (base.empty()) {
-    if (error) *error = "image root is unavailable";
-    return nullptr;
-  }
-  const std::filesystem::path full = base / relative;
-  if (!path::IsWithin(base, full)) {
-    if (error) *error = "image path escapes its root";
-    return nullptr;
-  }
-  if (!path::PathExists(full)) {
-    if (error) *error = "image does not exist: " + relative_path;
-    return nullptr;
-  }
-  const std::string key =
-      base.string() + "|" + relative_path + "|" + std::to_string(path::FileModifiedTime(full));
   auto it = images_.find(key);
   if (it != images_.end()) return it->second;
 
-  Microsoft::WRL::ComPtr<IWICBitmapDecoder> decoder;
-  HRESULT hr = device_.wic_factory()->CreateDecoderFromFilename(
-      full.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad, &decoder);
-  if (FAILED(hr)) {
-    if (error) *error = "WIC decoder failed: " + HresultText(static_cast<long>(hr));
-    return nullptr;
-  }
-  Microsoft::WRL::ComPtr<IWICBitmapFrameDecode> frame;
-  hr = decoder->GetFrame(0, &frame);
-  if (FAILED(hr)) {
-    if (error) *error = "WIC frame decode failed: " + HresultText(static_cast<long>(hr));
-    return nullptr;
-  }
-  UINT width = 0;
-  UINT height = 0;
-  hr = frame->GetSize(&width, &height);
-  if (FAILED(hr) || width == 0 || height == 0 || width > 8192 || height > 8192 ||
-      static_cast<uint64_t>(width) * height > 64ull * 1024ull * 1024ull) {
-    if (error) *error = "image dimensions are outside the 8192x8192 / 64 MP limit";
-    return nullptr;
-  }
   Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
-  const D2D1_BITMAP_PROPERTIES properties = D2D1::BitmapProperties(
-      D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-  hr = target_->CreateBitmapFromWicBitmap(frame.Get(), &properties, &bitmap);
-  if (FAILED(hr)) {
-    if (error) *error = "D2D image bitmap creation failed: " + HresultText(static_cast<long>(hr));
+  std::string decode_error;
+  if (!DecodeImageToBitmap(device_.wic_factory(), target_, full, &bitmap, &decode_error)) {
+    if (error) *error = decode_error;
     return nullptr;
   }
   images_[key] = bitmap;
+  return bitmap;
+}
+
+Microsoft::WRL::ComPtr<ID2D1Bitmap> ScenePainter::UploadHostImage(
+    const scene::HostImage& image, std::string* error) {
+  if (image.width == 0 || image.height == 0 || image.pitch < image.width * 4 ||
+      image.bgra.size() < static_cast<size_t>(image.pitch) * image.height) {
+    if (error) *error = "host image pixels are invalid";
+    return nullptr;
+  }
+  const auto cached = host_images_.find(image.id);
+  if (cached != host_images_.end()) return cached->second;
+  const D2D1_BITMAP_PROPERTIES properties = D2D1::BitmapProperties(
+      D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+  Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
+  const HRESULT hr = target_->CreateBitmap(
+      D2D1::SizeU(image.width, image.height), image.bgra.data(), image.pitch, properties,
+      bitmap.GetAddressOf());
+  if (FAILED(hr) || !bitmap) {
+    if (error) *error = "cannot upload host image";
+    return nullptr;
+  }
+  if (host_images_.size() >= 8) host_images_.erase(host_images_.begin());
+  host_images_[image.id] = bitmap;
   return bitmap;
 }
 
@@ -253,6 +280,43 @@ bool ScenePainter::DrawWithMaskedBackground(const scene::Scene& scene_value,
   return DrawCommands(scene_value, error);
 }
 
+bool ScenePainter::DrawWithMaskedBackground(const BackgroundDraw& background,
+                                            const scene::Scene& scene_value, float width,
+                                            float height, float radius,
+                                            std::string* error) {
+  if (!target_) {
+    if (error) *error = "painter has no target";
+    return false;
+  }
+  target_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+  target_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+  target_->SetTransform(D2D1::IdentityMatrix());
+  const D2D1_COLOR_F clear = ToD2D(scene_value.clear);
+  target_->Clear(&clear);
+  if (width <= 0.0f || height <= 0.0f) return true;
+  const float clamped_radius = std::clamp(radius, 0.0f, std::min(width, height) * 0.5f);
+  auto geometry = geometry_cache_.Get(width, height, clamped_radius);
+  if (!geometry) {
+    if (error) *error = "cannot create background mask geometry";
+    return false;
+  }
+  if (!mask_layer_ && FAILED(target_->CreateLayer(&mask_layer_))) {
+    if (error) *error = "cannot create background mask layer";
+    return false;
+  }
+  const D2D1_LAYER_PARAMETERS parameters = D2D1::LayerParameters(
+      D2D1::InfiniteRect(), geometry.Get(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+  target_->PushLayer(parameters, mask_layer_.Get());
+  std::string background_error;
+  const bool background_ok = background ? background(target_, &background_error) : false;
+  target_->PopLayer();
+  if (!background_ok) {
+    if (error && !background_error.empty()) *error = background_error;
+    return false;
+  }
+  return DrawCommands(scene_value, error);
+}
+
 bool ScenePainter::DrawCommands(const scene::Scene& scene_value, std::string* error) {
   for (size_t index = 0; index < scene_value.commands.size(); ++index) {
     const scene::Command& command = scene_value.commands[index];
@@ -301,36 +365,16 @@ bool ScenePainter::DrawCommands(const scene::Scene& scene_value, std::string* er
       }
       case scene::Op::kImage: {
         std::string image_error;
-        auto bitmap = Image(command.image, &image_error);
+        auto bitmap = Image(command, &image_error);
         if (!bitmap) {
           if (error) *error = image_error;
           return false;
         }
         if (command.opacity <= 0 || command.width <= 0 || command.height <= 0) break;
-        D2D1_RECT_F destination = ToRect(command);
-        if (command.fit != "stretch") {
-          const D2D1_SIZE_U pixel_size = bitmap->GetPixelSize();
-          const double bitmap_width = static_cast<double>(pixel_size.width);
-          const double bitmap_height = static_cast<double>(pixel_size.height);
-          if (bitmap_width > 0 && bitmap_height > 0) {
-            double draw_width = command.width;
-            double draw_height = command.height;
-            if (command.fit == "contain") {
-              const double scale = std::min(command.width / bitmap_width,
-                                            command.height / bitmap_height);
-              draw_width = bitmap_width * scale;
-              draw_height = bitmap_height * scale;
-            } else {  // none: natural size, clipped by the widget
-              draw_width = bitmap_width;
-              draw_height = bitmap_height;
-            }
-            const double left = command.x + (command.width - draw_width) / 2.0;
-            const double top = command.y + (command.height - draw_height) / 2.0;
-            destination = D2D1::RectF(static_cast<float>(left), static_cast<float>(top),
-                                      static_cast<float>(left + draw_width),
-                                      static_cast<float>(top + draw_height));
-          }
-        }
+        const D2D1_SIZE_U pixel_size = bitmap->GetPixelSize();
+        const D2D1_RECT_F destination =
+            FitImageRect(command.x, command.y, command.width, command.height, command.fit,
+                         pixel_size.width, pixel_size.height);
         target_->DrawBitmap(bitmap.Get(), destination,
                             static_cast<float>(std::clamp(command.opacity, 0.0, 1.0)),
                             D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);

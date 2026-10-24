@@ -1,12 +1,12 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(DesktopWidget VERSION 0.0.4 LANGUAGES C CXX)
+project(DesktopWidget VERSION 0.2.0 LANGUAGES C CXX)
 
 enable_testing()
 
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
@@ -53,6 +53,7 @@ set(DW_COMMON_SOURCES
   src/common/path.cpp
   src/common/json.cpp
   src/common/schema.cpp
+  src/layout/grid.cpp
 )
 
 add_library(dw_common STATIC ${DW_COMMON_SOURCES})
@@ -95,9 +96,9 @@ target_include_directories(dw_ipc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(dw_ipc PUBLIC dw_common)
 dw_set_first_party_warnings(dw_ipc)
 
-add_library(dw_data STATIC src/data/data.cpp)
+add_library(dw_data STATIC src/data/data.cpp src/data/weather.cpp)
 target_include_directories(dw_data PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(dw_data PUBLIC dw_common pdh psapi iphlpapi ws2_32)
+target_link_libraries(dw_data PUBLIC dw_common pdh psapi iphlpapi ws2_32 winhttp)
 dw_set_first_party_warnings(dw_data)
 
 # 共用几何库：场景绘制与管理界面都使用同一组贝塞尔圆角路径。
@@ -110,7 +111,11 @@ add_library(dw_gfx STATIC
   src/gfx/render_device.cpp
   src/gfx/surface.cpp
   src/gfx/scene_painter.cpp
+  src/gfx/image_decode.cpp
+  src/gfx/image_asset.cpp
+  src/gfx/host_image_cache.cpp
   src/gfx/wallpaper.cpp
+  src/gfx/wallpaper_source.cpp
   src/gfx/window_capture.cpp
 )
 target_include_directories(dw_gfx PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -137,6 +142,7 @@ dw_set_first_party_warnings(dw_gfx)
 add_library(dw_ui STATIC
   src/ui/types.cpp
   src/ui/tokens.cpp
+  src/ui/ui_standard.cpp
   src/ui/theme.cpp
   src/ui/accessibility.cpp
   src/ui/canvas.cpp
@@ -144,6 +150,7 @@ add_library(dw_ui STATIC
   src/ui/menu.cpp
   src/ui/chrome.cpp
   src/ui/window.cpp
+  src/ui/secondary_panel_window.cpp
 )
 target_include_directories(dw_ui PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(dw_ui PUBLIC
@@ -160,6 +167,25 @@ target_link_libraries(dw_ui PUBLIC
   gdi32
 )
 dw_set_first_party_warnings(dw_ui)
+
+# 编辑器模型：文档校验/保存、稳定节点 ID、脏状态签名、布局几何和尺寸档位。
+# 不依赖窗口和 D2D 目标，可在单元测试中直接驱动。
+add_library(dw_editor STATIC
+  src/app/editor_document.cpp
+  src/app/editor_layout.cpp
+  src/app/widget_metrics.cpp
+)
+target_include_directories(dw_editor PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(dw_editor PUBLIC dw_common dw_scene dw_config)
+dw_set_first_party_warnings(dw_editor)
+
+# 运行期活动策略：渲染、轮询与绝对期限分离；不依赖窗口或渲染后端。
+add_library(dw_runtime STATIC
+  src/runtime/activity_policy.cpp
+  src/runtime/panel_service.cpp
+)
+target_include_directories(dw_runtime PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+dw_set_first_party_warnings(dw_runtime)
 
 add_library(dw_plugin_protocol STATIC src/plugin/messages.cpp)
 target_include_directories(dw_plugin_protocol PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -246,10 +272,13 @@ endif()
 
 add_library(dw_app STATIC
   src/app/app.cpp
+  src/app/layout_service.cpp
   src/app/scene_builder.cpp
   src/app/management_window.cpp
+  src/app/management_pages.cpp
   src/app/editor_shell.cpp
-  src/app/editor_document.cpp
+  src/app/todo_panel.cpp
+  src/app/weather_panel.cpp
   src/app/inline_note_editor.cpp
   src/app/note_editor.cpp
   src/app/input_dialog.cpp
@@ -257,10 +286,23 @@ add_library(dw_app STATIC
   src/window/widget_window.cpp
   src/window/monitor.cpp
   src/desktop/desktop_layer.cpp
+  src/widget/registry.cpp
+  src/widget/widget_ui.cpp
+  src/widget/widget_settings.cpp
+  src/widget/widgets_time.cpp
+  src/widget/widgets_productivity.cpp
+  src/widget/widgets_system.cpp
+  src/widget/widgets_tools.cpp
+  src/widget/widgets_games.cpp
+  src/widget/widgets_containers.cpp
+  src/ai/ai_service.cpp
+  src/app/chat_window.cpp
+  src/app/color_picker.cpp
+  src/system/system_services.cpp
 )
 target_include_directories(dw_app PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_definitions(dw_app PRIVATE
-  DW_VERSION="0.0.4"
+  DW_VERSION="0.2.0"
   DW_GIT_COMMIT="${DW_GIT_COMMIT}"
   DW_BUILD_TYPE="$<CONFIG>"
 )
@@ -270,6 +312,8 @@ target_link_libraries(dw_app PUBLIC
   dw_content
   dw_calendar
   dw_i18n
+  dw_editor
+  dw_runtime
   dw_data
   dw_gfx
   dw_ui
@@ -294,6 +338,14 @@ target_link_libraries(dw_app PUBLIC
   comctl32
   comdlg32
   imm32
+  wtsapi32
+  winhttp
+  ws2_32
+  mmdevapi
+  windowsapp
+  uuid
+  wbemuuid
+  oleaut32
 )
 dw_set_first_party_warnings(dw_app)
 
@@ -365,9 +417,22 @@ if(DW_BUILD_TESTS)
     tests/unit/test_i18n.cpp
     tests/unit/test_settings.cpp
     tests/unit/test_widget_models.cpp
+    tests/unit/test_editor_model.cpp
+    tests/unit/test_activity_policy.cpp
+    tests/unit/test_data_service.cpp
+    tests/unit/test_panel_service.cpp
+    tests/unit/test_weather.cpp
+    tests/unit/test_grid.cpp
+    tests/unit/test_widget_settings.cpp
+    tests/unit/test_ai_http.cpp
+    tests/unit/test_system_services.cpp
   )
   target_link_libraries(dw_unit_tests PRIVATE
     dw_test_support
+    dw_app
+    dw_editor
+    dw_runtime
+    dw_gfx
     dw_config
     dw_calendar
     dw_content
@@ -375,6 +440,8 @@ if(DW_BUILD_TESTS)
     dw_data
     dw_ipc
     dw_scene
+    winhttp
+    advapi32
   )
   target_include_directories(dw_unit_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
   set_target_properties(dw_unit_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${DW_RUNTIME_DIR}")

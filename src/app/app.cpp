@@ -8,13 +8,17 @@
 
 #include <windows.h>
 #include <dbghelp.h>
+#include <dwmapi.h>
 #include <shellapi.h>
 #include <shellscalingapi.h>
+#include <shobjidl.h>
 #include <wincodec.h>
 #include <wrl/client.h>
+#include <wtsapi32.h>
 
 #include <algorithm>
 #include <chrono>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -23,9 +27,14 @@
 #include <set>
 #include <sstream>
 
+#include "app/chat_window.h"
+#include "app/color_picker.h"
 #include "app/input_dialog.h"
+#include "app/layout_service.h"
 #include "app/scene_builder.h"
+#include "app/todo_panel.h"
 #include "app/tray.h"
+#include "app/weather_panel.h"
 #include "common/json.h"
 #include "common/path.h"
 #include "common/schema.h"
@@ -33,7 +42,10 @@
 #include "common/time_util.h"
 #include "config/config.h"
 #include "gfx/window_capture.h"
+#include "runtime/activity_policy.h"
 #include "ui/menu.h"
+#include "widget/registry.h"
+#include "widget/widget_ui.h"
 #include "cJSON.h"
 
 #ifndef DW_VERSION
@@ -57,6 +69,10 @@ constexpr UINT kMessageToggleEdit = WM_APP + 5;
 constexpr UINT kMessageReflow = WM_APP + 6;
 constexpr UINT kMessageOpenManager = WM_APP + 7;
 constexpr UINT kMessageRefreshContent = WM_APP + 8;
+constexpr UINT kMessageWallpaperReady = WM_APP + 9;
+constexpr UINT kMessageWeather = WM_APP + 10;
+constexpr UINT kMessageAi = WM_APP + 11;
+constexpr UINT kMessageSystem = WM_APP + 12;
 constexpr UINT_PTR kTimerDesktop = 1;
 constexpr UINT_PTR kTimerCaptureUi = 7;
 constexpr UINT_PTR kTimerExit = 2;
@@ -70,6 +86,16 @@ constexpr UINT_PTR kTimerCaptureMenu = 11;
 constexpr UINT_PTR kTimerInlineNoteAcceptance = 12;
 constexpr UINT_PTR kTimerWinD = 14;
 constexpr UINT_PTR kTimerEditorInteraction = 15;
+constexpr UINT_PTR kTimerWallpaper = 16;
+constexpr UINT_PTR kTimerTodoPanel = 17;
+constexpr UINT_PTR kTimerWeather = 18;
+constexpr UINT_PTR kTimerWeatherAcceptance = 19;
+constexpr UINT_PTR kTimerAi = 13;
+constexpr UINT_PTR kTimerCaptureWidgets = 20;
+constexpr UINT_PTR kTimerSystem = 21;
+constexpr UINT_PTR kTimerUiSelfTest = 22;
+constexpr UINT_PTR kTimerAiSelfTest = 23;
+constexpr UINT_PTR kTimerAiProbe = 24;
 constexpr int kHotkeyEditMode = 1;
 constexpr int kMenuAddWidgetBase = 5000;
 constexpr int kMenuWidgetEditContent = 6000;
@@ -87,7 +113,7 @@ constexpr wchar_t kMessageClass[] = L"DesktopWidget.AppHost";
 // 功能：用 Windows.Graphics.Capture 把窗口的合成结果（含 DComp 与子 HWND）
 // 写入 PNG，供原位编辑验收留证。只用于显式诊断命令，不进入逐帧路径。
 bool CaptureWindowPng(HWND hwnd, gfx::RenderDevice* device, const std::filesystem::path& path,
-                     std::string* error) {
+                      std::string* error) {
   if (!device) {
     if (error) *error = "capture requires a render device";
     return false;
@@ -100,6 +126,70 @@ bool CaptureWindowPng(HWND hwnd, gfx::RenderDevice* device, const std::filesyste
     return false;
   }
   return gfx::EncodeBgraPng(pixels, width, height, path.wstring(), error);
+}
+
+// 功能：抓取组件所在监视器的合成画面并裁剪到窗口矩形。用于窗口抓取失败的
+// DirectComposition/液态玻璃组件；输出包含真实壁纸与组件合成，便于视觉验收。
+bool CaptureScreenRegionPng(HWND hwnd, gfx::RenderDevice* device,
+                            const std::filesystem::path& path, std::string* error) {
+  if (!device || !hwnd || !IsWindow(hwnd)) {
+    if (error) *error = "capture target is not a window";
+    return false;
+  }
+  RECT rect{};
+  if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &rect,
+                                   sizeof(rect))) ||
+      rect.right <= rect.left || rect.bottom <= rect.top) {
+    if (!GetWindowRect(hwnd, &rect)) {
+      if (error) *error = "cannot query window bounds";
+      return false;
+    }
+  }
+  HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+  MONITORINFO info{};
+  info.cbSize = sizeof(info);
+  if (!monitor || !GetMonitorInfoW(monitor, &info)) {
+    if (error) *error = "cannot query monitor bounds";
+    return false;
+  }
+  std::vector<uint8_t> pixels;
+  UINT width = 0;
+  UINT height = 0;
+  if (!gfx::CaptureMonitorBgra(monitor, device->d3d_device(), device->immediate_context(),
+                               &pixels, &width, &height, error)) {
+    return false;
+  }
+  const int monitor_width = info.rcMonitor.right - info.rcMonitor.left;
+  const int monitor_height = info.rcMonitor.bottom - info.rcMonitor.top;
+  const double scale_x = static_cast<double>(width) / std::max(1, monitor_width);
+  const double scale_y = static_cast<double>(height) / std::max(1, monitor_height);
+  const int left = std::clamp(
+      static_cast<int>(std::lround((rect.left - info.rcMonitor.left) * scale_x)), 0,
+      static_cast<int>(width));
+  const int top = std::clamp(
+      static_cast<int>(std::lround((rect.top - info.rcMonitor.top) * scale_y)), 0,
+      static_cast<int>(height));
+  const int right = std::clamp(
+      static_cast<int>(std::lround((rect.right - info.rcMonitor.left) * scale_x)), left,
+      static_cast<int>(width));
+  const int bottom = std::clamp(
+      static_cast<int>(std::lround((rect.bottom - info.rcMonitor.top) * scale_y)), top,
+      static_cast<int>(height));
+  const int crop_width = right - left;
+  const int crop_height = bottom - top;
+  if (crop_width <= 0 || crop_height <= 0) {
+    if (error) *error = "capture crop is empty";
+    return false;
+  }
+  std::vector<uint8_t> cropped(static_cast<size_t>(crop_width) * crop_height * 4);
+  for (int row = 0; row < crop_height; ++row) {
+    std::memcpy(cropped.data() + static_cast<size_t>(row) * crop_width * 4,
+                pixels.data() +
+                    (static_cast<size_t>(top + row) * width + left) * 4,
+                static_cast<size_t>(crop_width) * 4);
+  }
+  return gfx::EncodeBgraPng(cropped, static_cast<UINT>(crop_width),
+                            static_cast<UINT>(crop_height), path.wstring(), error);
 }
 
 // 功能：用 PrintWindow 抓取普通 GDI 子窗口（原位输入宿主）用于诊断留证。
@@ -436,7 +526,14 @@ bool App::Initialize() {
     return false;
   }
 
+  // 会话锁定期间只停止持续绘制；倒计时与番茄阶段仍由独立计时器按绝对时间推进。
+  session_notifications_ =
+      WTSRegisterSessionNotification(message_window_, NOTIFY_FOR_THIS_SESSION) != FALSE;
+  if (!session_notifications_) {
+    LogWarn("app.session.notify_unavailable", {{"error", Win32ErrorText(GetLastError())}});
+  }
   if (!InitializeUserState()) return false;
+  panel_service_ = std::make_unique<runtime::PanelService>();
   if (!render_device_.Initialize(&log_error)) {
     LogError("app.render_device.failed", {{"error", log_error}});
     exit_code_ = 3;
@@ -445,7 +542,10 @@ bool App::Initialize() {
   render_device_.SetAssetRoot(config_.config_dir);
   render_device_.SetCacheRoot(options_.data_dir / L"cache");
   wallpaper_.Initialize(&render_device_);
-  wallpaper_.RefreshIfDue();
+  // 工作线程完成后只投递合并通知；UI 线程取走快照并准备 GPU 位图。
+  wallpaper_.SetCompletionCallback([this] {
+    PostMessageW(message_window_, kMessageWallpaperReady, 0, 0);
+  });
 
   supervisor_ = std::make_unique<plugin::Supervisor>();
   supervisor_->SetEventCallback([this](const plugin::PluginEvent& event) {
@@ -469,7 +569,7 @@ bool App::Initialize() {
   if (!CreateWindows()) LogError("app.windows.none");
 
   data_service_ = std::make_unique<data::Service>();
-  if (!data_service_->Start(
+  const bool data_started = data_service_->Start(
           [this](std::shared_ptr<const data::Snapshot> snapshot) {
             auto* posted = new PostedData{std::move(snapshot)};
             if (!PostMessageW(message_window_, kMessageData, 0,
@@ -477,9 +577,97 @@ bool App::Initialize() {
               delete posted;
             }
           },
-          1000, &log_error)) {
+          1000, &log_error);
+  if (!data_started) {
     LogWarn("app.data.start_failed", {{"error", log_error}});
+  } else {
+    // 启动前已创建的组件在服务可用后补订；隐藏组件不订阅。
+    SyncAllDataSubscriptions();
   }
+  weather_provider_ = std::make_unique<data::WeatherProvider>();
+  if (!weather_provider_->Start(
+          [this](const std::shared_ptr<const data::WeatherSnapshot>&) {
+            PostMessageW(message_window_, kMessageWeather, 0, 0);
+          },
+          &log_error)) {
+    LogWarn("app.weather.start_failed", {{"error", log_error}});
+  }
+  ai_service_ = std::make_unique<ai::Service>();
+  if (!ai_service_->Load(options_.data_dir, &log_error)) {
+    LogWarn("ai.load_failed", {{"error", log_error}});
+  }
+  ai_service_->SetChangeCallback([this] {
+    PostMessageW(message_window_, kMessageAi, 0, 0);
+  });
+  RefreshAiViews();
+  if (options_.ai_self_test) {
+    const ai::Config& ai_config = ai_service_->Config().config();
+    if (ai_config.connections.empty()) {
+      LogError("ai.self_test.no_connection");
+      exit_code_ = 1;
+      return false;
+    }
+    ai_self_test_conversation_ =
+        ai_service_->NewConversation(ai_config.connections.front().id);
+    std::string send_error;
+    if (!ai_service_->Send(ai_self_test_conversation_, "只回复 OK", &send_error)) {
+      LogError("ai.self_test.send_failed", {{"error", send_error}});
+      exit_code_ = 1;
+      return false;
+    }
+    ai_self_test_started_ms_ = NowUnixMs();
+    SetTimer(message_window_, kTimerAiSelfTest, 500, nullptr);
+  }
+  if (options_.ai_probe_self_test) {
+    const ai::Config& ai_config = ai_service_->Config().config();
+    if (ai_config.connections.empty()) {
+      LogError("ai.probe_self_test.no_connection");
+      exit_code_ = 1;
+      return false;
+    }
+    std::string probe_error;
+    if (!ai_service_->StartProbe(ai_config.connections.front().id, &probe_error)) {
+      LogError("ai.probe_self_test.start_failed", {{"error", probe_error}});
+      exit_code_ = 1;
+      return false;
+    }
+    ai_probe_started_ms_ = NowUnixMs();
+    SetTimer(message_window_, kTimerAiProbe, 300, nullptr);
+  }
+
+  audio_service_ = std::make_unique<system::AudioService>();
+  if (!audio_service_->Initialize(&log_error)) {
+    LogWarn("system.audio.unavailable", {{"error", log_error}});
+  }
+  brightness_service_ = std::make_unique<system::BrightnessService>();
+  if (!brightness_service_->Initialize(&log_error)) {
+    LogWarn("system.brightness.unavailable", {{"error", log_error}});
+  }
+  folder_service_ = std::make_unique<system::FolderService>();
+  if (!folder_service_->Start([this] { PostMessageW(message_window_, kMessageSystem, 0, 0); },
+                              &log_error)) {
+    LogWarn("system.folder.start_failed", {{"error", log_error}});
+  }
+  clipboard_service_ = std::make_unique<system::ClipboardService>();
+  clipboard_service_->SetHost(message_window_);
+  clipboard_service_->SetCallback(
+      [this] { PostMessageW(message_window_, kMessageSystem, 0, 0); });
+  media_service_ = std::make_unique<system::MediaService>();
+  if (!media_service_->Start([this] { PostMessageW(message_window_, kMessageSystem, 0, 0); },
+                             &log_error)) {
+    LogWarn("system.media.start_failed", {{"error", log_error}});
+  }
+  media_service_->SetCacheDir(options_.data_dir / L"cache" / L"media");
+  image_cache_ = std::make_unique<gfx::HostImageCache>();
+  if (!image_cache_->Start([this] { PostMessageW(message_window_, kMessageSystem, 0, 0); },
+                           &log_error)) {
+    LogWarn("gfx.image_cache.start_failed", {{"error", log_error}});
+  }
+  RefreshSystemServices();
+  for (const auto& widget : config_.widgets) {
+    if (widget.type == config::WidgetType::kWeather) RequestWeatherFor(widget, false);
+  }
+  SetTimer(message_window_, kTimerWeather, 60000, nullptr);
 
   config_watcher_ = std::make_unique<config::Watcher>();
   if (!config_watcher_->Start(
@@ -502,8 +690,12 @@ bool App::Initialize() {
   UpdateTrayTooltip();
 
   SetTimer(message_window_, kTimerDesktop, 5000, nullptr);
+  // 首帧先使用实色回退；后台来源就绪后短周期推进，稳定后停止快速轮询。
+  SetTimer(message_window_, kTimerWallpaper, 200, nullptr);
   SetTimer(message_window_, kTimerDayCheck, 30000, nullptr);
   SetTimer(message_window_, kTimerTimedWidgets, 1000, nullptr);
+  SetTimer(message_window_, kTimerAi, 100, nullptr);
+  SetTimer(message_window_, kTimerSystem, 1000, nullptr);
   TickTimedWidgets(NowUnixMs());
   if (options_.exit_after_ms > 0) {
     SetTimer(message_window_, kTimerExit, static_cast<UINT>(options_.exit_after_ms), nullptr);
@@ -518,6 +710,12 @@ bool App::Initialize() {
   }
   if (!options_.capture_ui_dir.empty()) {
     SetTimer(message_window_, kTimerCaptureUi, 1500, nullptr);
+  }
+  if (options_.ui_self_test) {
+    SetTimer(message_window_, kTimerUiSelfTest, 1200, nullptr);
+  }
+  if (!options_.capture_widgets_dir.empty()) {
+    SetTimer(message_window_, kTimerCaptureWidgets, 2200, nullptr);
   }
   if (!options_.capture_inline_note_dir.empty()) {
     SetTimer(message_window_, kTimerCaptureInlineNote, 1200, nullptr);
@@ -536,6 +734,12 @@ bool App::Initialize() {
   }
   if (!options_.test_editor_interaction_dir.empty()) {
     SetTimer(message_window_, kTimerEditorInteraction, 1500, nullptr);
+  }
+  if (!options_.test_todo_panel_dir.empty()) {
+    SetTimer(message_window_, kTimerTodoPanel, 1500, nullptr);
+  }
+  if (!options_.test_weather_dir.empty()) {
+    SetTimer(message_window_, kTimerWeatherAcceptance, 1500, nullptr);
   }
   WriteEnvironmentFile();
   LogInfo("app.ready",
@@ -727,6 +931,28 @@ bool App::LoadConfiguration(bool initial) {
   config_ = std::move(candidate);
   config_valid_ = true;
   last_config_error_.clear();
+  // 网格是权威布局：旧 anchor/offset/size 配置在这里一次性迁移，保存前保留
+  // 带时间戳的备份；迁移幂等，失败时保留内存布局并记录可恢复错误。
+  {
+    const std::vector<window::MonitorInfo> monitors = window::EnumerateMonitors();
+    layout_service::EnsureScreens(&config_, monitors);
+    const bool legacy = config_.needs_layout_migration || config_.schema_version == 1;
+    std::string layout_error;
+    if (!layout_service::MigrateLayout(&config_, monitors, &layout_error)) {
+      LogError("layout.migration.failed", {{"error", layout_error}});
+      last_config_error_ = layout_error;
+    } else if (legacy) {
+      std::string save_error;
+      if (!SaveConfigWithBackup(config_, &save_error)) {
+        LogError("layout.migration.save_failed", {{"error", save_error}});
+        last_config_error_ = save_error;
+      } else {
+        LogInfo("layout.migrated",
+                {{"widgets", std::to_string(config_.widgets.size())},
+                 {"screens", std::to_string(config_.screens.size())}});
+      }
+    }
+  }
   if (initial) {
     runtime_state_.Load(options_.data_dir / L"runtime-state.json", nullptr);
     runtime_revisions_.clear();
@@ -814,7 +1040,7 @@ bool App::CommitConfig(const config::AppConfig& candidate, std::string* error) {
 
 bool App::ApplyConfigDiff(const config::AppConfig& candidate) {
   (void)candidate;
-  SaveAllPositions();
+  // 网格位置是唯一来源：不存在需要先保存的自由像素位置。
   std::set<std::string> wanted;
   for (const auto& widget : config_.widgets) wanted.insert(widget.id);
   for (auto it = windows_.begin(); it != windows_.end();) {
@@ -824,6 +1050,7 @@ bool App::ApplyConfigDiff(const config::AppConfig& candidate) {
         supervisor_->DestroyInstance(window->config().id);
       }
       if (desktop_layer_.bound(window->hwnd())) desktop_layer_.Unbind(window->hwnd());
+      if (panel_service_) panel_service_->CloseOwner(window->config().id);
       window->Destroy();
       calendar_views_.erase(window->config().id);
       calendar_list_choice_.erase(window->config().id);
@@ -848,38 +1075,39 @@ bool App::ApplyConfigDiff(const config::AppConfig& candidate) {
       CreateWindowForWidget(widget);
       continue;
     }
-    const bool monitor_changed = old.monitor != widget.monitor;
-    const bool anchor_changed = old.anchor != widget.anchor;
-    const bool offset_changed =
-        std::fabs(old.offset_x - widget.offset_x) > 0.01 ||
-        std::fabs(old.offset_y - widget.offset_y) > 0.01;
-    const bool size_changed =
-        std::fabs(old.width - widget.width) > 0.01 ||
-        std::fabs(old.height - widget.height) > 0.01;
-    if (monitor_changed || anchor_changed || offset_changed) {
-      std::string clear_error;
-      runtime_state_.ClearPosition(widget.id, &clear_error);
-      runtime_revisions_.erase(widget.id);
+    if (widget.placement != "placed" || widget.type == config::WidgetType::kUnknown) {
+      // 未放置或未知类型不创建窗口；配置和内容保留，可在设置中心恢复。
+      DestroyWindowById(widget.id);
+      continue;
     }
     const auto monitors = window::EnumerateMonitors();
-    const window::MonitorInfo* monitor = window::ResolveMonitor(widget.monitor, monitors);
-    if (!monitor) monitor = window::ResolveMonitor("primary", monitors);
-    if (monitor &&
-        (monitor_changed || anchor_changed || offset_changed || size_changed)) {
-      RECT rect = existing->window_rect();
-      if (monitor_changed || anchor_changed || offset_changed) {
-        rect = window::PlaceWidget(widget, *monitor);
-      } else {
-        const RECT size_rect =
-            window::DipToPhysicalRect(0, 0, widget.width, widget.height, *monitor);
-        rect.right = rect.left + (size_rect.right - size_rect.left);
-        rect.bottom = rect.top + (size_rect.bottom - size_rect.top);
-        rect = window::ClampRectToWorkArea(rect, monitor->work);
-      }
-      existing->SetRect(rect, monitor->dpi, true);
+    RECT target{};
+    if (!layout_service::WidgetWindowRect(config_, widget, monitors, &target)) {
+      DestroyWindowById(widget.id);
+      continue;
+    }
+    const bool placement_changed =
+        old.screen_id != widget.screen_id || old.region_id != widget.region_id ||
+        old.grid_column != widget.grid_column || old.grid_row != widget.grid_row ||
+        old.span_columns != widget.span_columns || old.span_rows != widget.span_rows;
+    const bool size_changed = std::fabs(old.width - widget.width) > 0.01 ||
+                              std::fabs(old.height - widget.height) > 0.01;
+    if (placement_changed || size_changed) {
+      const window::MonitorInfo* owner =
+          layout_service::MonitorForScreen(config_, widget.screen_id, monitors);
+      const UINT dpi = owner ? owner->dpi : 96;
+      existing->SetRect(target, dpi, true);
     }
     existing->ApplyWidget(widget, config_.theme);
     existing->SetVisible(widget.enabled);
+    SyncDataSubscription(widget.id);
+    if (widget.type == config::WidgetType::kWeather &&
+        (old.weather_latitude != widget.weather_latitude ||
+         old.weather_longitude != widget.weather_longitude ||
+         old.weather_unit != widget.weather_unit ||
+         old.weather_refresh_minutes != widget.weather_refresh_minutes)) {
+      RequestWeatherFor(widget, false);
+    }
     if (widget.type == config::WidgetType::kPlugin && supervisor_) {
       if (old.plugin_settings_json != widget.plugin_settings_json) {
         supervisor_->Configure(widget.id, widget.plugin_settings_json);
@@ -892,8 +1120,13 @@ bool App::ApplyConfigDiff(const config::AppConfig& candidate) {
     if (window->config().enabled) window->SetVisible(true);
   }
   UpdateTrayTooltip();
+  SyncAllDataSubscriptions();
+  RefreshSystemServices();
   if (management_) management_->OnConfigChanged();
-  LogInfo("config.applied", {{"widgets", std::to_string(windows_.size())}});
+  LogInfo("config.applied",
+          {{"widgets", std::to_string(windows_.size())},
+           {"data_subscribers", data_service_ ? std::to_string(data_service_->subscriber_count())
+                                              : std::string("0")}});
   return true;
 }
 
@@ -908,8 +1141,38 @@ bool App::ApplyWidget(const config::Widget& widget, std::string* error) {
     if (error) *error = i18n::F(i18n::S::kErrWidgetMissing, widget.id);
     return false;
   }
+  const config::Widget& old = config_.widgets[static_cast<size_t>(index)];
+  if (widget.type != config::WidgetType::kUnknown &&
+      (widget.span_columns != old.span_columns || widget.span_rows != old.span_rows) &&
+      !widget::Supports(widget.type,
+                        layout::Span{widget.span_columns, widget.span_rows})) {
+    if (error) *error = i18n::T(i18n::S::kSizeNotSupported);
+    return false;
+  }
   config::AppConfig candidate = config_;
   candidate.widgets[static_cast<size_t>(index)] = widget;
+  if (widget.placement == "placed") {
+    const std::vector<window::MonitorInfo> monitors = window::EnumerateMonitors();
+    layout::Metrics metrics;
+    if (!layout_service::MetricsForScreen(candidate, widget.screen_id, monitors, &metrics) ||
+        !layout::CanPlace(metrics,
+                          layout_service::OccupantsFor(candidate, widget.screen_id,
+                                                       widget.region_id),
+                          widget.id,
+                          layout::Placement{widget.grid_column, widget.grid_row,
+                                            layout::Span{widget.span_columns,
+                                                         widget.span_rows}})) {
+      if (error) *error = i18n::T(i18n::S::kLayoutNoSpace);
+      return false;
+    }
+  }
+  const std::vector<window::MonitorInfo> monitors = window::EnumerateMonitors();
+  layout_service::RefreshDerivedSizes(&candidate, monitors);
+  if (widget.placement != old.placement || widget.screen_id != old.screen_id ||
+      widget.grid_column != old.grid_column || widget.grid_row != old.grid_row ||
+      widget.span_columns != old.span_columns || widget.span_rows != old.span_rows) {
+    ++candidate.layout_revision;
+  }
   if (!CommitConfig(candidate, error)) return false;
   ApplyConfigDiff(config_);
   return true;
@@ -929,29 +1192,30 @@ config::Widget App::MakeNewWidget(config::WidgetType type) const {
   widget.enabled = true;
   widget.panel = true;
   widget.align = config::TextAlign::kLeft;
+  const layout::Span span = widget::DefaultSpan(type);
+  widget.span_columns = span.columns;
+  widget.span_rows = span.rows;
+  widget.placement = "unplaced";
+  widget.region_id = "main";
+  const std::vector<window::MonitorInfo> monitors = window::EnumerateMonitors();
+  if (const window::MonitorInfo* primary = window::ResolveMonitor("primary", monitors)) {
+    widget.screen_id = layout_service::ScreenIdFor(*primary);
+  }
   switch (type) {
     case config::WidgetType::kNote:
-      widget.width = 300;
-      widget.height = 220;
       widget.max_fps = 2;
       widget.font_size = 13;
       break;
     case config::WidgetType::kTodo:
-      widget.width = 300;
-      widget.height = 250;
       widget.max_fps = 2;
       widget.font_size = 13;
       break;
     case config::WidgetType::kCalendar:
-      widget.width = 360;
-      widget.height = 340;
       widget.max_fps = 2;
       widget.font_size = 12;
       break;
     case config::WidgetType::kClock:
-      widget.width = 280;
-      widget.height = 120;
-      widget.max_fps = 10;
+      widget.max_fps = 1;
       widget.font_size = 34;
       widget.align = config::TextAlign::kCenter;
       widget.clock_show_date = true;
@@ -960,39 +1224,101 @@ config::Widget App::MakeNewWidget(config::WidgetType type) const {
       widget.clock_show_seconds = true;
       break;
     case config::WidgetType::kData:
-      widget.width = 280;
-      widget.height = 210;
-      widget.max_fps = 4;
+      widget.max_fps = 1;
       widget.font_size = 13;
       widget.rows = {"cpu.usage", "memory.usage", "net.rx", "net.tx", "battery.percent"};
       widget.data_layout = "detailed";
       break;
     case config::WidgetType::kCountdown:
-      widget.width = 320;
-      widget.height = 160;
-      widget.max_fps = 2;
+      widget.max_fps = 1;
       widget.font_size = 14;
-      widget.text = "";
       widget.countdown_remind = true;
       break;
     case config::WidgetType::kPomodoro:
-      widget.width = 300;
-      widget.height = 190;
-      widget.max_fps = 2;
+      widget.max_fps = 1;
       widget.font_size = 14;
       widget.pomodoro_phase = "focus";
       widget.pomodoro_remaining_ms = 25 * 60000;
       widget.pomodoro_running = false;
       break;
     case config::WidgetType::kQuickLaunch:
-      widget.width = 330;
-      widget.height = 220;
       widget.max_fps = 2;
       widget.font_size = 13;
       break;
+    case config::WidgetType::kWeather:
+      widget.max_fps = 1;
+      widget.font_size = 14;
+      widget.weather_location = "上海";
+      widget.weather_latitude = 31.2304;
+      widget.weather_longitude = 121.4737;
+      widget.weather_unit = "celsius";
+      widget.weather_refresh_minutes = 10;
+      break;
+    case config::WidgetType::kGlass:
+      // 玻璃参数保存在 settings_json，逐键校验；默认跟随系统壁纸。
+      widget.settings_json =
+          "{\"blur\":18,\"refraction\":10,\"dispersion\":1.5,\"tint\":0.18,"
+          "\"highlight\":0.55,\"light_angle\":45,\"mode\":\"glass\"}";
+      widget.max_fps = 0.5;
+      break;
+    case config::WidgetType::kSlideshow:
+      widget.settings_json = "{\"fit\":\"contain\",\"interval_seconds\":30}";
+      widget.max_fps = 0.2;
+      break;
+    case config::WidgetType::kDice:
+      widget.settings_json = "{\"count\":2,\"sides\":6}";
+      widget.max_fps = 2;
+      break;
+    case config::WidgetType::kGoal:
+      widget.settings_json =
+          "{\"title\":\"目标\",\"target\":100,\"current\":0,\"unit\":\"\"}";
+      widget.max_fps = 2;
+      break;
+    case config::WidgetType::kToggle:
+      widget.settings_json =
+          "{\"kind\":\"mute\",\"label\":\"静音\",\"state\":false}";
+      widget.max_fps = 2;
+      break;
+    case config::WidgetType::kTranslate:
+      widget.settings_json =
+          "{\"target\":\"中文\",\"input\":\"\",\"output\":\"\"}";
+      widget.max_fps = 2;
+      break;
+    case config::WidgetType::kAiChat:
+      widget.settings_json = "{\"click\":\"window\"}";
+      widget.max_fps = 4;
+      break;
+    case config::WidgetType::kQuote:
+      widget.settings_json = "{\"offset\":0}";
+      widget.max_fps = 2;
+      break;
+    case config::WidgetType::kClipboard:
+      widget.settings_json = "{\"enabled\":false}";
+      widget.max_fps = 2;
+      break;
+    case config::WidgetType::kColorPicker:
+      widget.settings_json = "{\"last_hex\":\"#3B82F6\"}";
+      widget.max_fps = 2;
+      break;
+    case config::WidgetType::kConverter:
+      widget.settings_json =
+          "{\"category\":\"length\",\"from\":\"m\",\"to\":\"km\",\"value\":1}";
+      widget.max_fps = 2;
+      break;
+    case config::WidgetType::kFolder:
+      widget.settings_json = "{\"path\":\"\"}";
+      widget.max_fps = 2;
+      break;
+    case config::WidgetType::kSearch:
+      widget.settings_json = "{\"query\":\"\"}";
+      widget.max_fps = 2;
+      break;
+    case config::WidgetType::kGame2048:
+    case config::WidgetType::kMinesweeper:
+    case config::WidgetType::kTicTacToe:
+      widget.max_fps = 2;
+      break;
     default:
-      widget.width = 240;
-      widget.height = 120;
       widget.max_fps = 2;
       break;
   }
@@ -1009,28 +1335,61 @@ std::string App::NewWidgetId(config::WidgetType type) const {
   return prefix + "-" + RandomHex(4);
 }
 
-void App::CascadePlacement(config::Widget* widget) const {
-  if (!widget) return;
-  const auto monitors = window::EnumerateMonitors();
-  const window::MonitorInfo* monitor = window::ResolveMonitor("primary", monitors);
-  if (!monitor) return;
-  const double scale = static_cast<double>(monitor->dpi) / 96.0;
-  const double work_width = (monitor->work.right - monitor->work.left) / scale;
-  const double work_height = (monitor->work.bottom - monitor->work.top) / scale;
-  const int count = static_cast<int>(config_.widgets.size());
-  double x = 24.0 + (count % 6) * 28.0;
-  double y = 24.0 + (count % 6) * 28.0;
-  x = std::min(x, std::max(8.0, work_width - widget->width - 16.0));
-  y = std::min(y, std::max(8.0, work_height - widget->height - 16.0));
-  widget->monitor = "primary";
-  widget->anchor = config::Anchor::kTopLeft;
-  widget->offset_x = x;
-  widget->offset_y = y;
+bool App::AddWidget(config::WidgetType type, std::string* error) {
+  const std::vector<window::MonitorInfo> monitors = window::EnumerateMonitors();
+  std::string screen_id;
+  if (const window::MonitorInfo* primary = window::ResolveMonitor("primary", monitors)) {
+    screen_id = layout_service::ScreenIdFor(*primary);
+  }
+  return AddWidgetOnScreen(type, screen_id, error);
 }
 
-bool App::AddWidget(config::WidgetType type, std::string* error) {
-  if (config_.widgets.size() >= 20) {
+bool App::ApplyCandidatePlacement(config::AppConfig* candidate, const std::string& id,
+                                  const std::string& screen_id, const std::string& region_id,
+                                  const layout::Placement& placement,
+                                  std::string* error) const {
+  if (!candidate) return false;
+  config::Widget* widget = nullptr;
+  for (auto& item : candidate->widgets) {
+    if (item.id == id) {
+      widget = &item;
+      break;
+    }
+  }
+  if (!widget) {
+    if (error) *error = i18n::F(i18n::S::kErrWidgetMissing, id);
+    return false;
+  }
+  if (!widget::Supports(widget->type, placement.span)) {
+    if (error) *error = i18n::T(i18n::S::kSizeNotSupported);
+    return false;
+  }
+  const std::vector<window::MonitorInfo> monitors = window::EnumerateMonitors();
+  layout::Metrics metrics;
+  if (!layout_service::MetricsForScreen(*candidate, screen_id, monitors, &metrics)) {
+    if (error) *error = i18n::T(i18n::S::kLayoutNoSpace);
+    return false;
+  }
+  if (!layout::CanPlace(metrics,
+                        layout_service::OccupantsFor(*candidate, screen_id, region_id), id,
+                        placement)) {
+    if (error) *error = i18n::T(i18n::S::kLayoutNoSpace);
+    return false;
+  }
+  layout_service::SetPlacement(widget, screen_id, region_id, placement);
+  ++candidate->layout_revision;
+  layout_service::RefreshDerivedSizes(candidate, monitors);
+  return true;
+}
+
+bool App::AddWidgetOnScreen(config::WidgetType type, const std::string& screen_id,
+                            std::string* error) {
+  if (config_.widgets.size() >= 64) {
     if (error) *error = i18n::T(i18n::S::kDeskMaxWidgets);
+    return false;
+  }
+  if (!widget::Find(type)) {
+    if (error) *error = i18n::T(i18n::S::kCommonUnavailable);
     return false;
   }
   config::Widget widget = MakeNewWidget(type);
@@ -1054,9 +1413,784 @@ bool App::AddWidget(config::WidgetType type, std::string* error) {
     }
     widget.list_id = list_id;
   }
-  CascadePlacement(&widget);
+  const std::string target_screen =
+      screen_id.empty() ? widget.screen_id : screen_id;
+  layout::Placement placement;
+  std::string fit_error;
+  if (!layout_service::FirstFitFor(config_, target_screen, "main",
+                                   layout::Span{widget.span_columns, widget.span_rows},
+                                   widget.id, &placement, &fit_error)) {
+    if (error) *error = fit_error;
+    return false;
+  }
   config::AppConfig candidate = config_;
   candidate.widgets.push_back(std::move(widget));
+  const std::string new_id = candidate.widgets.back().id;
+  if (!ApplyCandidatePlacement(&candidate, new_id, target_screen, "main", placement, error)) {
+    return false;
+  }
+  if (!CommitConfig(candidate, error)) return false;
+  ApplyConfigDiff(config_);
+  NotifyContentChanged();
+  LogInfo("widget.added", {{"id", new_id}, {"screen", target_screen},
+                           {"span", layout::SpanName(placement.span)}});
+  return true;
+}
+
+bool App::SetWidgetPlacement(const std::string& id, const std::string& screen_id,
+                             const std::string& region_id, const layout::Placement& placement,
+                             std::string* error) {
+  config::AppConfig candidate = config_;
+  if (!ApplyCandidatePlacement(&candidate, id, screen_id, region_id, placement, error)) {
+    return false;
+  }
+  if (!CommitConfig(candidate, error)) return false;
+  ApplyConfigDiff(config_);
+  return true;
+}
+
+bool App::SetWidgetSpan(const std::string& id, const layout::Span& span, std::string* error) {
+  const config::Widget* current = config_.FindWidget(id);
+  if (!current) {
+    if (error) *error = i18n::F(i18n::S::kErrWidgetMissing, id);
+    return false;
+  }
+  if (!widget::Supports(current->type, span)) {
+    if (error) *error = i18n::T(i18n::S::kSizeNotSupported);
+    return false;
+  }
+  config::AppConfig candidate = config_;
+  config::Widget* widget = nullptr;
+  for (auto& item : candidate.widgets) {
+    if (item.id == id) {
+      widget = &item;
+      break;
+    }
+  }
+  if (!widget) return false;
+  const std::vector<window::MonitorInfo> monitors = window::EnumerateMonitors();
+  if (widget->placement == "placed") {
+    layout::Placement placement;
+    std::string place_error;
+    if (!layout_service::PreviewSpanPlacement(candidate, *widget, span, monitors, &placement,
+                                              &place_error)) {
+      if (error) *error = place_error;
+      return false;
+    }
+    if (!ApplyCandidatePlacement(&candidate, id, widget->screen_id, widget->region_id,
+                                 placement, error)) {
+      return false;
+    }
+    config::Widget* updated = nullptr;
+    for (auto& item : candidate.widgets) {
+      if (item.id == id) updated = &item;
+    }
+    // 常规尺寸切换清除过期的 AI 展开书签。
+    if (updated) updated->has_collapse_bookmark = false;
+  } else {
+    widget->span_columns = span.columns;
+    widget->span_rows = span.rows;
+    widget->has_collapse_bookmark = false;
+    ++candidate.layout_revision;
+  }
+  if (!CommitConfig(candidate, error)) return false;
+  ApplyConfigDiff(config_);
+  return true;
+}
+
+bool App::PlaceWidget(const std::string& id, std::string* error) {
+  const config::Widget* widget = config_.FindWidget(id);
+  if (!widget) {
+    if (error) *error = i18n::F(i18n::S::kErrWidgetMissing, id);
+    return false;
+  }
+  const layout::Span span{widget->span_columns, widget->span_rows};
+  config::AppConfig candidate = config_;
+  const std::vector<window::MonitorInfo> monitors = window::EnumerateMonitors();
+  layout::Metrics metrics;
+  if (!layout_service::MetricsForScreen(candidate, widget->screen_id, monitors, &metrics)) {
+    if (error) *error = i18n::T(i18n::S::kLayoutNoSpace);
+    return false;
+  }
+  std::optional<layout::Placement> placement = layout::NearestFit(
+      metrics, layout_service::OccupantsFor(candidate, widget->screen_id, widget->region_id),
+      span, widget->grid_column, widget->grid_row, id);
+  if (!placement) {
+    placement = layout::FirstFit(
+        metrics, layout_service::OccupantsFor(candidate, widget->screen_id, widget->region_id),
+        span, id);
+  }
+  if (!placement) {
+    if (error) *error = i18n::T(i18n::S::kLayoutNoSpace);
+    return false;
+  }
+  if (!ApplyCandidatePlacement(&candidate, id, widget->screen_id, widget->region_id,
+                               *placement, error)) {
+    return false;
+  }
+  if (!CommitConfig(candidate, error)) return false;
+  ApplyConfigDiff(config_);
+  return true;
+}
+
+bool App::SaveScreenRegion(const std::string& screen_id, const layout::Region& region,
+                           std::string* error) {
+  std::string validation;
+  if (!layout::ValidateRegion(region, &validation)) {
+    if (error) *error = validation;
+    return false;
+  }
+  config::AppConfig candidate = config_;
+  config::ScreenLayout* screen = candidate.FindScreen(screen_id);
+  if (!screen) {
+    if (error) *error = i18n::T(i18n::S::kCommonUnavailable);
+    return false;
+  }
+  screen->region = region;
+  const std::vector<window::MonitorInfo> monitors = window::EnumerateMonitors();
+  layout::Metrics metrics;
+  if (layout_service::MetricsForScreen(candidate, screen_id, monitors, &metrics)) {
+    for (config::Widget& widget : candidate.widgets) {
+      if (widget.placement != "placed" || widget.screen_id != screen_id) continue;
+      const layout::Placement placement{widget.grid_column, widget.grid_row,
+                                        layout::Span{widget.span_columns, widget.span_rows}};
+      // 区域缩小后越界组件进入未放置列表，但保留原行列，便于恢复区域后放回。
+      if (!layout::Inside(metrics, placement)) {
+        widget.placement = "unplaced";
+      }
+    }
+  } else {
+    for (config::Widget& widget : candidate.widgets) {
+      if (widget.screen_id == screen_id) widget.placement = "unplaced";
+    }
+  }
+  ++candidate.layout_revision;
+  layout_service::RefreshDerivedSizes(&candidate, monitors);
+  if (!CommitConfig(candidate, error)) return false;
+  ApplyConfigDiff(config_);
+  return true;
+}
+
+layout::Region App::DefaultScreenRegion(const std::string& screen_id) const {
+  const std::vector<window::MonitorInfo> monitors = window::EnumerateMonitors();
+  const window::MonitorInfo* monitor =
+      layout_service::MonitorForScreen(config_, screen_id, monitors);
+  layout::Region region;
+  if (monitor) layout_service::DefaultRegion(*monitor, &region);
+  return region;
+}
+
+std::vector<ScreenView> App::Screens() const {
+  const std::vector<window::MonitorInfo> monitors = window::EnumerateMonitors();
+  std::vector<ScreenView> views;
+  for (const config::ScreenLayout& screen : config_.screens) {
+    ScreenView view;
+    view.id = screen.id;
+    view.label = screen.id;
+    view.columns = screen.region.columns;
+    view.rows = screen.region.rows;
+    const window::MonitorInfo* monitor = window::ResolveMonitor(screen.monitor, monitors);
+    if (!monitor) monitor = window::ResolveMonitor(screen.id, monitors);
+    if (monitor) {
+      view.connected = true;
+      view.primary = monitor->primary;
+      view.dpi = static_cast<int>(monitor->dpi);
+      layout::Metrics metrics;
+      if (layout_service::MetricsForScreen(config_, screen.id, monitors, &metrics)) {
+        view.effective_columns = metrics.columns;
+        view.effective_rows = metrics.rows;
+        view.pitch_dip = metrics.pitch;
+      }
+      const int width_px = monitor->work.right - monitor->work.left;
+      const int height_px = monitor->work.bottom - monitor->work.top;
+      view.label = Utf16ToUtf8(monitor->device_name) + "  " + std::to_string(width_px) + "×" +
+                   std::to_string(height_px) +
+                   (monitor->primary ? "  主屏" : "");
+    } else {
+      view.label = screen.id + "  " + i18n::T(i18n::S::kCommonUnavailable);
+    }
+    views.push_back(std::move(view));
+  }
+  return views;
+}
+
+void App::RefreshAiViews() {
+  ai_view_ = ai::ChatView{};
+  if (!ai_service_) return;
+  const ai::Config& config = ai_service_->Config().config();
+  const ai::Conversation* selected = nullptr;
+  if (!ai_service_->state().conversation_id.empty()) {
+    selected = ai_service_->FindConversation(ai_service_->state().conversation_id);
+  }
+  if (!selected && !ai_service_->conversations().empty()) {
+    selected = &ai_service_->conversations().back();
+  }
+  if (selected) {
+    ai_view_.conversation_id = selected->id;
+    ai_view_.title = selected->title;
+    ai_view_.model = selected->model;
+    for (const ai::Connection& connection : config.connections) {
+      if (connection.id == selected->connection_id) {
+        ai_view_.connection_name = connection.name;
+        ai_view_.configured = true;
+        if (connection.auth && !ai_service_->Config().HasCredential(connection.id)) {
+          ai_view_.configured = false;
+        }
+        if (selected->model.empty() && connection.model.empty()) ai_view_.configured = false;
+        break;
+      }
+    }
+    const int total = static_cast<int>(selected->messages.size());
+    const int first = std::max(0, total - 40);
+    for (int i = first; i < total; ++i) {
+      ai_view_.messages.emplace_back(selected->messages[static_cast<size_t>(i)].role,
+                                     selected->messages[static_cast<size_t>(i)].content);
+    }
+    ai_view_.draft = selected->draft;
+    if (ai_service_->state().conversation_id == selected->id) {
+      ai_view_.status = ai_service_->state().status;
+      ai_view_.error = ai_service_->state().error;
+    }
+  } else if (!config.connections.empty()) {
+    ai_view_.configured = false;
+  }
+  // 翻译组件复用 AI 会话：仅在请求结束后把最终回答写回组件设置，避免流式过程
+  // 每 100ms 写一次配置文件；流式显示直接读取会话视图。
+  std::vector<config::Widget> updates;
+  for (const config::Widget& widget : config_.widgets) {
+    if (widget.type != config::WidgetType::kTranslate) continue;
+    const widget::Settings settings(widget);
+    const std::string conversation_id = settings.GetString("conversation", "", 64);
+    if (conversation_id.empty()) continue;
+    if (ai_service_->state().conversation_id == conversation_id &&
+        (ai_service_->state().status == ai::ChatStatus::kConnecting ||
+         ai_service_->state().status == ai::ChatStatus::kStreaming)) {
+      continue;
+    }
+    const ai::Conversation* conversation = ai_service_->FindConversation(conversation_id);
+    if (!conversation || conversation->messages.empty()) continue;
+    const ai::Message& last = conversation->messages.back();
+    if (last.role != "assistant" || last.content.empty()) continue;
+    if (settings.GetString("output", "", 4096) == last.content) continue;
+    config::Widget updated = widget;
+    json::Document document;
+    if (!json::Document::Parse(updated.settings_json.empty() ? "{}" : updated.settings_json,
+                               json::Limits{}, &document, nullptr) ||
+        !document.root() || !cJSON_IsObject(document.root())) {
+      continue;
+    }
+    cJSON_DeleteItemFromObjectCaseSensitive(document.root(), "output");
+    cJSON_AddStringToObject(document.root(), "output", last.content.c_str());
+    updated.settings_json = json::PrintUnformatted(document.root());
+    updates.push_back(std::move(updated));
+  }
+  for (const config::Widget& updated : updates) {
+    std::string apply_error;
+    if (!ApplyWidget(updated, &apply_error)) {
+      LogWarn("translate.output.save_failed", {{"error", apply_error}});
+    }
+  }
+  for (auto& entry : chat_windows_) {
+    if (entry.second) entry.second->Refresh();
+  }
+  RefreshScenes(true);
+}
+
+void App::OpenAiChat(const std::string& conversation_id) {
+  if (!ai_service_) return;
+  const ai::Config& config = ai_service_->Config().config();
+  if (config.connections.empty()) {
+    OpenManagerWindow(4);
+    return;
+  }
+  std::string id = conversation_id;
+  if (id.empty()) {
+    id = ai_service_->state().conversation_id;
+  }
+  if (id.empty() && !ai_service_->conversations().empty()) {
+    id = ai_service_->conversations().back().id;
+  }
+  if (id.empty()) {
+    std::string connection_id = config.default_connection;
+    if (connection_id.empty()) connection_id = config.connections.front().id;
+    id = ai_service_->NewConversation(connection_id);
+  }
+  auto found = chat_windows_.find(id);
+  if (found != chat_windows_.end() && found->second && found->second->valid()) {
+    found->second->Show(instance_, message_window_, ai_service_.get(), id, nullptr);
+    return;
+  }
+  auto window = std::make_unique<ChatWindow>();
+  std::string error;
+  if (!window->Show(instance_, message_window_, ai_service_.get(), id, &error)) {
+    MessageBoxW(message_window_, Utf8ToUtf16(error).c_str(), L"AI", MB_OK | MB_ICONWARNING);
+    return;
+  }
+  chat_windows_[id] = std::move(window);
+}
+
+bool App::HandleAiAction(window::WidgetWindow* window, const std::string& action,
+                         std::string* error) {
+  if (!window || !ai_service_) return false;
+  const config::Widget* current = config_.FindWidget(window->config().id);
+  if (!current) return false;
+  if (action == "ai.settings") {
+    OpenManagerWindow(4);
+    return true;
+  }
+  if (action == "ai.stop") {
+    ai_service_->Stop();
+    return true;
+  }
+  if (action == "ai.collapse") {
+    return CollapseAiWidget(current->id, error);
+  }
+  if (action == "ai.expand") {
+    return ExpandAiWidget(current->id, error);
+  }
+  if (action == "ai.click") {
+    const widget::Settings settings(*current);
+    const std::string click = settings.GetString("click", "window", 16);
+    if (click == "expand") {
+      if (!ExpandAiWidget(current->id, error)) return false;
+    }
+  }
+  if (action == "ai.open" || action == "ai.window" || action == "ai.click" ||
+      action == "ai.new" || action == "ai.send") {
+    const widget::Settings settings(*current);
+    std::string conversation_id = settings.GetString("conversation", "", 64);
+    const bool force_new = action == "ai.new";
+    if (force_new || conversation_id.empty() ||
+        !ai_service_->FindConversation(conversation_id)) {
+      const ai::Config& config = ai_service_->Config().config();
+      if (config.connections.empty()) {
+        OpenManagerWindow(4);
+        if (error) *error = i18n::T(i18n::S::kAiNotConfigured);
+        return false;
+      }
+      std::string connection_id = settings.GetString("connection", "", 64);
+      bool valid = false;
+      for (const ai::Connection& connection : config.connections) {
+        if (connection.id == connection_id) valid = true;
+      }
+      if (!valid) connection_id = config.default_connection;
+      if (connection_id.empty()) connection_id = config.connections.front().id;
+      conversation_id = ai_service_->NewConversation(connection_id);
+      config::Widget updated = *current;
+      json::Document document;
+      if (json::Document::Parse(updated.settings_json.empty() ? "{}" : updated.settings_json,
+                                json::Limits{}, &document, nullptr) &&
+          document.root() && cJSON_IsObject(document.root())) {
+        cJSON* root = document.root();
+        cJSON_DeleteItemFromObjectCaseSensitive(root, "conversation");
+        cJSON_AddStringToObject(root, "conversation", conversation_id.c_str());
+        updated.settings_json = json::PrintUnformatted(root);
+        std::string apply_error;
+        if (!ApplyWidget(updated, &apply_error)) {
+          if (error) *error = apply_error;
+          return false;
+        }
+      }
+    }
+    OpenAiChat(conversation_id);
+    return true;
+  }
+  return false;
+}
+
+bool App::ExpandAiWidget(const std::string& id, std::string* error) {
+  const config::Widget* current = config_.FindWidget(id);
+  if (!current) {
+    if (error) *error = i18n::F(i18n::S::kErrWidgetMissing, id);
+    return false;
+  }
+  if (current->type != config::WidgetType::kAiChat) {
+    if (error) *error = i18n::T(i18n::S::kCommonUnavailable);
+    return false;
+  }
+  if (current->placement == "placed" &&
+      (current->span_columns == 4 && current->span_rows == 2)) {
+    return true;
+  }
+  config::AppConfig candidate = config_;
+  std::vector<window::MonitorInfo> monitors = window::EnumerateMonitors();
+  layout::Metrics metrics;
+  if (!layout_service::MetricsForScreen(candidate, current->screen_id, monitors, &metrics)) {
+    if (error) *error = i18n::T(i18n::S::kLayoutNoSpace);
+    return false;
+  }
+  const layout::Placement target{current->grid_column, current->grid_row, layout::Span{4, 2}};
+  std::optional<layout::Placement> placement;
+  if (layout::CanPlace(metrics,
+                       layout_service::OccupantsFor(candidate, current->screen_id,
+                                                    current->region_id),
+                       id, target)) {
+    placement = target;
+  } else {
+    placement = layout::NearestFit(
+        metrics, layout_service::OccupantsFor(candidate, current->screen_id, current->region_id),
+        layout::Span{4, 2}, current->grid_column, current->grid_row, id);
+  }
+  if (!placement) {
+    if (error) *error = i18n::T(i18n::S::kAiNoSpace);
+    return false;
+  }
+  config::Widget* widget = nullptr;
+  for (auto& item : candidate.widgets) {
+    if (item.id == id) widget = &item;
+  }
+  if (!widget) return false;
+  widget->has_collapse_bookmark = current->placement == "placed";
+  if (widget->has_collapse_bookmark) {
+    widget->collapse_screen_id = current->screen_id;
+    widget->collapse_region_id = current->region_id;
+    widget->collapse_column = current->grid_column;
+    widget->collapse_row = current->grid_row;
+    widget->collapse_span_columns = current->span_columns;
+    widget->collapse_span_rows = current->span_rows;
+  }
+  if (!ApplyCandidatePlacement(&candidate, id, current->screen_id, current->region_id,
+                               *placement, error)) {
+    return false;
+  }
+  if (!CommitConfig(candidate, error)) return false;
+  ApplyConfigDiff(config_);
+  return true;
+}
+
+bool App::CollapseAiWidget(const std::string& id, std::string* error) {
+  const config::Widget* current = config_.FindWidget(id);
+  if (!current || !current->has_collapse_bookmark) {
+    if (error) *error = i18n::T(i18n::S::kCommonUnavailable);
+    return false;
+  }
+  const layout::Span span{std::max(1, current->collapse_span_columns),
+                          std::max(1, current->collapse_span_rows)};
+  if (!widget::Supports(config::WidgetType::kAiChat, span)) {
+    if (error) *error = i18n::T(i18n::S::kSizeNotSupported);
+    return false;
+  }
+  config::AppConfig candidate = config_;
+  const std::vector<window::MonitorInfo> monitors = window::EnumerateMonitors();
+  layout::Metrics metrics;
+  if (!layout_service::MetricsForScreen(candidate, current->collapse_screen_id, monitors,
+                                        &metrics)) {
+    if (error) *error = i18n::T(i18n::S::kAiNoSpace);
+    return false;
+  }
+  const auto placement = layout::NearestFit(
+      metrics,
+      layout_service::OccupantsFor(candidate, current->collapse_screen_id,
+                                   current->collapse_region_id),
+      span, current->collapse_column, current->collapse_row, id);
+  if (!placement) {
+    if (error) *error = i18n::T(i18n::S::kAiNoSpace);
+    return false;
+  }
+  if (!ApplyCandidatePlacement(&candidate, id, current->collapse_screen_id,
+                               current->collapse_region_id, *placement, error)) {
+    return false;
+  }
+  for (auto& item : candidate.widgets) {
+    if (item.id == id) item.has_collapse_bookmark = false;
+  }
+  if (!CommitConfig(candidate, error)) return false;
+  ApplyConfigDiff(config_);
+  return true;
+}
+
+bool App::SaveLayoutScheme(const std::string& name, std::string* error) {
+  if (name.empty() || name.size() > 64) {
+    if (error) *error = "方案名称必须为 1..64 字节";
+    return false;
+  }
+  for (char c : name) {
+    const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                    (c >= '0' && c <= '9') || c == '-' || c == '_' || c == ' ' ||
+                    static_cast<unsigned char>(c) >= 0x80;
+    if (!ok) {
+      if (error) *error = "方案名称只能包含字母、数字、空格、下划线和连字符";
+      return false;
+    }
+  }
+  if (name == "." || name == "..") {
+    if (error) *error = "非法方案名称";
+    return false;
+  }
+  const std::filesystem::path directory = options_.data_dir / L"schemes";
+  if (!path::EnsureDirectory(directory, error)) return false;
+  cJSON* root = cJSON_CreateObject();
+  if (!root) {
+    if (error) *error = "cannot allocate scheme";
+    return false;
+  }
+  cJSON_AddNumberToObject(root, "version", 1);
+  cJSON_AddStringToObject(root, "name", name.c_str());
+  cJSON_AddNumberToObject(root, "saved_ms", static_cast<double>(NowUnixMs()));
+  cJSON_AddNumberToObject(root, "layout_revision",
+                          static_cast<double>(config_.layout_revision));
+  cJSON* screens = cJSON_AddArrayToObject(root, "screens");
+  for (const auto& screen : config_.screens) {
+    cJSON* item = cJSON_CreateObject();
+    cJSON_AddStringToObject(item, "id", screen.id.c_str());
+    cJSON_AddNumberToObject(item, "origin_x", screen.region.origin_x);
+    cJSON_AddNumberToObject(item, "origin_y", screen.region.origin_y);
+    cJSON_AddNumberToObject(item, "pitch", screen.region.pitch);
+    cJSON_AddNumberToObject(item, "columns", screen.region.columns);
+    cJSON_AddNumberToObject(item, "rows", screen.region.rows);
+    cJSON_AddNumberToObject(item, "gap", screen.region.gap);
+    cJSON_AddItemToArray(screens, item);
+  }
+  cJSON* widgets = cJSON_AddArrayToObject(root, "widgets");
+  for (const auto& widget : config_.widgets) {
+    cJSON* item = cJSON_CreateObject();
+    cJSON_AddStringToObject(item, "id", widget.id.c_str());
+    cJSON_AddStringToObject(item, "type",
+                            widget.type == config::WidgetType::kUnknown
+                                ? widget.type_name.c_str()
+                                : config::WidgetTypeName(widget.type));
+    cJSON_AddStringToObject(item, "placement", widget.placement.c_str());
+    cJSON_AddStringToObject(item, "screen", widget.screen_id.c_str());
+    cJSON_AddStringToObject(item, "region", widget.region_id.c_str());
+    cJSON_AddNumberToObject(item, "column", widget.grid_column);
+    cJSON_AddNumberToObject(item, "row", widget.grid_row);
+    cJSON_AddNumberToObject(item, "columns", widget.span_columns);
+    cJSON_AddNumberToObject(item, "rows", widget.span_rows);
+    cJSON_AddItemToArray(widgets, item);
+  }
+  std::string text = json::PrintUnformatted(root);
+  cJSON_Delete(root);
+  const std::filesystem::path file = directory / (Utf8ToUtf16(name) + L".json");
+  return path::WriteFileAtomic(file, text, error);
+}
+
+std::vector<SchemeSummary> App::LayoutSchemes() const {
+  std::vector<SchemeSummary> schemes;
+  const std::filesystem::path directory = options_.data_dir / L"schemes";
+  std::error_code ec;
+  if (!std::filesystem::is_directory(directory, ec)) return schemes;
+  for (const auto& entry : std::filesystem::directory_iterator(directory, ec)) {
+    if (!entry.is_regular_file(ec) || entry.path().extension() != L".json") continue;
+    std::string text;
+    if (!path::ReadFileToString(entry.path(), 2 * 1024 * 1024, &text, nullptr)) continue;
+    json::Document document;
+    if (!json::Document::Parse(text, json::Limits{}, &document, nullptr)) continue;
+    const cJSON* root = document.root();
+    const cJSON* name = cJSON_GetObjectItemCaseSensitive(root, "name");
+    const cJSON* saved = cJSON_GetObjectItemCaseSensitive(root, "saved_ms");
+    const cJSON* widgets = cJSON_GetObjectItemCaseSensitive(root, "widgets");
+    if (!cJSON_IsString(name) || !name->valuestring) continue;
+    SchemeSummary summary;
+    summary.name = name->valuestring;
+    summary.saved_ms = cJSON_IsNumber(saved) ? static_cast<uint64_t>(saved->valuedouble) : 0;
+    summary.widget_count = cJSON_IsArray(widgets) ? cJSON_GetArraySize(widgets) : 0;
+    schemes.push_back(std::move(summary));
+  }
+  std::sort(schemes.begin(), schemes.end(),
+            [](const SchemeSummary& a, const SchemeSummary& b) { return a.name < b.name; });
+  return schemes;
+}
+
+bool App::ApplyLayoutScheme(const std::string& name, std::string* error) {
+  const std::filesystem::path file =
+      options_.data_dir / L"schemes" / (Utf8ToUtf16(name) + L".json");
+  std::string text;
+  if (!path::ReadFileToString(file, 2 * 1024 * 1024, &text, error)) return false;
+  json::Document document;
+  std::string parse_error;
+  if (!json::Document::Parse(text, json::Limits{}, &document, &parse_error)) {
+    if (error) *error = parse_error;
+    return false;
+  }
+  const cJSON* root = document.root();
+  const cJSON* widgets = cJSON_GetObjectItemCaseSensitive(root, "widgets");
+  if (!cJSON_IsArray(widgets)) {
+    if (error) *error = "方案缺少 widgets";
+    return false;
+  }
+  config::AppConfig candidate = config_;
+  std::vector<std::string> missing;
+  int applied = 0;
+  for (const cJSON* item = widgets->child; item; item = item->next) {
+    const cJSON* id = cJSON_GetObjectItemCaseSensitive(item, "id");
+    if (!cJSON_IsString(id) || !id->valuestring) continue;
+    bool found = false;
+    for (auto& widget : candidate.widgets) {
+      if (widget.id != id->valuestring) continue;
+      found = true;
+      const cJSON* placement = cJSON_GetObjectItemCaseSensitive(item, "placement");
+      if (!cJSON_IsString(placement) || !placement->valuestring) continue;
+      if (std::string(placement->valuestring) != "placed") {
+        widget.placement = "unplaced";
+        continue;
+      }
+      const cJSON* screen = cJSON_GetObjectItemCaseSensitive(item, "screen");
+      const cJSON* region = cJSON_GetObjectItemCaseSensitive(item, "region");
+      const cJSON* column = cJSON_GetObjectItemCaseSensitive(item, "column");
+      const cJSON* row = cJSON_GetObjectItemCaseSensitive(item, "row");
+      const cJSON* columns = cJSON_GetObjectItemCaseSensitive(item, "columns");
+      const cJSON* rows = cJSON_GetObjectItemCaseSensitive(item, "rows");
+      if (!cJSON_IsString(screen) || !cJSON_IsString(region) || !cJSON_IsNumber(column) ||
+          !cJSON_IsNumber(row) || !cJSON_IsNumber(columns) || !cJSON_IsNumber(rows)) {
+        continue;
+      }
+      widget.placement = "placed";
+      widget.screen_id = screen->valuestring;
+      widget.region_id = region->valuestring;
+      widget.grid_column = static_cast<int>(column->valuedouble);
+      widget.grid_row = static_cast<int>(row->valuedouble);
+      widget.span_columns = static_cast<int>(columns->valuedouble);
+      widget.span_rows = static_cast<int>(rows->valuedouble);
+      ++applied;
+    }
+    if (!found) missing.push_back(id->valuestring);
+  }
+  if (applied == 0) {
+    if (error) *error = "方案没有可应用的组件";
+    return false;
+  }
+  // 完整验证：跨度受支持、屏幕存在、占位不重叠；失败不提交。
+  const std::vector<window::MonitorInfo> monitors = window::EnumerateMonitors();
+  std::map<std::string, std::vector<layout::Occupant>> occupancy;
+  for (auto& widget : candidate.widgets) {
+    if (widget.placement != "placed") continue;
+    if (!widget::Supports(widget.type,
+                          layout::Span{widget.span_columns, widget.span_rows})) {
+      if (error) *error = "方案包含该组件不支持的尺寸: " + widget.id;
+      return false;
+    }
+    layout::Metrics metrics;
+    if (!layout_service::MetricsForScreen(candidate, widget.screen_id, monitors, &metrics)) {
+      if (error) *error = "方案引用的屏幕当前不可用: " + widget.screen_id;
+      return false;
+    }
+    const layout::Placement placement{widget.grid_column, widget.grid_row,
+                                      layout::Span{widget.span_columns, widget.span_rows}};
+    auto& items = occupancy[widget.screen_id + "/" + widget.region_id];
+    if (!layout::CanPlace(metrics, items, widget.id, placement)) {
+      if (error) *error = "方案布局重叠或越界: " + widget.id;
+      return false;
+    }
+    items.push_back(layout::Occupant{widget.id, placement, true});
+  }
+  if (!missing.empty()) {
+    if (error) {
+      *error = "方案引用的组件当前不存在: ";
+      for (size_t i = 0; i < missing.size() && i < 3; ++i) {
+        if (i) *error += ", ";
+        *error += missing[i];
+      }
+    }
+    return false;
+  }
+  ++candidate.layout_revision;
+  layout_service::RefreshDerivedSizes(&candidate, monitors);
+  if (!CommitConfig(candidate, error)) return false;
+  ApplyConfigDiff(config_);
+  return true;
+}
+
+bool App::DeleteLayoutScheme(const std::string& name, std::string* error) {
+  const std::filesystem::path file =
+      options_.data_dir / L"schemes" / (Utf8ToUtf16(name) + L".json");
+  if (!path::IsWithin(options_.data_dir / L"schemes", file)) {
+    if (error) *error = "非法方案路径";
+    return false;
+  }
+  std::error_code ec;
+  if (!std::filesystem::remove(file, ec)) {
+    if (error) *error = "无法删除方案";
+    return false;
+  }
+  return true;
+}
+
+bool App::ExportLayoutScheme(const std::string& name, const std::filesystem::path& path,
+                             std::string* error) {
+  const std::filesystem::path file =
+      options_.data_dir / L"schemes" / (Utf8ToUtf16(name) + L".json");
+  std::string text;
+  if (!path::ReadFileToString(file, 2 * 1024 * 1024, &text, error)) return false;
+  return path::WriteFileAtomic(path, text, error);
+}
+
+bool App::ImportLayoutScheme(const std::filesystem::path& path, std::string* error) {
+  std::string text;
+  if (!path::ReadFileToString(path, 2 * 1024 * 1024, &text, error)) return false;
+  json::Document document;
+  if (!json::Document::Parse(text, json::Limits{}, &document, error)) return false;
+  const cJSON* root = document.root();
+  const cJSON* name = cJSON_GetObjectItemCaseSensitive(root, "name");
+  const cJSON* widgets = cJSON_GetObjectItemCaseSensitive(root, "widgets");
+  if (!cJSON_IsString(name) || !name->valuestring || !cJSON_IsArray(widgets)) {
+    if (error) *error = "导入文件不是有效布局方案";
+    return false;
+  }
+  std::string base = name->valuestring;
+  if (base.empty() || base.size() > 48) base = "imported";
+  std::string unique = base;
+  const std::filesystem::path directory = options_.data_dir / L"schemes";
+  if (!path::EnsureDirectory(directory, error)) return false;
+  for (int i = 2; i < 100; ++i) {
+    if (!std::filesystem::exists(directory / (Utf8ToUtf16(unique) + L".json"))) break;
+    unique = base + "-" + std::to_string(i);
+  }
+  cJSON* copy = cJSON_Duplicate(root, 1);
+  if (!copy) {
+    if (error) *error = "cannot copy scheme";
+    return false;
+  }
+  cJSON_DeleteItemFromObjectCaseSensitive(copy, "name");
+  cJSON_AddStringToObject(copy, "name", unique.c_str());
+  const std::string output = json::PrintUnformatted(copy);
+  cJSON_Delete(copy);
+  return path::WriteFileAtomic(directory / (Utf8ToUtf16(unique) + L".json"), output, error);
+}
+
+bool App::DuplicateWidget(const std::string& id, std::string* error) {
+  const config::Widget* source = config_.FindWidget(id);
+  if (!source) {
+    if (error) *error = i18n::F(i18n::S::kErrWidgetMissing, id);
+    return false;
+  }
+  if (config_.widgets.size() >= 64) {
+    if (error) *error = i18n::T(i18n::S::kDeskMaxWidgets);
+    return false;
+  }
+  config::Widget copy = *source;
+  copy.id = NewWidgetId(copy.type);
+  const std::string base = source->display_name.empty()
+                               ? DefaultWidgetName(*source)
+                               : source->display_name;
+  copy.display_name = base + " " + i18n::T(i18n::S::kDeskDuplicateSuffix);
+  copy.placement = "unplaced";
+  copy.has_collapse_bookmark = false;
+  if (copy.type == config::WidgetType::kNote) {
+    const content::Note* note = content_.FindNote(source->note_id);
+    std::string note_id;
+    const content::Result result =
+        content_.CreateNote(note ? note->title : "", note ? note->body : "", &note_id);
+    if (!result.ok() && !result.save_failed()) {
+      if (error) *error = result.message;
+      return false;
+    }
+    copy.note_id = note_id;
+  }
+  config::AppConfig candidate = config_;
+  candidate.widgets.push_back(std::move(copy));
+  const std::string new_id = candidate.widgets.back().id;
+  layout::Placement placement;
+  std::string fit_error;
+  if (!layout_service::FirstFitFor(candidate, source->screen_id, source->region_id,
+                                   layout::Span{source->span_columns, source->span_rows},
+                                   new_id, &placement, &fit_error)) {
+    if (error) *error = fit_error;
+    return false;
+  }
+  if (!ApplyCandidatePlacement(&candidate, new_id, source->screen_id, source->region_id,
+                               placement, error)) {
+    return false;
+  }
   if (!CommitConfig(candidate, error)) return false;
   ApplyConfigDiff(config_);
   NotifyContentChanged();
@@ -1074,45 +2208,9 @@ bool App::RemoveWidget(const std::string& id, std::string* error) {
     if (error) *error = i18n::F(i18n::S::kErrWidgetMissing, id);
     return false;
   }
+  ++candidate.layout_revision;
   if (!CommitConfig(candidate, error)) return false;
   ApplyConfigDiff(config_);
-  return true;
-}
-
-bool App::DuplicateWidget(const std::string& id, std::string* error) {
-  const config::Widget* source = config_.FindWidget(id);
-  if (!source) {
-    if (error) *error = i18n::F(i18n::S::kErrWidgetMissing, id);
-    return false;
-  }
-  if (config_.widgets.size() >= 20) {
-    if (error) *error = i18n::T(i18n::S::kDeskMaxWidgets);
-    return false;
-  }
-  config::Widget copy = *source;
-  copy.id = NewWidgetId(copy.type);
-  const std::string base = source->display_name.empty()
-                               ? DefaultWidgetName(*source)
-                               : source->display_name;
-  copy.display_name = base + " " + i18n::T(i18n::S::kDeskDuplicateSuffix);
-  copy.offset_x += 24;
-  copy.offset_y += 24;
-  if (copy.type == config::WidgetType::kNote) {
-    const content::Note* note = content_.FindNote(source->note_id);
-    std::string note_id;
-    const content::Result result =
-        content_.CreateNote(note ? note->title : "", note ? note->body : "", &note_id);
-    if (!result.ok() && !result.save_failed()) {
-      if (error) *error = result.message;
-      return false;
-    }
-    copy.note_id = note_id;
-  }
-  config::AppConfig candidate = config_;
-  candidate.widgets.push_back(std::move(copy));
-  if (!CommitConfig(candidate, error)) return false;
-  ApplyConfigDiff(config_);
-  NotifyContentChanged();
   return true;
 }
 
@@ -1291,6 +2389,7 @@ bool App::SetAutostart(bool enabled, std::string* error) {
 
 void App::NotifyContentChanged() {
   RefreshScenes(false);
+  if (panel_service_) panel_service_->RefreshAll();
   if (management_) management_->OnContentChanged();
 }
 
@@ -1555,6 +2654,350 @@ void App::OpenEditorShell() {
     return;
   }
   LogInfo("editor.shell.open", {{"backend", editor_shell_->backend_name()}});
+}
+
+void App::ToggleTodoPanel(const std::string& widget_id) {
+  if (!panel_service_) return;
+  const config::Widget* widget = config_.FindWidget(widget_id);
+  window::WidgetWindow* window = FindWindowById(widget_id);
+  if (!widget || widget->type != config::WidgetType::kTodo || !window) return;
+  std::string list_id = widget->list_id;
+  if (!content_.FindList(list_id)) {
+    if (const content::TaskList* fallback = content_.DefaultList()) {
+      list_id = fallback->id;
+    } else {
+      std::string created;
+      const content::Result result =
+          content_.CreateList(i18n::T(i18n::S::kTodoDefaultList), &created);
+      if (!result.ok()) {
+        LogWarn("todo.panel.list_failed", {{"error", result.message}});
+        return;
+      }
+      list_id = created;
+      config::Widget copy = *widget;
+      copy.list_id = list_id;
+      std::string apply_error;
+      if (!ApplyWidget(copy, &apply_error)) {
+        LogWarn("todo.panel.bind_failed", {{"error", apply_error}});
+      }
+    }
+  }
+  ui::ThemePreference theme = ui::ThemePreference::kSystem;
+  ui::ParseThemePreference(settings_.ui_theme, &theme);
+  const RECT anchor = window->window_rect();
+  MONITORINFO monitor_info{};
+  monitor_info.cbSize = sizeof(monitor_info);
+  const HMONITOR monitor = MonitorFromWindow(window->hwnd(), MONITOR_DEFAULTTONEAREST);
+  if (!monitor || !GetMonitorInfoW(monitor, &monitor_info)) return;
+  runtime::PanelSpec spec;
+  spec.owner_id = widget_id;
+  spec.panel_key = "todo";
+  spec.owner_hwnd = window->hwnd();
+  spec.anchor = anchor;
+  spec.work_area = monitor_info.rcWork;
+  spec.dpi = GetDpiForWindow(window->hwnd());
+  spec.width_px = MulDiv(440, static_cast<int>(spec.dpi), 96);
+  spec.height_px = MulDiv(540, static_cast<int>(spec.dpi), 96);
+  const std::string captured_list = list_id;
+  const std::string accent = settings_.ui_accent;
+  auto factory = [this, captured_list, theme, accent] {
+    auto panel = std::make_unique<TodoPanel>(
+        &content_, captured_list, theme, accent, [this] { NotifyContentChanged(); });
+    todo_panel_ = panel.get();
+    return panel;
+  };
+  std::string error;
+  if (!panel_service_->Toggle(spec, factory, &error)) {
+    todo_panel_ = nullptr;
+    LogWarn("todo.panel.open_failed", {{"error", error}});
+  } else {
+    LogInfo("todo.panel.toggle", {{"widget", widget_id}, {"list", list_id}});
+  }
+}
+
+void App::RequestWeatherFor(const config::Widget& widget, bool force) {
+  if (!weather_provider_ || widget.type != config::WidgetType::kWeather) return;
+  data::WeatherRequest request;
+  request.latitude = widget.weather_latitude;
+  request.longitude = widget.weather_longitude;
+  request.location = widget.weather_location;
+  request.unit = widget.weather_unit;
+  request.refresh_minutes = widget.weather_refresh_minutes;
+  request.force = force;
+  weather_provider_->Request(request);
+}
+
+void App::ToggleWeatherPanel(const std::string& widget_id) {
+  if (!panel_service_ || !weather_provider_) return;
+  const config::Widget* widget = config_.FindWidget(widget_id);
+  window::WidgetWindow* window = FindWindowById(widget_id);
+  if (!widget || widget->type != config::WidgetType::kWeather || !window) return;
+  ui::ThemePreference theme = ui::ThemePreference::kSystem;
+  ui::ParseThemePreference(settings_.ui_theme, &theme);
+  MONITORINFO monitor_info{};
+  monitor_info.cbSize = sizeof(monitor_info);
+  const HMONITOR monitor = MonitorFromWindow(window->hwnd(), MONITOR_DEFAULTTONEAREST);
+  if (!monitor || !GetMonitorInfoW(monitor, &monitor_info)) return;
+  runtime::PanelSpec spec;
+  spec.owner_id = widget_id;
+  spec.panel_key = "weather";
+  spec.owner_hwnd = window->hwnd();
+  spec.anchor = window->window_rect();
+  spec.work_area = monitor_info.rcWork;
+  spec.dpi = GetDpiForWindow(window->hwnd());
+  spec.width_px = MulDiv(460, static_cast<int>(spec.dpi), 96);
+  spec.height_px = MulDiv(560, static_cast<int>(spec.dpi), 96);
+  data::WeatherRequest request;
+  request.latitude = widget->weather_latitude;
+  request.longitude = widget->weather_longitude;
+  request.location = widget->weather_location;
+  request.unit = widget->weather_unit;
+  request.refresh_minutes = widget->weather_refresh_minutes;
+  const std::string accent = settings_.ui_accent;
+  auto factory = [this, request, theme, accent, widget_id] {
+    auto panel = std::make_unique<WeatherPanel>(
+        weather_provider_.get(), request, theme, accent,
+        [this, widget_id](const data::WeatherRequest& updated) {
+          const config::Widget* current = config_.FindWidget(widget_id);
+          if (!current) return;
+          config::Widget copy = *current;
+          copy.weather_latitude = updated.latitude;
+          copy.weather_longitude = updated.longitude;
+          copy.weather_location = updated.location;
+          copy.weather_unit = updated.unit;
+          copy.weather_refresh_minutes = updated.refresh_minutes;
+          std::string error;
+          if (!ApplyWidget(copy, &error)) {
+            LogWarn("weather.panel.save_failed", {{"error", error}});
+          }
+        });
+    weather_panel_ = panel.get();
+    return panel;
+  };
+  std::string error;
+  if (!panel_service_->Toggle(spec, factory, &error)) {
+    weather_panel_ = nullptr;
+    LogWarn("weather.panel.open_failed", {{"error", error}});
+  } else {
+    RequestWeatherFor(*widget, false);
+    LogInfo("weather.panel.toggle", {{"widget", widget_id}});
+  }
+}
+
+void App::RepositionPanelsForWidget(const std::string& widget_id, const RECT& rect) {
+  if (panel_service_) panel_service_->RepositionOwner(widget_id, rect);
+}
+
+bool App::RunWeatherAcceptance(const std::filesystem::path& directory,
+                               std::string* error) {
+  std::error_code ec;
+  std::filesystem::create_directories(directory, ec);
+  const config::Widget* weather = nullptr;
+  for (const auto& widget : config_.widgets) {
+    if (widget.type == config::WidgetType::kWeather) {
+      weather = &widget;
+      break;
+    }
+  }
+  if (!weather) {
+    if (!AddWidget(config::WidgetType::kWeather, error)) return false;
+    for (const auto& widget : config_.widgets) {
+      if (widget.type == config::WidgetType::kWeather) weather = &widget;
+    }
+  }
+  if (!weather || !weather_provider_) {
+    if (error) *error = "weather provider is unavailable";
+    return false;
+  }
+  const std::string key = data::WeatherProvider::MakeKey(
+      weather->weather_latitude, weather->weather_longitude, weather->weather_unit);
+  RequestWeatherFor(*weather, true);
+  std::shared_ptr<const data::WeatherSnapshot> snapshot;
+  for (int i = 0; i < 300; ++i) {
+    snapshot = weather_provider_->Get(key);
+    if (snapshot && (snapshot->status == data::WeatherStatus::kReady ||
+                     snapshot->status == data::WeatherStatus::kError ||
+                     snapshot->status == data::WeatherStatus::kStale)) {
+      break;
+    }
+    Sleep(50);
+  }
+  if (!snapshot || snapshot->status == data::WeatherStatus::kError) {
+    const std::string failure =
+        snapshot ? snapshot->error : std::string("weather request timed out");
+    const std::string json = "{\"ok\":false,\"status\":\"BLOCKED\",\"error\":\"" +
+                             JsonEscape(failure) + "\"}";
+    path::WriteFileAtomic(directory / L"weather-acceptance.json", json, nullptr);
+    if (error) *error = failure;
+    return false;
+  }
+  if (!std::isfinite(snapshot->temperature) || snapshot->temperature < -100.0 ||
+      snapshot->temperature > 100.0 || snapshot->hourly.empty() ||
+      snapshot->daily.empty()) {
+    if (error) *error = "weather snapshot failed validation";
+    return false;
+  }
+  if (window::WidgetWindow* window = FindWindowById(weather->id)) {
+    window->RenderNow();
+    std::vector<uint8_t> pixels;
+    UINT width = 0;
+    UINT height = 0;
+    std::string capture_error;
+    if (window->CaptureSceneBgra(&pixels, &width, &height, &capture_error)) {
+      gfx::EncodeBgraPng(pixels, width, height,
+                         (directory / L"weather-card.png").wstring(), &capture_error);
+    }
+  }
+  const std::string result =
+      "{\"ok\":true,\"status\":\"VERIFIED\",\"location\":\"" +
+      JsonEscape(snapshot->location) + "\",\"temperature\":" +
+      FormatDouble(snapshot->temperature, 2) + ",\"code\":" +
+      std::to_string(snapshot->code) + ",\"hourly\":" +
+      std::to_string(snapshot->hourly.size()) + ",\"daily\":" +
+      std::to_string(snapshot->daily.size()) + ",\"timezone\":\"" +
+      JsonEscape(snapshot->timezone) + "\",\"stale\":" +
+      (snapshot->status == data::WeatherStatus::kStale ? "true" : "false") + "}";
+  if (!path::WriteFileAtomic(directory / L"weather-acceptance.json", result, error)) {
+    return false;
+  }
+  LogInfo("weather.acceptance",
+          {{"location", snapshot->location},
+           {"temperature", FormatDouble(snapshot->temperature, 1)},
+           {"hourly", std::to_string(snapshot->hourly.size())},
+           {"daily", std::to_string(snapshot->daily.size())}});
+  return true;
+}
+
+bool App::RunTodoPanelAcceptance(const std::filesystem::path& directory,
+                                 std::string* error) {
+  std::error_code ec;
+  std::filesystem::create_directories(directory, ec);
+  const config::Widget* todo = nullptr;
+  for (const auto& widget : config_.widgets) {
+    if (widget.type == config::WidgetType::kTodo) {
+      todo = &widget;
+      break;
+    }
+  }
+  if (!todo) {
+    if (!AddWidget(config::WidgetType::kTodo, error)) return false;
+    for (const auto& widget : config_.widgets) {
+      if (widget.type == config::WidgetType::kTodo) todo = &widget;
+    }
+  }
+  if (!todo) {
+    if (error) *error = "no todo widget available";
+    return false;
+  }
+  const std::string widget_id = todo->id;
+  std::string list_id = todo->list_id;
+  if (!content_.FindList(list_id)) {
+    if (const content::TaskList* fallback = content_.DefaultList()) {
+      list_id = fallback->id;
+    } else {
+      const content::Result created =
+          content_.CreateList(i18n::T(i18n::S::kTodoDefaultList), &list_id);
+      if (!created.ok()) {
+        if (error) *error = created.message;
+        return false;
+      }
+    }
+  }
+  std::string task_id;
+  const std::string title =
+      "panel-acceptance-" + std::to_string(static_cast<long long>(NowUnixMs()));
+  const content::Result created = content_.CreateTask(list_id, title, "", &task_id);
+  if (!created.ok()) {
+    if (error) *error = created.message;
+    return false;
+  }
+  NotifyContentChanged();
+  ToggleTodoPanel(widget_id);
+  if (!todo_panel_ || !todo_panel_->hwnd() || !IsWindow(todo_panel_->hwnd())) {
+    if (error) *error = "todo detail panel did not open";
+    return false;
+  }
+  const HWND first_panel = todo_panel_->hwnd();
+  const UINT dpi = GetDpiForWindow(first_panel);
+  ui::RectF row;
+  bool found = false;
+  for (int attempt = 0; attempt < 50 && !found; ++attempt) {
+    UpdateWindow(first_panel);
+    found = todo_panel_->TaskHitForTesting(task_id, &row);
+    if (!found) Sleep(10);
+  }
+  if (!found) {
+    if (error) *error = "todo task row is not visible in the panel";
+    return false;
+  }
+  std::string capture_error;
+  CaptureGdiWindowPng(first_panel, directory / L"todo-panel.png", &capture_error);
+  const LPARAM click_point = MAKELPARAM(
+      static_cast<WORD>(std::lround(row.Center().x * dpi / 96.0)),
+      static_cast<WORD>(std::lround(row.Center().y * dpi / 96.0)));
+  SendMessageW(first_panel, WM_LBUTTONDOWN, MK_LBUTTON, click_point);
+  SendMessageW(first_panel, WM_LBUTTONUP, 0, click_point);
+  const content::Task* toggled = content_.FindTask(task_id);
+  if (!toggled || !toggled->done) {
+    if (error) *error = "panel click did not toggle the task";
+    return false;
+  }
+  if (content_.saved_revision() != content_.revision()) {
+    if (error) *error = "content was not atomically saved after the panel click";
+    return false;
+  }
+  SendMessageW(first_panel, WM_CLOSE, 0, 0);
+  Sleep(300);
+  ToggleTodoPanel(widget_id);
+  if (!todo_panel_ || !todo_panel_->hwnd() || !IsWindow(todo_panel_->hwnd())) {
+    if (error) *error = "todo panel did not reopen";
+    return false;
+  }
+  const HWND second_panel = todo_panel_->hwnd();
+  const content::Task* reopened = content_.FindTask(task_id);
+  if (!reopened || !reopened->done) {
+    if (error) *error = "task state was not preserved after reopening the panel";
+    return false;
+  }
+  // Esc 走统一关闭路径。
+  SendMessageW(second_panel, WM_KEYDOWN, VK_ESCAPE, 0);
+  const bool esc_closed = !IsWindow(second_panel);
+  Sleep(300);
+  ToggleTodoPanel(widget_id);
+  if (!todo_panel_ || !todo_panel_->hwnd()) {
+    if (error) *error = "todo panel did not open for the deactivation check";
+    return false;
+  }
+  const HWND third_panel = todo_panel_->hwnd();
+  SendMessageW(third_panel, WM_ACTIVATE, MAKEWPARAM(WA_INACTIVE, 0), 0);
+  for (int i = 0; i < 20 && IsWindow(third_panel); ++i) {
+    MSG message{};
+    while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+      TranslateMessage(&message);
+      DispatchMessageW(&message);
+    }
+    Sleep(10);
+  }
+  const bool outside_closed = !IsWindow(third_panel);
+  const std::string result =
+      "{\"ok\":true,\"widget\":\"" + JsonEscape(widget_id) + "\",\"task\":\"" +
+      JsonEscape(task_id) + "\",\"done\":true,\"esc_closed\":" +
+      (esc_closed ? "true" : "false") + ",\"outside_closed\":" +
+      (outside_closed ? "true" : "false") + ",\"saved_revision\":" +
+      std::to_string(content_.saved_revision()) + "}";
+  if (!path::WriteFileAtomic(directory / L"todo-panel-acceptance.json", result, error)) {
+    return false;
+  }
+  LogInfo("todo.panel.acceptance",
+          {{"widget", widget_id},
+           {"task", task_id},
+           {"esc_closed", esc_closed ? "true" : "false"},
+           {"outside_closed", outside_closed ? "true" : "false"}});
+  if (!esc_closed || !outside_closed) {
+    if (error) *error = "panel close paths did not close the window";
+    return false;
+  }
+  return true;
 }
 
 bool App::DeployTemplate(const editor::Document& document, std::string* error) {
@@ -2044,6 +3487,48 @@ scene::Scene App::BuildSceneForWidget(const std::string& id) {
   context.content = &content_;
   context.settings = &settings_;
   context.now_unix_ms = NowUnixMs();
+  context.ai_view = &ai_view_;
+  context.image_cache = image_cache_.get();
+  std::shared_ptr<const system::AudioSnapshot> audio_snapshot;
+  std::shared_ptr<const system::BrightnessSnapshot> brightness_snapshot;
+  std::shared_ptr<const system::MediaSnapshot> media_snapshot;
+  std::shared_ptr<const system::ClipboardSnapshot> clipboard_snapshot;
+  std::shared_ptr<const system::FolderSnapshot> folder_snapshot;
+  const widget::Settings settings(*widget);
+  if (widget->type == config::WidgetType::kControlCenter ||
+      widget->type == config::WidgetType::kToggle) {
+    if (audio_service_) audio_snapshot = audio_service_->Snapshot();
+  }
+  if (widget->type == config::WidgetType::kControlCenter ||
+      (widget->type == config::WidgetType::kToggle &&
+       settings.GetString("kind", "", 24) == "brightness")) {
+    if (brightness_service_) brightness_snapshot = brightness_service_->Snapshot();
+  }
+  if (widget->type == config::WidgetType::kMedia ||
+      widget->type == config::WidgetType::kControlCenter) {
+    if (media_service_) media_snapshot = media_service_->Snapshot();
+  }
+  if (widget->type == config::WidgetType::kClipboard && clipboard_service_) {
+    clipboard_snapshot = clipboard_service_->Snapshot();
+  }
+  if (widget->type == config::WidgetType::kFolder && folder_service_) {
+    folder_snapshot =
+        folder_service_->Snapshot(settings.GetString("path", "", 1024));
+  } else if (widget->type == config::WidgetType::kSlideshow && folder_service_) {
+    folder_snapshot =
+        folder_service_->Snapshot(settings.GetString("directory", "", 1024));
+  }
+  context.audio_snapshot = audio_snapshot.get();
+  context.brightness_snapshot = brightness_snapshot.get();
+  context.media_snapshot = media_snapshot.get();
+  context.clipboard_snapshot = clipboard_snapshot.get();
+  context.folder_snapshot = folder_snapshot.get();
+  std::shared_ptr<const data::WeatherSnapshot> weather_snapshot;
+  if (widget->type == config::WidgetType::kWeather && weather_provider_) {
+    weather_snapshot = weather_provider_->Get(data::WeatherProvider::MakeKey(
+        widget->weather_latitude, widget->weather_longitude, widget->weather_unit));
+    context.weather = weather_snapshot.get();
+  }
   if (widget->type == config::WidgetType::kCalendar) {
     context.calendar = CalendarViewFor(id);
   }
@@ -2079,16 +3564,22 @@ bool App::CreateWindows() {
 }
 
 bool App::CreateWindowForWidget(const config::Widget& widget) {
-  const std::vector<window::MonitorInfo> monitors = window::EnumerateMonitors();
-  const window::MonitorInfo* monitor = window::ResolveMonitor(widget.monitor, monitors);
-  if (!monitor) {
-    monitor = window::ResolveMonitor("primary", monitors);
-    LogWarn("window.monitor.fallback",
-            {{"widget", widget.id}, {"requested", widget.monitor}});
+  if (widget.type == config::WidgetType::kUnknown || widget.placement != "placed") {
+    LogInfo("window.skipped", {{"widget", widget.id},
+                               {"type", widget.type_name},
+                               {"placement", widget.placement}});
+    return false;
   }
-  if (!monitor) return false;
-  RECT rect = window::PlaceWidget(widget, *monitor);
-  ApplyRuntimePlacement(widget, &rect, *monitor);
+  const std::vector<window::MonitorInfo> monitors = window::EnumerateMonitors();
+  RECT rect{};
+  if (!layout_service::WidgetWindowRect(config_, widget, monitors, &rect)) {
+    LogWarn("window.grid.missing", {{"widget", widget.id},
+                                    {"screen", widget.screen_id}});
+    return false;
+  }
+  const window::MonitorInfo* monitor =
+      layout_service::MonitorForScreen(config_, widget.screen_id, monitors);
+  const UINT dpi = monitor ? monitor->dpi : 96;
   auto window = std::make_unique<window::WidgetWindow>();
   window::WindowCallbacks callbacks;
   callbacks.on_moved = [this](window::WidgetWindow* w, const RECT& r) {
@@ -2120,8 +3611,15 @@ bool App::CreateWindowForWidget(const config::Widget& widget) {
   callbacks.on_hit_test = [this](window::WidgetWindow* w, double x, double y) {
     return OnWidgetHit(w, x, y);
   };
+  callbacks.on_drag_preview = [this](window::WidgetWindow* w, const RECT& proposed,
+                                     bool* valid) {
+    return OnWidgetDragPreview(w, proposed, valid);
+  };
+  callbacks.on_nudge = [this](window::WidgetWindow* w, int dx, int dy) {
+    OnWidgetNudge(w, dx, dy);
+  };
   std::string error;
-  if (!window->Create(&render_device_, widget, config_.theme, rect, monitor->dpi, callbacks,
+  if (!window->Create(&render_device_, widget, config_.theme, rect, dpi, callbacks,
                       &error)) {
     LogError("window.create_failed", {{"widget", widget.id}, {"error", error}});
     return false;
@@ -2165,6 +3663,8 @@ bool App::CreateWindowForWidget(const config::Widget& widget) {
   if (edit_mode_) window->SetEditMode(true);
   if (!widget.enabled) window->SetVisible(false);
   windows_.push_back(std::move(window));
+  SyncDataSubscription(widget.id);
+  if (widget.type == config::WidgetType::kWeather) RequestWeatherFor(widget, false);
   LogInfo("window.created", {{"widget", widget.id}, {"type", widget.type_name}});
   return true;
 }
@@ -2177,6 +3677,8 @@ void App::DestroyWindowById(const std::string& id) {
       supervisor_->DestroyInstance(id);
     }
     if (desktop_layer_.bound(window->hwnd())) desktop_layer_.Unbind(window->hwnd());
+    if (data_service_) data_service_->Release(id);
+    if (panel_service_) panel_service_->CloseOwner(id);
     window->Destroy();
     windows_.erase(it);
     return;
@@ -2197,12 +3699,10 @@ void App::DestroyWindows() {
 
 void App::ApplyRuntimePlacement(const config::Widget& widget, RECT* rect,
                                 const window::MonitorInfo& monitor) const {
-  if (!rect || options_.ignore_runtime_state) return;
-  const config::RuntimePosition* position = runtime_state_.Find(widget.id);
-  if (!position || !position->present) return;
-  RECT restored = window::DipToPhysicalRect(position->x, position->y, widget.width,
-                                            widget.height, monitor);
-  *rect = window::ClampRectToWorkArea(restored, monitor.work);
+  (void)rect;
+  (void)monitor;
+  // 网格是权威位置；旧 runtime-state.json 不再覆盖配置位置。
+  (void)widget;
 }
 
 void App::ReloadConfiguration() {
@@ -2227,6 +3727,22 @@ void App::ReloadConfiguration() {
   config_ = std::move(candidate);
   config_valid_ = true;
   last_config_error_.clear();
+  {
+    const std::vector<window::MonitorInfo> monitors = window::EnumerateMonitors();
+    layout_service::EnsureScreens(&config_, monitors);
+    const bool legacy = config_.needs_layout_migration || config_.schema_version == 1;
+    std::string layout_error;
+    if (!layout_service::MigrateLayout(&config_, monitors, &layout_error)) {
+      LogError("layout.migration.failed", {{"error", layout_error}});
+      last_config_error_ = layout_error;
+    } else if (legacy) {
+      std::string save_error;
+      if (!SaveConfigWithBackup(config_, &save_error)) {
+        LogError("layout.migration.save_failed", {{"error", save_error}});
+        last_config_error_ = save_error;
+      }
+    }
+  }
   if (supervisor_) {
     std::string catalog_error;
     if (!supervisor_->ReloadCatalog(&catalog_error)) {
@@ -2254,6 +3770,8 @@ void App::RebuildGpu(const char* reason) {
   render_device_.SetAssetRoot(config_.config_dir);
   wallpaper_.OnDeviceChanged();
   CreateWindows();
+  // 设备代次变化后纹理必须重建；重新启动短周期准备，避免等待 5 秒轮询。
+  SetTimer(message_window_, kTimerWallpaper, 200, nullptr);
   if (management_) management_->Invalidate();
   device_rebuild_pending_ = false;
   LogInfo("gfx.rebuild.done",
@@ -2359,17 +3877,186 @@ void App::OnTrayCommand(int command) {
 
 void App::OnWidgetMoved(window::WidgetWindow* window, const RECT& rect) {
   if (!window) return;
-  SavePosition(window, rect, true);
-  LogInfo("window.moved",
-          {{"widget", window->config().id},
-           {"left", std::to_string(rect.left)},
-           {"top", std::to_string(rect.top)}});
+  std::string error;
+  if (!CommitPlacementFromRect(window, rect, &error)) {
+    LogWarn("window.move.rejected", {{"widget", window->config().id}, {"error", error}});
+    // 提交失败：窗口吸附回配置位置，保持可见状态不漂移。
+    const config::Widget* widget = config_.FindWidget(window->config().id);
+    const std::vector<window::MonitorInfo> monitors = window::EnumerateMonitors();
+    RECT target{};
+    if (widget && layout_service::WidgetWindowRect(config_, *widget, monitors, &target)) {
+      const window::MonitorInfo* owner =
+          layout_service::MonitorForScreen(config_, widget->screen_id, monitors);
+      window->SetRect(target, owner ? owner->dpi : 96, true);
+    }
+    return;
+  }
+  const config::Widget* widget = config_.FindWidget(window->config().id);
+  if (widget) RepositionPanelsForWidget(widget->id, window->window_rect());
+  LogInfo("window.moved", {{"widget", window->config().id},
+                           {"screen", widget ? widget->screen_id : ""},
+                           {"column", widget ? std::to_string(widget->grid_column) : ""},
+                           {"row", widget ? std::to_string(widget->grid_row) : ""}});
+}
+
+RECT App::OnWidgetDragPreview(window::WidgetWindow* window, const RECT& proposed, bool* valid) {
+  if (valid) *valid = false;
+  if (!window || !valid) return proposed;
+  const config::Widget* widget = config_.FindWidget(window->config().id);
+  if (!widget) return proposed;
+  const std::vector<window::MonitorInfo> monitors = window::EnumerateMonitors();
+  const window::MonitorInfo* monitor = window::MonitorForRect(proposed, monitors);
+  if (!monitor) monitor = window::ResolveMonitor("primary", monitors);
+  if (!monitor) return proposed;
+  const std::string screen_id = layout_service::ScreenIdFor(*monitor);
+  layout::Metrics metrics;
+  if (!layout_service::MetricsForScreen(config_, screen_id, monitors, &metrics)) {
+    return proposed;
+  }
+  const double scale = std::max(0.5, static_cast<double>(monitor->dpi) / 96.0);
+  const double left_dip = (proposed.left - monitor->work.left) / scale;
+  const double top_dip = (proposed.top - monitor->work.top) / scale;
+  const layout::Span span{std::max(1, widget->span_columns), std::max(1, widget->span_rows)};
+  const layout::Placement placement =
+      layout::SnapOrigin(metrics, left_dip, top_dip, span);
+  const layout::RectD cell = layout::CellRect(metrics, placement);
+  if (cell.width <= 0.0 || cell.height <= 0.0) return proposed;
+  const RECT snapped =
+      window::DipToPhysicalRect(cell.x, cell.y, cell.width, cell.height, *monitor);
+  // 预览不提交；只报告该格是否可放。松开时再复核配置 revision 与占位。
+  *valid = layout::CanPlace(
+      metrics, layout_service::OccupantsFor(config_, screen_id, "main"), widget->id,
+      placement);
+  return snapped;
+}
+
+void App::OnWidgetNudge(window::WidgetWindow* window, int dx, int dy) {
+  if (!window) return;
+  const config::Widget* widget = config_.FindWidget(window->config().id);
+  if (!widget || widget->placement != "placed") return;
+  const layout::Span span{std::max(1, widget->span_columns),
+                          std::max(1, widget->span_rows)};
+  const layout::Placement target{widget->grid_column + dx, widget->grid_row + dy, span};
+  std::string error;
+  if (!SetWidgetPlacement(widget->id, widget->screen_id, widget->region_id, target, &error)) {
+    LogDebug("window.nudge.rejected", {{"widget", widget->id}, {"error", error}});
+  }
+}
+
+bool App::CommitPlacementFromRect(window::WidgetWindow* window, const RECT& rect,
+                                  std::string* error) {
+  if (!window) return false;
+  const config::Widget* widget = config_.FindWidget(window->config().id);
+  if (!widget) {
+    if (error) *error = i18n::F(i18n::S::kErrWidgetMissing, window->config().id);
+    return false;
+  }
+  const std::vector<window::MonitorInfo> monitors = window::EnumerateMonitors();
+  const window::MonitorInfo* monitor = window::MonitorForRect(rect, monitors);
+  if (!monitor) monitor = window::ResolveMonitor("primary", monitors);
+  if (!monitor) {
+    if (error) *error = i18n::T(i18n::S::kLayoutNoSpace);
+    return false;
+  }
+  const std::string screen_id = layout_service::ScreenIdFor(*monitor);
+  config::AppConfig candidate = config_;
+  // 目标显示器可能是刚接入的：先补齐屏幕区域，再计算有效网格。
+  layout_service::EnsureScreens(&candidate, monitors);
+  layout::Metrics metrics;
+  if (!layout_service::MetricsForScreen(candidate, screen_id, monitors, &metrics)) {
+    if (error) *error = i18n::T(i18n::S::kLayoutNoSpace);
+    return false;
+  }
+  const double scale = std::max(0.5, static_cast<double>(monitor->dpi) / 96.0);
+  const double left_dip = (rect.left - monitor->work.left) / scale;
+  const double top_dip = (rect.top - monitor->work.top) / scale;
+  const layout::Span span{std::max(1, widget->span_columns), std::max(1, widget->span_rows)};
+  const layout::Placement placement =
+      layout::SnapOrigin(metrics, left_dip, top_dip, span);
+  if (!layout::CanPlace(metrics,
+                        layout_service::OccupantsFor(candidate, screen_id, "main"),
+                        widget->id, placement)) {
+    if (error) *error = i18n::T(i18n::S::kLayoutNoSpace);
+    return false;
+  }
+  if (!ApplyCandidatePlacement(&candidate, widget->id, screen_id, "main", placement, error)) {
+    return false;
+  }
+  if (!CommitConfig(candidate, error)) return false;
+  ApplyConfigDiff(config_);
+  return true;
+}
+
+bool App::RefreshGridSizes() {
+  const std::vector<window::MonitorInfo> monitors = window::EnumerateMonitors();
+  layout_service::EnsureScreens(&config_, monitors);
+  layout_service::RefreshDerivedSizes(&config_, monitors);
+  return true;
 }
 
 bool App::OnWidgetHit(window::WidgetWindow* window, double x, double y) {
   if (!window || edit_mode_) return false;
   const config::Widget* widget = config_.FindWidget(window->config().id);
   if (!widget) return false;
+  if (widget::Handles(widget->type)) {
+    widget::UiContext ui;
+    ui.widget = widget;
+    ui.theme = &config_.theme;
+    ui.data = data_snapshot_.get();
+    ui.content = &content_;
+    ui.settings = &settings_;
+    ui.now_ms = NowUnixMs();
+    ui.width = widget->width;
+    ui.height = widget->height;
+    ui.columns = std::max(1, widget->span_columns);
+    ui.rows = std::max(1, widget->span_rows);
+    const std::string wallpaper_status = wallpaper_.status_code();
+    ui.wallpaper_backdrop = wallpaper_status != "disabled" &&
+                            wallpaper_status != "no_wallpaper";
+    ui.ai_snapshot = &ai_view_;
+    ui.image_cache = image_cache_.get();
+    std::shared_ptr<const system::AudioSnapshot> audio_snapshot;
+    std::shared_ptr<const system::BrightnessSnapshot> brightness_snapshot;
+    std::shared_ptr<const system::MediaSnapshot> media_snapshot;
+    std::shared_ptr<const system::ClipboardSnapshot> clipboard_snapshot;
+    std::shared_ptr<const system::FolderSnapshot> folder_snapshot;
+    const widget::Settings settings(*widget);
+    if (widget->type == config::WidgetType::kControlCenter ||
+        widget->type == config::WidgetType::kToggle) {
+      if (audio_service_) audio_snapshot = audio_service_->Snapshot();
+    }
+    if (widget->type == config::WidgetType::kControlCenter ||
+        (widget->type == config::WidgetType::kToggle &&
+         settings.GetString("kind", "", 24) == "brightness")) {
+      if (brightness_service_) brightness_snapshot = brightness_service_->Snapshot();
+    }
+    if (widget->type == config::WidgetType::kMedia ||
+        widget->type == config::WidgetType::kControlCenter) {
+      if (media_service_) media_snapshot = media_service_->Snapshot();
+    }
+    if (widget->type == config::WidgetType::kClipboard && clipboard_service_) {
+      clipboard_snapshot = clipboard_service_->Snapshot();
+    }
+    if (widget->type == config::WidgetType::kFolder && folder_service_) {
+      folder_snapshot = folder_service_->Snapshot(settings.GetString("path", "", 1024));
+    } else if (widget->type == config::WidgetType::kSlideshow && folder_service_) {
+      folder_snapshot =
+          folder_service_->Snapshot(settings.GetString("directory", "", 1024));
+    }
+    ui.audio_snapshot = audio_snapshot.get();
+    ui.brightness_snapshot = brightness_snapshot.get();
+    ui.media_snapshot = media_snapshot.get();
+    ui.clipboard_snapshot = clipboard_snapshot.get();
+    ui.folder_snapshot = folder_snapshot.get();
+    const widget::BuildResult built = widget::Build(ui);
+    for (auto it = built.hits.rbegin(); it != built.hits.rend(); ++it) {
+      if (x >= it->x && x < it->x + it->width && y >= it->y && y < it->y + it->height) {
+        HandleWidgetAction(window, it->action);
+        return true;
+      }
+    }
+    return false;
+  }
   CalendarView view;
   if (widget->type == config::WidgetType::kCalendar) view = CalendarViewFor(widget->id);
   std::string action;
@@ -2387,6 +4074,29 @@ bool App::OnWidgetHit(window::WidgetWindow* window, double x, double y) {
 void App::HandleWidgetAction(window::WidgetWindow* window, const std::string& action) {
   if (!window) return;
   const std::string widget_id = window->config().id;
+  // 0.2.0 组件：先应用进程内状态转换（计时/游戏/习惯等），再处理系统动作。
+  if (const config::Widget* current = config_.FindWidget(widget_id)) {
+    if (widget::Handles(current->type)) {
+      config::Widget updated = *current;
+      std::string state_error;
+      if (widget::ApplyStateAction(&updated, action, &state_error)) {
+        std::string apply_error;
+        if (!ApplyWidget(updated, &apply_error)) {
+          MessageBoxW(window->hwnd(), Wide(apply_error.c_str()).c_str(),
+                      Wide(i18n::T(i18n::S::kDlgErrorTitle)).c_str(), MB_OK | MB_ICONWARNING);
+        }
+        return;
+      }
+      if (widget::IsHostAction(action)) {
+        std::string host_error;
+        if (!HandleWidgetHostAction(window, action, &host_error) && !host_error.empty()) {
+          MessageBoxW(window->hwnd(), Wide(host_error.c_str()).c_str(),
+                      Wide(i18n::T(i18n::S::kDlgErrorTitle)).c_str(), MB_OK | MB_ICONWARNING);
+        }
+        return;
+      }
+    }
+  }
   if (action.rfind("pomodoro.", 0) == 0) {
     std::string error;
     const std::string name = action.substr(std::string("pomodoro.").size());
@@ -2440,6 +4150,10 @@ void App::HandleWidgetAction(window::WidgetWindow* window, const std::string& ac
     }
     return;
   }
+  if (action == "todo.details") {
+    ToggleTodoPanel(widget_id);
+    return;
+  }
   if (action == "todo.toggle_hide") {
     config::Widget widget = window->config();
     widget.hide_done = !widget.hide_done;
@@ -2453,6 +4167,15 @@ void App::HandleWidgetAction(window::WidgetWindow* window, const std::string& ac
     std::string list_id = widget ? widget->list_id : content_.DefaultListId();
     if (list_id.empty()) list_id = content_.DefaultListId();
     AddTaskForList(window->hwnd(), list_id, widget_id);
+    return;
+  }
+  if (action == "weather.details") {
+    ToggleWeatherPanel(widget_id);
+    return;
+  }
+  if (action == "weather.refresh") {
+    const config::Widget* widget = config_.FindWidget(widget_id);
+    if (widget) RequestWeatherFor(*widget, true);
     return;
   }
   if (action == "cal.prev" || action == "cal.next" || action == "cal.today" ||
@@ -2539,6 +4262,575 @@ bool App::PromptCreateList(HWND owner, std::string* list_id) {
   *list_id = created;
   NotifyContentChanged();
   return true;
+}
+
+bool App::OpenTarget(const std::string& target, std::string* error) {
+  if (target.empty() || target.size() > 4096) {
+    if (error) *error = "target is empty or too long";
+    return false;
+  }
+  for (char c : target) {
+    if (static_cast<unsigned char>(c) < 0x20) {
+      if (error) *error = "target contains control characters";
+      return false;
+    }
+  }
+  const std::string lowered = ToLowerAscii(target);
+  const size_t scheme = lowered.find("://");
+  if (scheme != std::string::npos) {
+    const std::string protocol = lowered.substr(0, scheme);
+    if (protocol != "http" && protocol != "https" && protocol != "file") {
+      if (error) *error = "unsupported URL scheme: " + protocol;
+      return false;
+    }
+  } else if (lowered.rfind("javascript:", 0) == 0 || lowered.rfind("vbscript:", 0) == 0 ||
+             lowered.rfind("data:", 0) == 0) {
+    if (error) *error = "unsupported URL scheme";
+    return false;
+  }
+  const std::wstring wide = Utf8ToUtf16(target);
+  const HINSTANCE result =
+      ShellExecuteW(nullptr, L"open", wide.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+  if (reinterpret_cast<INT_PTR>(result) <= 32) {
+    if (error) *error = i18n::T(i18n::S::kCommonUnavailable);
+    return false;
+  }
+  return true;
+}
+
+bool App::SetClipboardText(const std::string& text) {
+  if (!OpenClipboard(message_window_)) return false;
+  EmptyClipboard();
+  const std::wstring wide = Utf8ToUtf16(text);
+  const size_t bytes = (wide.size() + 1) * sizeof(wchar_t);
+  HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
+  bool ok = false;
+  if (memory) {
+    void* destination = GlobalLock(memory);
+    if (destination) {
+      std::memcpy(destination, wide.c_str(), bytes);
+      GlobalUnlock(memory);
+      if (SetClipboardData(CF_UNICODETEXT, memory)) {
+        ok = true;
+      } else {
+        GlobalFree(memory);
+      }
+    } else {
+      GlobalFree(memory);
+    }
+  }
+  CloseClipboard();
+  return ok;
+}
+
+bool App::HandleWidgetHostAction(window::WidgetWindow* window, const std::string& action,
+                                 std::string* error) {
+  if (!window) return false;
+  const config::Widget* current = config_.FindWidget(window->config().id);
+  if (!current) return false;
+  const widget::Settings settings(*current);
+  const auto update_settings = [&](const std::function<void(cJSON*)>& mutate) {
+    config::Widget updated = *current;
+    json::Document document;
+    std::string parse_error;
+    if (!json::Document::Parse(updated.settings_json.empty() ? "{}" : updated.settings_json,
+                               json::Limits{}, &document, &parse_error) ||
+        !document.root() || !cJSON_IsObject(document.root())) {
+      if (error) *error = parse_error;
+      return false;
+    }
+    mutate(document.root());
+    updated.settings_json = json::PrintUnformatted(document.root());
+    std::string apply_error;
+    if (!ApplyWidget(updated, &apply_error)) {
+      if (error) *error = apply_error;
+      return false;
+    }
+    return true;
+  };
+
+  if (!action.empty() && action.rfind("ai.", 0) == 0) {
+    return HandleAiAction(window, action, error);
+  }
+  if (action.rfind("open:", 0) == 0) {
+    return OpenTarget(action.substr(5), error);
+  }
+  if (action == "links.manage") {
+    OpenManagerWindow(0);
+    if (management_) management_->FocusWidget(current->id);
+    return true;
+  }
+  if (action == "search.open") {
+    const widget::Settings search_settings(*current);
+    const std::string query = search_settings.GetString("query", "", 64);
+    if (query.empty()) {
+      OpenManagerWindow(0);
+      if (management_) management_->FocusWidget(current->id);
+      return true;
+    }
+    std::string target;
+    json::Document document;
+    if (json::Document::Parse(current->settings_json.empty() ? "{}" : current->settings_json,
+                              json::Limits{}, &document, nullptr) &&
+        document.root()) {
+      const cJSON* items = cJSON_GetObjectItemCaseSensitive(document.root(), "items");
+      if (items && cJSON_IsArray(items)) {
+        for (int i = 0; i < cJSON_GetArraySize(items); ++i) {
+          const cJSON* item = cJSON_GetArrayItem(items, i);
+          const cJSON* label = item ? cJSON_GetObjectItemCaseSensitive(item, "label") : nullptr;
+          const cJSON* link = item ? cJSON_GetObjectItemCaseSensitive(item, "target") : nullptr;
+          if (cJSON_IsString(label) && label->valuestring &&
+              std::string(label->valuestring).find(query) != std::string::npos &&
+              cJSON_IsString(link) && link->valuestring) {
+            target = link->valuestring;
+            break;
+          }
+        }
+      }
+    }
+    if (target.empty()) {
+      std::string encoded;
+      for (const unsigned char c : query) {
+        if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+          encoded.push_back(static_cast<char>(c));
+        } else {
+          char buffer[4] = {};
+          std::snprintf(buffer, sizeof(buffer), "%%%02X", c);
+          encoded += buffer;
+        }
+      }
+      target = "https://www.bing.com/search?q=" + encoded;
+    }
+    return OpenTarget(target, error);
+  }
+  if (action.rfind("links.open:", 0) == 0) {
+    const int index = std::atoi(action.c_str() + 11);
+    json::Document document;
+    std::string parse_error;
+    if (!json::Document::Parse(current->settings_json, json::Limits{}, &document,
+                               &parse_error)) {
+      if (error) *error = parse_error;
+      return false;
+    }
+    const cJSON* items = cJSON_GetObjectItemCaseSensitive(document.root(), "items");
+    const cJSON* item = items && cJSON_IsArray(items) ? cJSON_GetArrayItem(items, index) : nullptr;
+    const cJSON* url = item ? cJSON_GetObjectItemCaseSensitive(item, "url") : nullptr;
+    if (!url || !cJSON_IsString(url) || !url->valuestring) {
+      if (error) *error = i18n::T(i18n::S::kCommonUnavailable);
+      return false;
+    }
+    return OpenTarget(url->valuestring, error);
+  }
+  if (action == "color.copy") {
+    const std::string hex = settings.GetString("last_hex", "#000000", 16);
+    if (!SetClipboardText(hex)) {
+      if (error) *error = i18n::T(i18n::S::kCommonUnavailable);
+      return false;
+    }
+    return true;
+  }
+  if (action == "glass.reset") {
+    config::Widget updated = *current;
+    updated.settings_json =
+        "{\"blur\":18,\"refraction\":10,\"dispersion\":1.5,\"tint\":0.18,"
+        "\"highlight\":0.55,\"light_angle\":45,\"mode\":\"glass\"}";
+    std::string apply_error;
+    if (!ApplyWidget(updated, &apply_error)) {
+      if (error) *error = apply_error;
+      return false;
+    }
+    return true;
+  }
+  if (action == "glass.mode") {
+    return update_settings([](cJSON* root) {
+      const cJSON* mode = cJSON_GetObjectItemCaseSensitive(root, "mode");
+      const bool plain = mode && cJSON_IsString(mode) && mode->valuestring &&
+                         std::string(mode->valuestring) == "plain";
+      cJSON_DeleteItemFromObjectCaseSensitive(root, "mode");
+      cJSON_AddStringToObject(root, "mode", plain ? "glass" : "plain");
+    });
+  }
+  if (action == "slideshow.next" || action == "slideshow.prev") {
+    const bool forward = action == "slideshow.next";
+    return update_settings([forward](cJSON* root) {
+      const cJSON* index = cJSON_GetObjectItemCaseSensitive(root, "index");
+      int value = index && cJSON_IsNumber(index) ? static_cast<int>(index->valuedouble) : 0;
+      value = std::max(0, value + (forward ? 1 : -1));
+      cJSON_DeleteItemFromObjectCaseSensitive(root, "index");
+      cJSON_AddNumberToObject(root, "index", value);
+    });
+  }
+  // 媒体控制、AI 与文件夹打开由各自服务处理；未接入时静默忽略而不是伪造成功。
+  if (HandleSystemAction(window, action, error)) return true;
+  return false;
+}
+
+void App::RefreshSystemServices() {
+  if (!audio_service_ && !media_service_ && !folder_service_ && !clipboard_service_) return;
+  bool audio_needed = false;
+  bool media_needed = false;
+  bool clipboard_enabled = false;
+  std::vector<std::string> folder_paths;
+  for (const config::Widget& widget : config_.widgets) {
+    if (widget.placement != "placed" || !widget.enabled) continue;
+    const widget::Settings settings(widget);
+    switch (widget.type) {
+      case config::WidgetType::kControlCenter:
+        audio_needed = true;
+        media_needed = true;
+        break;
+      case config::WidgetType::kToggle:
+        audio_needed = true;
+        break;
+      case config::WidgetType::kMedia:
+        media_needed = true;
+        break;
+      case config::WidgetType::kClipboard:
+        clipboard_enabled = clipboard_enabled || settings.GetBool("enabled", false);
+        break;
+      case config::WidgetType::kFolder: {
+        const std::string path = settings.GetString("path", "", 1024);
+        if (!path.empty()) folder_paths.push_back(path);
+        break;
+      }
+      case config::WidgetType::kSlideshow: {
+        const std::string path = settings.GetString("directory", "", 1024);
+        if (!path.empty()) folder_paths.push_back(path);
+        break;
+      }
+      default:
+        break;
+    }
+  }
+  if (image_cache_) {
+    const auto is_image = [](const std::string& name) {
+      std::string lower = name;
+      for (char& c : lower) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+      }
+      return lower.size() > 4 &&
+             (lower.rfind(".png") == lower.size() - 4 ||
+              lower.rfind(".jpg") == lower.size() - 4 ||
+              lower.rfind(".jpeg") == lower.size() - 5 ||
+              lower.rfind(".bmp") == lower.size() - 4 ||
+              lower.rfind(".gif") == lower.size() - 4 ||
+              lower.rfind(".webp") == lower.size() - 5);
+    };
+    for (const config::Widget& widget : config_.widgets) {
+      if (widget.placement != "placed" || !widget.enabled) continue;
+      const widget::Settings settings(widget);
+      if (widget.type == config::WidgetType::kSlideshow && folder_service_) {
+        const auto snapshot = folder_service_->Snapshot(
+            settings.GetString("directory", "", 1024));
+        if (snapshot) {
+          std::vector<std::string> images;
+          for (const system::FolderEntry& entry : snapshot->entries) {
+            if (!entry.directory && is_image(entry.name)) images.push_back(entry.path);
+          }
+          if (!images.empty()) {
+            const int index = static_cast<int>(
+                settings.GetNumber("index", 0, 0, static_cast<double>(images.size() - 1)));
+            image_cache_->Request(images[static_cast<size_t>(index)]);
+          }
+        }
+      } else if (widget.type == config::WidgetType::kMedia && media_service_) {
+        const auto media = media_service_->Snapshot();
+        if (media && !media->cover_path.empty()) image_cache_->Request(media->cover_path);
+      }
+    }
+  }
+  if (audio_service_ && audio_needed) audio_service_->Refresh();  if (media_service_) media_service_->SetActive(media_needed);
+  if (clipboard_service_) clipboard_service_->SetEnabled(clipboard_enabled, nullptr);
+  if (folder_service_) {
+    std::string key;
+    for (const std::string& path : folder_paths) {
+      key += path;
+      key += '\n';
+    }
+    if (key != folder_request_key_) {
+      folder_request_key_ = key;
+      for (const std::string& path : folder_paths) folder_service_->Request(path, false);
+    }
+  }
+}
+
+bool App::PickFolder(HWND owner, std::string* selected) {
+  if (!selected) return false;
+  Microsoft::WRL::ComPtr<IFileDialog> dialog;
+  if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                              IID_PPV_ARGS(&dialog))) ||
+      !dialog) {
+    return false;
+  }
+  DWORD options = 0;
+  if (SUCCEEDED(dialog->GetOptions(&options))) {
+    dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+  }
+  if (FAILED(dialog->Show(owner))) return false;
+  Microsoft::WRL::ComPtr<IShellItem> item;
+  if (FAILED(dialog->GetResult(&item)) || !item) return false;
+  PWSTR path = nullptr;
+  if (FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) || !path) return false;
+  *selected = Utf16ToUtf8(path);
+  CoTaskMemFree(path);
+  return true;
+}
+
+bool App::HandleSystemAction(window::WidgetWindow* window, const std::string& action,
+                             std::string* error) {
+  if (!window) return false;
+  const config::Widget* current = config_.FindWidget(window->config().id);
+  if (!current) return false;
+  const auto persist = [&](const std::function<void(cJSON*)>& mutate) {
+    config::Widget updated = *current;
+    json::Document document;
+    std::string parse_error;
+    if (!json::Document::Parse(updated.settings_json.empty() ? "{}" : updated.settings_json,
+                               json::Limits{}, &document, &parse_error) ||
+        !document.root() || !cJSON_IsObject(document.root())) {
+      if (error) *error = parse_error;
+      return false;
+    }
+    mutate(document.root());
+    updated.settings_json = json::PrintUnformatted(document.root());
+    std::string apply_error;
+    if (!ApplyWidget(updated, &apply_error)) {
+      if (error) *error = apply_error;
+      return false;
+    }
+    return true;
+  };
+  if (action == "control.mute") {
+    if (!audio_service_) {
+      if (error) *error = i18n::T(i18n::S::kToggleUnsupported);
+      return false;
+    }
+    if (!audio_service_->ToggleMute(error)) return false;
+    RefreshScenes(true);
+    return true;
+  }
+  if (action == "control.volume_up" || action == "control.volume_down") {
+    if (!audio_service_) return false;
+    const auto snapshot = audio_service_->Snapshot();
+    const float delta = action == "control.volume_up" ? 0.05f : -0.05f;
+    if (!audio_service_->SetVolume(std::clamp(snapshot->volume + delta, 0.0f, 1.0f), error)) {
+      return false;
+    }
+    RefreshScenes(true);
+    return true;
+  }
+  if (action == "control.settings") {
+    return OpenTarget("ms-settings:", error);
+  }
+  if (action == "brightness.up" || action == "brightness.down") {
+    if (!brightness_service_ || !brightness_service_->supported()) return false;
+    const int delta = action == "brightness.up" ? 10 : -10;
+    if (!brightness_service_->Adjust(delta, error)) return false;
+    RefreshScenes(true);
+    return true;
+  }
+  if (action.rfind("toggle.flip:", 0) == 0) {
+    const std::string kind = action.substr(12);
+    bool system_ok = false;
+    if (kind == "mute" || kind == "volume") {
+      if (audio_service_) system_ok = audio_service_->ToggleMute(error);
+      if (!system_ok && !audio_service_) {
+        if (error) *error = i18n::T(i18n::S::kToggleUnsupported);
+      }
+    } else if (kind == "brightness") {
+      if (brightness_service_ && brightness_service_->supported()) {
+        const auto snapshot = brightness_service_->Snapshot();
+        const int target = snapshot->valid && snapshot->percent > 50 ? 50 : 100;
+        system_ok = brightness_service_->SetPercent(target, error);
+      } else {
+        OpenTarget("ms-settings:display", nullptr);
+      }
+    } else if (kind == "wifi") {
+      OpenTarget("ms-settings:network-wifi", nullptr);
+    } else if (kind == "bluetooth") {
+      OpenTarget("ms-settings:bluetooth", nullptr);
+    } else if (kind == "brightness") {
+      OpenTarget("ms-settings:display", nullptr);
+    }
+    const bool persisted = persist([&](cJSON* root) {
+      const cJSON* item = cJSON_GetObjectItemCaseSensitive(root, "state");
+      const bool state = item && cJSON_IsTrue(item);
+      cJSON_DeleteItemFromObjectCaseSensitive(root, "state");
+      cJSON_AddBoolToObject(root, "state", !state);
+    });
+    RefreshSystemServices();
+    RefreshScenes(true);
+    return persisted;
+  }
+  if (action.rfind("media.", 0) == 0) {
+    if (!media_service_) return false;
+    if (action == "media.playpause") {
+      media_service_->TogglePlayPause();
+    } else if (action == "media.next") {
+      media_service_->Next();
+    } else if (action == "media.previous") {
+      media_service_->Previous();
+    } else if (action.rfind("media.seek:", 0) == 0) {
+      media_service_->Seek(std::atof(action.c_str() + 11));
+    } else {
+      return false;
+    }
+    return true;
+  }
+  if (action == "clipboard.enable") {
+    if (!clipboard_service_) return false;
+    const widget::Settings settings(*current);
+    const bool enabled = !settings.GetBool("enabled", false);
+    if (!clipboard_service_->SetEnabled(enabled, error)) return false;
+    const bool persisted = persist([&](cJSON* root) {
+      cJSON_DeleteItemFromObjectCaseSensitive(root, "enabled");
+      cJSON_AddBoolToObject(root, "enabled", enabled);
+    });
+    RefreshScenes(true);
+    return persisted;
+  }
+  if (action == "clipboard.clear") {
+    if (!clipboard_service_) return false;
+    clipboard_service_->Clear();
+    RefreshScenes(true);
+    return true;
+  }
+  if (action.rfind("clipboard.copy:", 0) == 0) {
+    if (!clipboard_service_) return false;
+    const int index = std::atoi(action.c_str() + 15);
+    if (index < 0) return false;
+    clipboard_service_->CopyToClipboard(static_cast<size_t>(index));
+    return true;
+  }
+  if (action == "folder.refresh") {
+    if (!folder_service_) return false;
+    const widget::Settings settings(*current);
+    const std::string path = settings.GetString("path", "", 1024);
+    if (path.empty()) return false;
+    folder_service_->Request(path, true);
+    return true;
+  }
+  if (action == "folder.up") {
+    if (!folder_service_) return false;
+    const widget::Settings settings(*current);
+    const std::string path = settings.GetString("path", "", 1024);
+    const std::string parent = system::FolderService::Parent(path);
+    if (parent.empty() || parent == path) return false;
+    const bool persisted = persist([&](cJSON* root) {
+      cJSON_DeleteItemFromObjectCaseSensitive(root, "path");
+      cJSON_AddStringToObject(root, "path", parent.c_str());
+    });
+    RefreshSystemServices();
+    return persisted;
+  }
+  if (action.rfind("folder.open:", 0) == 0) {
+    if (!folder_service_) return false;
+    const widget::Settings settings(*current);
+    const std::string path = settings.GetString("path", "", 1024);
+    const auto snapshot = folder_service_->Snapshot(path);
+    const int index = std::atoi(action.c_str() + 12);
+    if (!snapshot || index < 0 || index >= static_cast<int>(snapshot->entries.size())) {
+      return false;
+    }
+    return OpenTarget(snapshot->entries[static_cast<size_t>(index)].path, error);
+  }
+  if (action == "folder.choose" || action == "slideshow.choose") {
+    std::string selected;
+    if (!PickFolder(window->hwnd(), &selected) || selected.empty()) return true;
+    const char* key = action == "folder.choose" ? "path" : "directory";
+    const bool persisted = persist([&](cJSON* root) {
+      cJSON_DeleteItemFromObjectCaseSensitive(root, key);
+      cJSON_AddStringToObject(root, key, selected.c_str());
+    });
+    if (persisted && folder_service_) folder_service_->Request(selected, false);
+    return persisted;
+  }
+  if (action == "translate.settings") {
+    OpenManagerWindow(4);
+    return true;
+  }
+  if (action == "translate.open") {
+    OpenManagerWindow(0);
+    if (management_) management_->FocusWidget(current->id);
+    return true;
+  }
+  if (action == "translate.stop") {
+    if (ai_service_) ai_service_->Stop();
+    return true;
+  }
+  if (action == "translate.send") {
+    if (!ai_service_) return false;
+    const widget::Settings settings(*current);
+    const std::string input = settings.GetString("input", "", 2048);
+    if (input.empty()) {
+      if (error) *error = i18n::T(i18n::S::kTranslateInput);
+      return false;
+    }
+    const ai::Config& config = ai_service_->Config().config();
+    if (config.connections.empty()) {
+      OpenManagerWindow(4);
+      if (error) *error = i18n::T(i18n::S::kAiNotConfigured);
+      return false;
+    }
+    std::string connection_id = settings.GetString("connection", "", 64);
+    bool valid = false;
+    for (const ai::Connection& connection : config.connections) {
+      if (connection.id == connection_id) valid = true;
+    }
+    if (!valid) connection_id = config.default_connection;
+    if (connection_id.empty()) connection_id = config.connections.front().id;
+    std::string conversation_id = settings.GetString("conversation", "", 64);
+    if (conversation_id.empty() || !ai_service_->FindConversation(conversation_id)) {
+      conversation_id = ai_service_->NewConversation(connection_id);
+    }
+    const bool persisted = persist([&](cJSON* root) {
+      cJSON_DeleteItemFromObjectCaseSensitive(root, "conversation");
+      cJSON_AddStringToObject(root, "conversation", conversation_id.c_str());
+      cJSON_DeleteItemFromObjectCaseSensitive(root, "connection");
+      cJSON_AddStringToObject(root, "connection", connection_id.c_str());
+    });
+    if (!persisted) return false;
+    const std::string language = settings.GetString("target", "中文", 24);
+    const std::string prompt =
+        "Translate the following text into " + language +
+        ". Return only the translation, without commentary.\n\n" + input;
+    if (!ai_service_->Send(conversation_id, prompt, error)) return false;
+    RefreshAiViews();
+    return true;
+  }
+  if (action == "color.pick") {    if (color_picker_ && color_picker_->valid()) return true;
+    color_picker_widget_ = current->id;
+    color_picker_ = std::make_unique<ColorPickerWindow>();
+    const std::string widget_id = current->id;
+    const bool shown = color_picker_->Show(instance_, message_window_, [this, widget_id](uint32_t rgb) {
+      color_picker_widget_.clear();
+      const config::Widget* widget = config_.FindWidget(widget_id);
+      if (!widget) return;
+      config::Widget updated = *widget;
+      json::Document document;
+      if (!json::Document::Parse(updated.settings_json.empty() ? "{}" : updated.settings_json,
+                                 json::Limits{}, &document, nullptr) ||
+          !document.root() || !cJSON_IsObject(document.root())) {
+        return;
+      }
+      char hex[16] = {};
+      std::snprintf(hex, sizeof(hex), "#%02X%02X%02X", (rgb >> 16) & 0xFF,
+                    (rgb >> 8) & 0xFF, rgb & 0xFF);
+      cJSON_DeleteItemFromObjectCaseSensitive(document.root(), "last_hex");
+      cJSON_AddStringToObject(document.root(), "last_hex", hex);
+      cJSON_DeleteItemFromObjectCaseSensitive(document.root(), "last_rgb");
+      cJSON_AddNumberToObject(document.root(), "last_rgb", static_cast<double>(rgb));
+      updated.settings_json = json::PrintUnformatted(document.root());
+      std::string apply_error;
+      if (!ApplyWidget(updated, &apply_error)) {
+        LogWarn("color.apply_failed", {{"error", apply_error}});
+      }
+      RefreshScenes(true);
+    });
+    if (!shown) color_picker_.reset();
+    return shown;
+  }
+  return false;
 }
 
 bool App::AddTaskForDate(HWND owner, const std::string& date,
@@ -2987,18 +5279,46 @@ void App::RecheckDesktop() {
 
 void App::ReflowForDisplayChange() {
   const std::vector<window::MonitorInfo> monitors = window::EnumerateMonitors();
-  for (auto& window : windows_) {
+  layout_service::EnsureScreens(&config_, monitors);
+  layout_service::RefreshDerivedSizes(&config_, monitors);
+  std::set<std::string> wanted;
+  for (const config::Widget& widget : config_.widgets) {
+    if (widget.placement != "placed" || widget.type == config::WidgetType::kUnknown) {
+      DestroyWindowById(widget.id);
+      continue;
+    }
+    RECT rect{};
+    if (!layout_service::WidgetWindowRect(config_, widget, monitors, &rect)) continue;
+    wanted.insert(widget.id);
     const window::MonitorInfo* monitor =
-        window::ResolveMonitor(window->config().monitor, monitors);
-    if (!monitor) monitor = window::ResolveMonitor("primary", monitors);
-    if (!monitor) continue;
-    RECT rect = window::PlaceWidget(window->config(), *monitor);
-    ApplyRuntimePlacement(window->config(), &rect, *monitor);
-    window->SetRect(rect, monitor->dpi, true);
-    if (window->config().layer == config::LayerMode::kOverlay) {
-      window->SetTopmost(window->config().topmost);
+        layout_service::MonitorForScreen(config_, widget.screen_id, monitors);
+    const UINT dpi = monitor ? monitor->dpi : 96;
+    window::WidgetWindow* existing = FindWindowById(widget.id);
+    if (!existing) {
+      CreateWindowForWidget(widget);
+      continue;
+    }
+    existing->ApplyWidget(widget, config_.theme);
+    existing->SetRect(rect, dpi, true);
+    if (widget.layer == config::LayerMode::kOverlay) {
+      existing->SetTopmost(widget.topmost);
     }
   }
+  for (auto it = windows_.begin(); it != windows_.end();) {
+    if (wanted.count((*it)->config().id) == 0) {
+      window::WidgetWindow* window = it->get();
+      if (supervisor_ && window->config().type == config::WidgetType::kPlugin) {
+        supervisor_->DestroyInstance(window->config().id);
+      }
+      if (desktop_layer_.bound(window->hwnd())) desktop_layer_.Unbind(window->hwnd());
+      window->Destroy();
+      it = windows_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  SyncAllDataSubscriptions();
+  if (management_) management_->OnConfigChanged();
   if (!desktop_layer_.EnsureBound()) desktop_mode_ = "overlay";
   LogInfo("app.display.reflow", {{"monitors", std::to_string(monitors.size())}});
 }
@@ -3031,6 +5351,42 @@ void App::RefreshScenes(bool include_clock) {
   }
 }
 
+void App::SyncDataSubscription(const std::string& id) {
+  if (!data_service_) return;
+  const config::Widget* widget = config_.FindWidget(id);
+  if (!widget || (widget->type != config::WidgetType::kData &&
+                  widget->type != config::WidgetType::kPlugin)) {
+    data_service_->Release(id);
+    return;
+  }
+  window::WidgetWindow* window = FindWindowById(id);
+  const bool active = window && window->visible() && !IsIconic(window->hwnd()) &&
+                      !session_locked_;
+  if (active) {
+    data_service_->Acquire(id);
+  } else {
+    data_service_->Release(id);
+  }
+}
+
+void App::SyncAllDataSubscriptions() {
+  if (!data_service_) return;
+  std::set<std::string> consumers;
+  for (const auto& widget : config_.widgets) {
+    if (widget.type == config::WidgetType::kData ||
+        widget.type == config::WidgetType::kPlugin) {
+      consumers.insert(widget.id);
+    }
+  }
+  for (const auto& id : consumers) SyncDataSubscription(id);
+  // 配置中已删除的 owner 也要释放，避免残留租约让采样线程继续运行。
+  for (auto& window : windows_) {
+    if (consumers.count(window->config().id) == 0) {
+      data_service_->Release(window->config().id);
+    }
+  }
+}
+
 int64_t App::PomodoroDurationMs(const config::Widget& widget, const std::string& phase) const {
   const int minutes = phase == "short" ? widget.pomodoro_short_minutes
                                        : (phase == "long" ? widget.pomodoro_long_minutes
@@ -3050,10 +5406,12 @@ void App::TickTimedWidgets(int64_t now_ms) {
   for (auto& widget : candidate.widgets) {
     if (widget.type == config::WidgetType::kCountdown) {
       if (widget.countdown_target_unix_ms <= 0 || !widget.countdown_remind) continue;
-      if (now_ms < widget.countdown_target_unix_ms) continue;
-      if (widget.countdown_reminded_target == widget.countdown_target_unix_ms) continue;
-      // 错过超过五分钟的到期事件只标记，不在启动后补弹一次旧提醒。
-      if (now_ms - widget.countdown_target_unix_ms <= 5 * 60 * 1000) {
+      // 到期按绝对截止时间对账；错过超过五分钟只更新标记，不在启动后补弹旧提醒。
+      const runtime::DeadlineOutcome outcome = runtime::EvaluateDeadline(
+          now_ms, widget.countdown_target_unix_ms, widget.countdown_reminded_target,
+          5 * 60 * 1000);
+      if (outcome == runtime::DeadlineOutcome::kNone) continue;
+      if (outcome == runtime::DeadlineOutcome::kNotify) {
         const std::string title = widget.text.empty() ? i18n::T(i18n::S::kTypeCountdown)
                                                       : widget.text;
         notifications.emplace_back(
@@ -3069,7 +5427,12 @@ void App::TickTimedWidgets(int64_t now_ms) {
         widget.pomodoro_deadline_unix_ms <= 0) {
       continue;
     }
-    if (now_ms < widget.pomodoro_deadline_unix_ms) continue;
+    runtime::ActivityInputs deadline;
+    deadline.has_deadline = true;
+    deadline.now_unix_ms = now_ms;
+    deadline.deadline_unix_ms = widget.pomodoro_deadline_unix_ms;
+    // 睡眠恢复只结束当前阶段一次，不按错过的时间补算多轮。
+    if (!runtime::Evaluate(deadline).deadline_due) continue;
     const std::string finished_phase = widget.pomodoro_phase;
     if (finished_phase == "focus") {
       widget.pomodoro_completed_rounds = std::min(1000000, widget.pomodoro_completed_rounds + 1);
@@ -3269,38 +5632,14 @@ void App::UpdateTrayTooltip() {
 
 void App::SavePosition(window::WidgetWindow* window, const RECT& rect,
                        bool retry_on_conflict) {
-  if (!window) return;
-  const std::string& id = window->config().id;
-  const std::vector<window::MonitorInfo> monitors = window::EnumerateMonitors();
-  const window::MonitorInfo* monitor = window::MonitorForRect(rect, monitors);
-  if (!monitor) monitor = window::ResolveMonitor("primary", monitors);
-  if (!monitor) return;
-  double x = 0;
-  double y = 0;
-  window::PhysicalRectToDip(rect, *monitor, &x, &y);
-  uint64_t expected = runtime_revisions_[id];
-  std::string error;
-  if (!runtime_state_.SetPosition(id, x, y, expected, &error)) {
-    LogWarn("runtime.position.conflict", {{"widget", id}, {"error", error}});
-    if (!retry_on_conflict) return;
-    runtime_state_.Load(options_.data_dir / L"runtime-state.json", nullptr);
-    const config::RuntimePosition* position = runtime_state_.Find(id);
-    expected = position ? position->revision : 0;
-    if (!runtime_state_.SetPosition(id, x, y, expected, &error)) {
-      LogError("runtime.position.save_failed", {{"widget", id}, {"error", error}});
-      return;
-    }
-  }
-  const config::RuntimePosition* position = runtime_state_.Find(id);
-  if (position) runtime_revisions_[id] = position->revision;
+  // 网格拖动在松开时经 CommitPlacementFromRect 提交；这里不再写自由像素位置。
+  (void)window;
+  (void)rect;
+  (void)retry_on_conflict;
 }
 
 void App::SaveAllPositions() {
-  for (auto& window : windows_) {
-    if (!window) continue;
-    RECT rect{};
-    if (GetWindowRect(window->hwnd(), &rect)) SavePosition(window.get(), rect, false);
-  }
+  // 自由位置持久化已移除。保留入口给设备重建路径，不再读取窗口像素坐标。
 }
 
 window::WidgetWindow* App::FindWindowById(const std::string& id) const {
@@ -3516,6 +5855,36 @@ LRESULT App::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam
       if (posted) OnPluginEvent(posted->event);
       return 0;
     }
+    case kMessageWeather:
+      // 天气工作线程只投递合并通知；这里读取已发布快照并重绘本地卡片/面板。
+      for (auto& window : windows_) {
+        if (window->config().type == config::WidgetType::kWeather) {
+          window->RequestRender(0);
+        }
+      }
+      if (panel_service_) panel_service_->RefreshAll();
+      return 0;
+    case kMessageAi:
+      if (ai_service_) ai_service_->Poll();
+      RefreshAiViews();
+      if (management_) management_->Invalidate();
+      return 0;
+    case kMessageSystem:
+      RefreshSystemServices();
+      RefreshScenes(true);
+      if (management_) management_->Invalidate();
+      return 0;
+    case WM_CLIPBOARDUPDATE:
+      if (clipboard_service_ && clipboard_service_->HandleMessage(message)) return 0;
+      return 0;
+    case kMessageWallpaperReady:
+      // 完成通知与定时器都只推进一次；相同内容键不会重建 GPU 位图。
+      if (wallpaper_.Prepare()) {
+        for (auto& window : windows_) window->RequestRender(0);
+        if (management_) management_->Invalidate();
+      }
+      if (wallpaper_.settled()) KillTimer(hwnd, kTimerWallpaper);
+      return 0;
     case kMessageReload:
       ReloadConfiguration();
       return 0;
@@ -3541,9 +5910,16 @@ LRESULT App::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam
       }
       break;
     case WM_TIMER:
-      if (wparam == kTimerDesktop) {
+      if (wparam == kTimerWallpaper) {
+        // 只在这里推进来源和 GPU 纹理，绘制回调不再触发查询、解码或模糊。
+        if (wallpaper_.Prepare()) {
+          for (auto& window : windows_) window->RequestRender(0);
+          if (management_) management_->Invalidate();
+        }
+        if (wallpaper_.settled()) KillTimer(hwnd, kTimerWallpaper);
+      } else if (wparam == kTimerDesktop) {
         RecheckDesktop();
-        if (wallpaper_.RefreshIfDue()) {
+        if (wallpaper_.Prepare()) {
           for (auto& window : windows_) window->RequestRender(0);
           if (management_) management_->Invalidate();
         }
@@ -3561,6 +5937,90 @@ LRESULT App::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam
         RefreshCalendarViewsForNewDay();
       } else if (wparam == kTimerTimedWidgets) {
         TickTimedWidgets(NowUnixMs());
+      } else if (wparam == kTimerAi) {
+        if (ai_service_) ai_service_->Poll();
+      } else if (wparam == kTimerSystem) {
+        RefreshSystemServices();
+      } else if (wparam == kTimerUiSelfTest) {
+        KillTimer(hwnd, kTimerUiSelfTest);
+        std::string self_test_error;
+        const bool ok =
+            management_ && management_->RunInteractionSelfTest(&self_test_error);
+        LogInfo("ui.self_test",
+                {{"ok", ok ? "true" : "false"}, {"error", self_test_error}});
+        PostQuitMessage(ok ? 0 : 1);
+      } else if (wparam == kTimerAiSelfTest) {
+        const auto status = ai_service_->state().status;
+        const bool terminal = status == ai::ChatStatus::kCompleted ||
+                              status == ai::ChatStatus::kFailed ||
+                              status == ai::ChatStatus::kCancelled;
+        if (!terminal && NowUnixMs() - ai_self_test_started_ms_ < 45000) {
+          break;
+        }
+        KillTimer(hwnd, kTimerAiSelfTest);
+        const ai::Conversation* conversation =
+            ai_service_->FindConversation(ai_self_test_conversation_);
+        size_t length = 0;
+        if (conversation && !conversation->messages.empty() &&
+            conversation->messages.back().role == "assistant") {
+          length = conversation->messages.back().content.size();
+        }
+        const bool ok = status == ai::ChatStatus::kCompleted && length > 0;
+        LogInfo("ai.self_test",
+                {{"ok", ok ? "true" : "false"},
+                 {"status", std::to_string(static_cast<int>(status))},
+                 {"length", std::to_string(length)},
+                 {"error", ai_service_->state().error}});
+        PostQuitMessage(ok ? 0 : 1);
+      } else if (wparam == kTimerAiProbe) {
+        const ai::ProbeState probe = ai_service_->probe();
+        if (probe.running && NowUnixMs() - ai_probe_started_ms_ < 30000) {
+          break;
+        }
+        KillTimer(hwnd, kTimerAiProbe);
+        LogInfo("ai.probe_self_test",
+                {{"ok", probe.ok ? "true" : "false"},
+                 {"status", std::to_string(probe.status)},
+                 {"models", std::to_string(probe.models.size())},
+                 {"message", probe.message}});
+        PostQuitMessage(probe.ok ? 0 : 1);
+      } else if (wparam == kTimerCaptureWidgets) {
+        KillTimer(hwnd, kTimerCaptureWidgets);
+        std::error_code ec;
+        std::filesystem::create_directories(options_.capture_widgets_dir, ec);
+        for (auto& window : windows_) {
+          std::vector<uint8_t> pixels;
+          UINT width = 0;
+          UINT height = 0;
+          std::string capture_error;
+          const std::filesystem::path path =
+              options_.capture_widgets_dir /
+              (Utf8ToUtf16(window->config().id) + L".png");
+          // 优先抓取窗口合成结果（含 DirectComposition、壁纸背景与液态玻璃），
+          // 失败再回退到场景回读，明确区分两种证据。
+          std::string window_capture_error;
+          if (CaptureWindowPng(window->hwnd(), &render_device_, path,
+                               &window_capture_error)) {
+            continue;
+          }
+          LogDebug("widget.capture.window_failed",
+                   {{"widget", window->config().id}, {"error", window_capture_error}});
+          std::string screen_capture_error;
+          if (CaptureScreenRegionPng(window->hwnd(), &render_device_, path,
+                                     &screen_capture_error)) {
+            continue;
+          }
+          LogDebug("widget.capture.screen_failed",
+                   {{"widget", window->config().id}, {"error", screen_capture_error}});
+          if (window->CaptureSceneBgra(&pixels, &width, &height, &capture_error)) {
+            gfx::EncodeBgraPng(pixels, width, height, path.wstring(), &capture_error);
+          } else {
+            LogWarn("widget.capture.failed",
+                    {{"widget", window->config().id}, {"error", capture_error}});
+          }
+        }
+        LogInfo("widget.capture.done",
+                {{"dir", Utf16ToUtf8(options_.capture_widgets_dir.wstring())}});
       } else if (wparam == kTimerCaptureMenu) {
         KillTimer(hwnd, kTimerCaptureMenu);
         std::error_code ec;
@@ -3576,6 +6036,27 @@ LRESULT App::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam
           exit_code_ = 8;
         } else {
           LogInfo("menu.capture.done", {{"dir", Utf16ToUtf8(options_.capture_menu_dir.wstring())}});
+        }
+        PostQuitMessage(0);
+      } else if (wparam == kTimerWeather) {
+        // TTL 由 provider 判断；同地点多卡不会重复请求。
+        for (const auto& widget : config_.widgets) {
+          if (widget.type == config::WidgetType::kWeather) RequestWeatherFor(widget, false);
+        }
+      } else if (wparam == kTimerWeatherAcceptance) {
+        KillTimer(hwnd, kTimerWeatherAcceptance);
+        std::string test_error;
+        if (!RunWeatherAcceptance(options_.test_weather_dir, &test_error)) {
+          LogError("weather.acceptance_failed", {{"error", test_error}});
+          exit_code_ = 14;
+        }
+        PostQuitMessage(0);
+      } else if (wparam == kTimerTodoPanel) {
+        KillTimer(hwnd, kTimerTodoPanel);
+        std::string test_error;
+        if (!RunTodoPanelAcceptance(options_.test_todo_panel_dir, &test_error)) {
+          LogError("todo.panel.acceptance_failed", {{"error", test_error}});
+          exit_code_ = 13;
         }
         PostQuitMessage(0);
       } else if (wparam == kTimerEditorInteraction) {
@@ -3745,6 +6226,23 @@ LRESULT App::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam
       LogInfo("app.time_changed");
       return 0;
     }
+    case WM_WTSSESSION_CHANGE:
+      if (wparam == WTS_SESSION_LOCK) {
+        session_locked_ = true;
+        for (auto& window : windows_) window->SetSessionLocked(true);
+        SyncAllDataSubscriptions();
+        LogInfo("app.session.locked");
+      } else if (wparam == WTS_SESSION_UNLOCK) {
+        session_locked_ = false;
+        for (auto& window : windows_) {
+          window->SetSessionLocked(false);
+          window->RequestRender(0);
+        }
+        RefreshScenes(true);
+        SyncAllDataSubscriptions();
+        LogInfo("app.session.unlocked");
+      }
+      return 0;
     case WM_POWERBROADCAST:
       if (wparam == PBT_APMRESUMEAUTOMATIC || wparam == PBT_APMRESUMESUSPEND) {
         for (auto& window : windows_) window->RequestRender(0);
@@ -3777,14 +6275,33 @@ void App::Shutdown() {
   if (shutting_down_) return;
   shutting_down_ = true;
   LogInfo("app.shutdown.begin");
+  // AI 会话窗口先关闭：停止窗口计时器；网络 worker 由服务析构时 join。
+  for (auto& entry : chat_windows_) {
+    if (entry.second) entry.second->Destroy();
+  }
+  chat_windows_.clear();
+  if (color_picker_) color_picker_.reset();
+  if (ai_service_) ai_service_->Stop();
+  if (clipboard_service_) clipboard_service_->SetEnabled(false, nullptr);
+  if (folder_service_) folder_service_->Stop();
+  if (media_service_) media_service_->Stop();
+  if (image_cache_) image_cache_->Stop();
+  if (panel_service_) {
+    panel_service_->CloseAll();
+    panel_service_.reset();
+  }
   if (message_window_) {
     KillTimer(message_window_, kTimerDesktop);
+    KillTimer(message_window_, kTimerWallpaper);
+    KillTimer(message_window_, kTimerWeather);
     KillTimer(message_window_, kTimerExit);
     KillTimer(message_window_, kTimerRebuild);
     KillTimer(message_window_, kTimerReflow);
     KillTimer(message_window_, kTimerDayCheck);
     KillTimer(message_window_, kTimerCaptureUi);
     KillTimer(message_window_, kTimerTimedWidgets);
+    KillTimer(message_window_, kTimerAi);
+    KillTimer(message_window_, kTimerSystem);
     if (hotkey_registered_) {
       UnregisterHotKey(message_window_, kHotkeyEditMode);
       hotkey_registered_ = false;
@@ -3832,11 +6349,20 @@ void App::Shutdown() {
     supervisor_.reset();
   }
   desktop_layer_.UnbindAll();
+  if (session_notifications_ && message_window_) {
+    WTSUnRegisterSessionNotification(message_window_);
+    session_notifications_ = false;
+  }
+  // 先停止后台服务和完成回调，再销毁消息窗口，避免晚到通知指向已销毁 HWND。
+  if (weather_provider_) {
+    weather_provider_->Stop();
+    weather_provider_.reset();
+  }
+  wallpaper_.Shutdown();
   if (message_window_) {
     DestroyWindow(message_window_);
     message_window_ = nullptr;
   }
-  wallpaper_.Shutdown();
   render_device_.Shutdown();
   if (instance_mutex_) {
     CloseHandle(instance_mutex_);
@@ -3940,8 +6466,17 @@ bool ParseCommandLine(int argc, wchar_t** argv, AppOptions* options, std::string
       options->open_manager = true;
     } else if (arg == L"--test-fail-content-writes") {
       options->fail_content_writes = true;
+    } else if (arg == L"--ui-self-test") {
+      options->ui_self_test = true;
+      options->open_manager = true;
+    } else if (arg == L"--ai-self-test") {
+      options->ai_self_test = true;
+    } else if (arg == L"--ai-probe-self-test") {
+      options->ai_probe_self_test = true;
     } else if (arg == L"--capture-ui") {
       if (!next_path(&options->capture_ui_dir)) return false;
+    } else if (arg == L"--capture-widgets") {
+      if (!next_path(&options->capture_widgets_dir)) return false;
     } else if (arg == L"--capture-inline-note") {
       if (!next_path(&options->capture_inline_note_dir)) return false;
     } else if (arg == L"--test-editor") {
@@ -3954,6 +6489,10 @@ bool ParseCommandLine(int argc, wchar_t** argv, AppOptions* options, std::string
       if (!next_path(&options->test_win_d_dir)) return false;
     } else if (arg == L"--test-editor-interaction") {
       if (!next_path(&options->test_editor_interaction_dir)) return false;
+    } else if (arg == L"--test-todo-panel") {
+      if (!next_path(&options->test_todo_panel_dir)) return false;
+    } else if (arg == L"--test-weather") {
+      if (!next_path(&options->test_weather_dir)) return false;
     } else if (arg == L"--autostart") {
       // Accepted so the per-user startup entry can launch normally.
     } else if (arg == L"--validate") {
@@ -3969,9 +6508,10 @@ bool ParseCommandLine(int argc, wchar_t** argv, AppOptions* options, std::string
           "  [--worker PATH] [--log PATH] [--log-level LEVEL] [--no-tray]\n"
           "  [--ignore-runtime-state] [--simulate-device-rebuild] [--try-sandbox]\n"
           "  [--open-manager] [--test-fail-content-writes] [--autostart]\n"
-          "  [--capture-ui DIR] [--capture-inline-note DIR] [--test-editor DIR]\n"
+          "  [--capture-ui DIR] [--capture-widgets DIR] [--capture-inline-note DIR] [--test-editor DIR]\n"
           "  [--capture-menu DIR] [--test-inline-note DIR] [--test-win-d DIR]\n"
-          "  [--test-editor-interaction DIR]\n"
+          "  [--test-editor-interaction DIR] [--test-todo-panel DIR] [--test-weather DIR]\n"
+          "  [--ui-self-test] [--ai-self-test] [--ai-probe-self-test]\n"
           "  [--exit-after MS] [--diagnostics PATH] [--validate] [--capabilities]\n"
           "  [--version]\n");
       return false;
@@ -4026,7 +6566,15 @@ int RunListCapabilities(const AppOptions& options) {
       "  \"default_backend\": \"directcomposition\",\n"
       "  \"input_modes\": [\"none\", \"drag\", \"interactive\", \"local\"],\n"
       "  \"locales\": [\"zh-CN\", \"en-US\"],\n"
-      "  \"widget_types\": [\"rect\", \"text\", \"clock\", \"image\", \"data\", \"plugin\", \"note\", \"todo\", \"calendar\"],\n"
+      "  \"widget_types\": [\"rect\", \"text\", \"clock\", \"analog-clock\", \"date\", "
+      "\"image\", \"data\", \"battery\", \"plugin\", \"note\", \"todo\", \"calendar\", "
+      "\"schedule\", \"countdown\", \"stopwatch\", \"pomodoro\", \"habit\", \"timetable\", "
+      "\"goal\", \"weather\", \"control-center\", \"toggle\", \"folder\", \"media\", "
+      "\"clipboard\", \"quick-launch\", \"links\", \"search\", \"slideshow\", \"quote\", "
+      "\"calculator\", \"converter\", \"color-picker\", \"translate\", \"ai-chat\", "
+      "\"dice\", \"game-2048\", \"minesweeper\", \"tic-tac-toe\", \"stack\", \"group\", "
+      "\"glass\", \"template\"],\n"
+      "  \"grid_spans\": [[1,1],[1,2],[2,1],[2,2],[2,4],[4,2],[4,4]],\n"
       "  \"plugin_isolation\": \"separate plugin_worker process per package + Job object\",\n"
       "  \"sandbox\": \"not implemented (process/Job isolation only)\",\n"
       "  \"script_host\": \"not implemented\",\n"
