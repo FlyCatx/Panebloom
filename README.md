@@ -130,7 +130,7 @@ CMake 3.25+（VS 自带即可）、PowerShell 5.1+。脚本从自身位置推导
 .\scripts\build.ps1 -Configuration Release
 .\scripts\test.ps1 -Configuration Debug
 .\scripts\test.ps1 -Configuration Release -SkipBuild
-.\scripts\package.ps1 -Version 0.1.0
+.\scripts\package.ps1 -Version 0.2.0
 ```
 
 构建产物在相邻的 `Desktop-widget-local`：
