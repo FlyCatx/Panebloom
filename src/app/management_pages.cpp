@@ -30,7 +30,6 @@ using ui::RectF;
 
 constexpr int kLibSearchEdit = 20001;
 constexpr int kSchemeNameEdit = 20002;
-constexpr int kLibCategory = 20010;
 constexpr int kLibScreen = 20011;
 constexpr int kLibSizeBase = 20200;
 constexpr int kSchemeApplyBase = 20310;
@@ -210,8 +209,14 @@ float ManagementWindow::RenderComponentSettingsPage(ui::Canvas& canvas, const Re
   WidgetDraft* draft = CurrentDraft();
   float y = area.top - property_scroll_;
   const float label_width = 116.0f;
+  bool plain = false;
+  if (widget.type == config::WidgetType::kGlass) {
+    plain = FieldValue(kComponentFieldBase, widget::FieldValue(widget, fields.front())) == "plain";
+  }
   for (size_t i = 0; i < fields.size(); ++i) {
     const widget::Field& field = fields[i];
+    const std::string_view key = field.key;
+    if (plain && key != "mode" && key != "blur" && key != "tint") continue;
     const int id = kComponentFieldBase + static_cast<int>(i);
     std::string value;
     bool have_value = false;
@@ -223,25 +228,24 @@ float ManagementWindow::RenderComponentSettingsPage(ui::Canvas& canvas, const Re
       }
     }
     if (!have_value) value = widget::FieldValue(widget, field);
+    if (field.type == widget::FieldType::kBool) {
+      DrawToggleRow(canvas, id, RectF{area.left, y, area.right, y + 44.0f},
+                    WF(field.label), L"", value == "1");
+      y += 50.0f;
+      continue;
+    }
     canvas.DrawText(WF(field.label),
                     RectF{area.left, y + 7.0f, area.left + label_width - 6.0f, y + 30.0f},
                     ui::CaptionStyle(tokens()), palette.secondary);
     const RectF control{area.left + label_width, y, area.right, y + 34.0f};
-    if (field.type == widget::FieldType::kBool) {
-      DrawToggleRow(canvas, id, RectF{area.left, y, area.right, y + 44.0f},
-                    WF(field.label), WF(i18n::S::kToggleOn) + L" / " +
-                                         WF(i18n::S::kToggleOff),
-                    value == "1");
-      y += 50.0f;
-      continue;
-    }
     if (field.type == widget::FieldType::kChoice) {
       params_anchor_ = control;
       DrawSelector(canvas, id, control, ChoiceText(field, value));
       y += 42.0f;
       continue;
     }
-    DrawTextInput(canvas, id, control, value);
+    DrawTextInput(canvas, id, control, value, false, false, field.maximum_length,
+                  error_field_ == id);
     y += 42.0f;
   }
   return y + property_scroll_ - area.top;
@@ -404,8 +408,28 @@ bool ManagementWindow::HandleComponentSettingAction(int id) {
                   return;
                 }
                 cJSON* child = cJSON_CreateObject();
+                std::string child_id;
+                for (int suffix = cJSON_GetArraySize(children); suffix < 1000; ++suffix) {
+                  child_id = container_id + ".child" + std::to_string(suffix);
+                  bool taken = false;
+                  for (int i = 0; i < cJSON_GetArraySize(children); ++i) {
+                    const cJSON* existing = cJSON_GetArrayItem(children, i);
+                    const cJSON* existing_id =
+                        existing ? cJSON_GetObjectItemCaseSensitive(existing, "id") : nullptr;
+                    if (cJSON_IsString(existing_id) && existing_id->valuestring &&
+                        child_id == existing_id->valuestring) {
+                      taken = true;
+                    }
+                  }
+                  if (!taken) break;
+                }
+                cJSON_AddStringToObject(child, "id", child_id.c_str());
                 cJSON_AddStringToObject(child, "type", type_name.c_str());
                 cJSON_AddItemToObject(child, "settings", cJSON_CreateObject());
+                if (updated.type == config::WidgetType::kStack) {
+                  cJSON_AddNumberToObject(child, "columns", updated.span_columns);
+                  cJSON_AddNumberToObject(child, "rows", updated.span_rows);
+                }
                 if (updated.type == config::WidgetType::kGroup) {
                   bool occupied[4][4] = {};
                   for (int i = 0; i < cJSON_GetArraySize(children); ++i) {
@@ -558,10 +582,6 @@ float ManagementWindow::RenderLibraryPage(ui::Canvas& canvas, const RectF& viewp
   y += search_card.Height() + 12.0f;
 
   const std::vector<widget::Category> categories = widget::Categories();
-  const std::wstring category_value =
-      library_category_ < 0 || library_category_ >= static_cast<int>(categories.size())
-          ? WF(i18n::S::kLibraryAllCategories)
-          : WF(widget::CategoryLabel(categories[static_cast<size_t>(library_category_)]));
   const std::vector<ScreenView> screens = host_->Screens();
   if (screen_id_.empty()) {
     const ScreenView* preferred = nullptr;
@@ -574,13 +594,44 @@ float ManagementWindow::RenderLibraryPage(ui::Canvas& canvas, const RectF& viewp
   std::wstring screen_value = screen_id_.empty()
                                   ? (screens.empty() ? L"-" : W(screens.front().label))
                                   : W(screen_id_);
+  const int category_columns = viewport.Width() >= 520.0f ? 3 : 2;
+  const float category_gap = 8.0f;
+  const float category_chip_width =
+      (viewport.Width() - 28.0f - category_gap * (category_columns - 1)) / category_columns;
+  const int category_count = static_cast<int>(categories.size()) + 1;
+  const int category_rows = (category_count + category_columns - 1) / category_columns;
+  const float category_card_height = 16.0f + category_rows * 36.0f + 10.0f;
+  const RectF category_card{viewport.left, y, viewport.right, y + category_card_height};
+  DrawCard(canvas, category_card);
+  for (int index = 0; index < category_count; ++index) {
+    const int column = index % category_columns;
+    const int row = index / category_columns;
+    const RectF chip{category_card.left + 14.0f + column * (category_chip_width + category_gap),
+                     category_card.top + 8.0f + row * 36.0f,
+                     category_card.left + 14.0f + column * (category_chip_width + category_gap) +
+                         category_chip_width,
+                     category_card.top + 38.0f + row * 36.0f};
+    const bool all = index == 0;
+    const int category_index = index - 1;
+    const bool selected = all ? library_category_ < 0 : library_category_ == category_index;
+    const std::wstring label = all ? WF(i18n::S::kLibraryAllCategories)
+                                   : WF(widget::CategoryLabel(
+                                         categories[static_cast<size_t>(category_index)]));
+    ui::ControlState state;
+    state.selected = selected;
+    state.hover = hover_id_ == kLibCategoryBase + index;
+    state.pressed = pressed_id_ == kLibCategoryBase + index;
+    ui::DrawButton(canvas, palette, chip, label, state, ui::ButtonKind::kSecondary,
+                   tokens().radii.control);
+    AddHit(kLibCategoryBase + index, chip, label, L"radio");
+    focus_order_.push_back(kLibCategoryBase + index);
+  }
+  y += category_card.Height() + 12.0f;
+
   const RectF filter_card{viewport.left, y, viewport.right, y + 52.0f};
   DrawCard(canvas, filter_card);
-  library_category_anchor_ = RectF{filter_card.left + 14.0f, filter_card.top + 10.0f,
-                                   filter_card.left + 190.0f, filter_card.top + 42.0f};
-  library_screen_anchor_ = RectF{filter_card.left + 202.0f, filter_card.top + 10.0f,
+  library_screen_anchor_ = RectF{filter_card.left + 14.0f, filter_card.top + 10.0f,
                                  filter_card.right - 14.0f, filter_card.top + 42.0f};
-  DrawSelector(canvas, kLibCategory, library_category_anchor_, category_value);
   DrawSelector(canvas, kLibScreen, library_screen_anchor_, screen_value);
   y += filter_card.Height() + 12.0f;
 
@@ -595,7 +646,7 @@ float ManagementWindow::RenderLibraryPage(ui::Canvas& canvas, const RectF& viewp
       const std::string needle = LowerAscii(library_search_);
       const std::string name = LowerAscii(i18n::T(definition.name));
       if (LowerAscii(definition.type_name).find(needle) == std::string::npos &&
-          name.find(needle) == std::string::npos && needle.find("ai") == std::string::npos) {
+          name.find(needle) == std::string::npos) {
         continue;
       }
     }
@@ -676,7 +727,7 @@ float ManagementWindow::RenderLibraryPage(ui::Canvas& canvas, const RectF& viewp
                      !supported);
   }
   const int rows = library_visible_.empty()
-                       ? 1
+                       ? 0
                        : (static_cast<int>(library_visible_.size()) + columns - 1) / columns;
   y += static_cast<float>(rows) * (card_height + gap);
   if (library_visible_.empty()) {
@@ -926,16 +977,25 @@ float ManagementWindow::RenderServicesPage(ui::Canvas& canvas, const RectF& view
                          form.top + 34.0f},
                    WF(i18n::S::kAiConnectionForm), L"");
   float field = form.top + 40.0f;
-  const float label_width = 128.0f;
-  const float input_x = form.left + 16.0f + label_width;
-  const float input_width = form.right - input_x - 16.0f;
   const float control_height = ui_standard::ControlHeight(tokens());
+  // 设置行由 DirectWrite 真实测量文字高度后交给 ui_standard 布局；窄窗口自动
+  // 改为标签在上、操作区在下，避免左标签压到右侧输入框。
   auto field_row = [&](const std::wstring& label) {
+    const float available = std::max(1.0f, form.Width());
+    const float measured =
+        std::max(20.0f, canvas.MeasureText(label, ui::BodyStyle(tokens()), available * 0.45f)
+                            .height);
+    const ui_standard::RowLayout row = ui_standard::LayoutSettingRow(
+        available, ui_standard::Metrics(tokens()), measured, control_height);
+    const float top = field;
     canvas.DrawText(label,
-                    RectF{form.left + 16.0f, field + 6.0f, input_x - 8.0f, field + 26.0f},
+                    RectF{form.left + row.text.left, top + row.text.top,
+                          form.left + row.text.right, top + row.text.bottom},
                     ui::BodyStyle(tokens()), palette.text);
-    const RectF input{input_x, field, input_x + input_width, field + control_height};
-    field += control_height + 8.0f;
+    const RectF input{form.left + row.action.left, top + row.action.top,
+                      form.left + row.action.right,
+                      top + row.action.top + std::max(control_height, row.action.Height())};
+    field += std::max(row.height, control_height + 12.0f);
     return input;
   };
   DrawTextInput(canvas, kAiNameEdit, field_row(WF(i18n::S::kAiName)), ai_draft_.name);
@@ -955,22 +1015,22 @@ float ManagementWindow::RenderServicesPage(ui::Canvas& canvas, const RectF& view
                 WF(i18n::S::kAiThinkingOn) + L" / " + WF(i18n::S::kAiThinkingOff),
                 ai_draft_.thinking);
   field += 50.0f;
-  const bool has_key = service->Config().HasCredential(ai_draft_.id);
-  canvas.DrawText(WF(i18n::S::kAiKey),
-                  RectF{form.left + 16.0f, field + 6.0f, input_x - 8.0f, field + 26.0f},
-                  ui::BodyStyle(tokens()), palette.text);
-  const RectF key_input{input_x, field, input_x + input_width, field + control_height};
+  const bool has_key = service->Config().HasCredential(ai_draft_);
+  const RectF key_input = field_row(WF(i18n::S::kAiKey));
   DrawTextInput(canvas, kAiKeyEdit, key_input, "");
   canvas.DrawText(has_key ? WF(i18n::S::kAiKeyConfigured) : WF(i18n::S::kAiKeyMissing),
-                  RectF{form.left + 16.0f, field + control_height + 4.0f,
-                        form.right - 16.0f, field + control_height + 24.0f},
+                  RectF{form.left + 16.0f, field - 2.0f, form.right - 16.0f, field + 18.0f},
                   ui::CaptionStyle(tokens()),
                   has_key ? palette.success : palette.secondary);
-  field += control_height + 34.0f;
+  field += 24.0f;
   const ai::ProbeState probe = host_->Ai() ? host_->Ai()->probe() : ai::ProbeState{};
   if (probe.connection_id == ai_selected_id_ && (probe.running || !probe.message.empty())) {
-    std::wstring text = probe.running ? WF(i18n::S::kCommonWorking) : W(probe.message);
-    if (!probe.running && !probe.models.empty()) {
+    std::wstring text = probe.running
+                            ? WF(i18n::S::kCommonWorking)
+                            : (probe.kind == ai::ProbeState::Kind::kModels ? L"模型发现 · "
+                                                                          : L"真实响应 · ") +
+                                  W(probe.message);
+    if (!probe.running && probe.kind == ai::ProbeState::Kind::kModels && !probe.models.empty()) {
       text += L"  ";
       for (size_t i = 0; i < probe.models.size() && i < 5; ++i) {
         if (i) text += L", ";
@@ -992,7 +1052,11 @@ float ManagementWindow::RenderServicesPage(ui::Canvas& canvas, const RectF& view
   DrawActionButton(canvas, kAiTest,
                    RectF{form.left + 160.0f, form.bottom - 44.0f, form.left + 280.0f,
                          form.bottom - 14.0f},
-                   WF(i18n::S::kAiTest), ui::ButtonKind::kSecondary, false);
+                   WF(i18n::S::kAiTest), ui::ButtonKind::kSecondary);
+  DrawActionButton(canvas, kAiRespond,
+                   RectF{form.left + 290.0f, form.bottom - 44.0f, form.left + 430.0f,
+                         form.bottom - 14.0f},
+                   L"真实响应测试", ui::ButtonKind::kSecondary);
   y += form.Height() + 12.0f;
 
   const RectF weather_card{viewport.left, y, viewport.right, y + 76.0f};
@@ -1192,6 +1256,7 @@ bool ManagementWindow::HandlePageAction(int id) {
       return true;
     }
     ai::Config& config = service->Config().mutable_config();
+    const ai::Config previous_config = config;
     bool replaced = false;
     for (ai::Connection& item : config.connections) {
       if (item.id == connection.id) {
@@ -1211,6 +1276,8 @@ bool ManagementWindow::HandlePageAction(int id) {
     }
     std::string save_error;
     if (!service->Config().Save(&save_error)) {
+      // 保存失败不发布候选：恢复已保存的基线，草稿仍留在表单中。
+      config = previous_config;
       page_status_ = "保存连接失败: " + save_error;
       page_status_error_ = true;
       Invalidate();
@@ -1225,7 +1292,7 @@ bool ManagementWindow::HandlePageAction(int id) {
         edits_.count(kAiKeyEdit) != 0 ? TrimAscii(ReadEdit(kAiKeyEdit)) : std::string();
     if (!key.empty()) {
       std::string key_error;
-      if (!service->Config().SetCredential(connection.id, key, &key_error)) {
+      if (!service->Config().SetCredential(connection, key, &key_error)) {
         page_status_ = "密钥未保存: " + key_error;
         page_status_error_ = true;
       } else if (edits_.count(kAiKeyEdit) != 0) {
@@ -1239,12 +1306,14 @@ bool ManagementWindow::HandlePageAction(int id) {
     ai::Service* service = host_->Ai();
     if (!service || ai_selected_id_.empty()) return true;
     ai::Config& config = service->Config().mutable_config();
+    const ai::Config previous_config = config;
     config.default_connection = ai_selected_id_;
     for (ai::Connection& item : config.connections) {
       item.is_default = item.id == ai_selected_id_;
     }
     std::string save_error;
     if (!service->Config().Save(&save_error)) {
+      config = previous_config;
       page_status_ = save_error;
       page_status_error_ = true;
     } else {
@@ -1258,7 +1327,17 @@ bool ManagementWindow::HandlePageAction(int id) {
     ai::Service* service = host_->Ai();
     if (!service || ai_selected_id_.empty()) return true;
     ai::Config& config = service->Config().mutable_config();
+    const ai::Config previous_config = config;
     const std::string removed = ai_selected_id_;
+    ai::Connection removed_connection;
+    bool found_removed = false;
+    for (const ai::Connection& connection : config.connections) {
+      if (connection.id == removed) {
+        removed_connection = connection;
+        found_removed = true;
+        break;
+      }
+    }
     config.connections.erase(
         std::remove_if(config.connections.begin(), config.connections.end(),
                        [&](const ai::Connection& connection) {
@@ -1266,34 +1345,39 @@ bool ManagementWindow::HandlePageAction(int id) {
                        }),
         config.connections.end());
     if (config.default_connection == removed) config.default_connection.clear();
-    service->Config().DeleteCredential(removed);
     std::string save_error;
     if (!service->Config().Save(&save_error)) {
+      config = previous_config;
       page_status_ = save_error;
       page_status_error_ = true;
-    } else {
-      page_status_ = "已删除连接；默认连接需要重新选择";
-      page_status_error_ = false;
+      Invalidate();
+      return true;
     }
+    if (found_removed) service->Config().DeleteCredential(removed_connection);
+    page_status_ = "已删除连接；默认连接需要重新选择";
+    page_status_error_ = false;
     ai_selected_id_.clear();
     ai_draft_ = ai::Connection{};
     ai_draft_new_ = false;
     Invalidate();
     return true;
   }
-  if (id == kAiTest) {
-    if (ai_selected_id_.empty()) {
+  if (id == kAiTest || id == kAiRespond) {
+    if (ai_selected_id_.empty() || ai_draft_new_) {
       page_status_ = "请先保存连接再测试";
       page_status_error_ = true;
       Invalidate();
       return true;
     }
+    const ai::ProbeState::Kind kind = id == kAiRespond ? ai::ProbeState::Kind::kResponse
+                                                       : ai::ProbeState::Kind::kModels;
     std::string probe_error;
-    if (!host_->Ai() || !host_->Ai()->StartProbe(ai_selected_id_, &probe_error)) {
+    if (!host_->Ai() || !host_->Ai()->StartProbe(ai_selected_id_, &probe_error, kind)) {
       page_status_ = probe_error.empty() ? "无法开始连接测试" : probe_error;
       page_status_error_ = true;
     } else {
-      page_status_ = "正在测试连接…";
+      page_status_ = kind == ai::ProbeState::Kind::kModels ? "正在获取模型列表…"
+                                                           : "正在发送真实响应测试…";
       page_status_error_ = false;
     }
     Invalidate();
@@ -1304,20 +1388,11 @@ bool ManagementWindow::HandlePageAction(int id) {
     return true;
   }
   const std::vector<widget::Category> categories = widget::Categories();
-  if (id == kLibCategory) {
-    std::vector<PopupEntry> entries;
-    entries.push_back({WF(i18n::S::kLibraryAllCategories), "all", library_category_ < 0});
-    for (size_t i = 0; i < categories.size(); ++i) {
-      entries.push_back({WF(widget::CategoryLabel(categories[i])),
-                         std::to_string(i),
-                         library_category_ == static_cast<int>(i)});
-    }
-    OpenPopup(kLibCategory, library_category_anchor_, std::move(entries),
-              library_category_ < 0 ? 0 : library_category_ + 1,
-              [this](const std::string& value) {
-                library_category_ = value == "all" ? -1 : std::atoi(value.c_str());
-                Invalidate();
-              });
+  if (id >= kLibCategoryBase && id < kLibCategoryBase +
+                                        static_cast<int>(categories.size()) + 1) {
+    library_category_ = id == kLibCategoryBase ? -1 : id - kLibCategoryBase - 1;
+    scroll_[1] = 0.0f;
+    Invalidate();
     return true;
   }
   if (id == kLibScreen) {

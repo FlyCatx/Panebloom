@@ -8,6 +8,8 @@
 
 namespace dw::ui {
 
+inline constexpr float kWidgetCornerRadius = 26.0f;
+
 // 功能：按用户约定的三次贝塞尔控制点创建圆角矩形几何。
 // 参数：factory 为借用引用；bounds 使用 DIP；radius 为请求半径，内部限制为短边一半。
 // 返回：成功时 *out_geometry 归调用方所有；失败时置空并返回 HRESULT。

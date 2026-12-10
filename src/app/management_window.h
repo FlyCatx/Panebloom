@@ -30,11 +30,14 @@ constexpr int kScreenApply = 20430;
 // 功能：组件库类型卡与添加按钮 ID，自测与页面共用。
 constexpr int kLibTypeBase = 20100;
 constexpr int kLibAdd = 20220;
+constexpr int kLibCategoryBase = 20020;
 // 功能：AI 连接页动作 ID；自测与页面渲染共用。
 constexpr int kAiAdd = 21020;
 constexpr int kAiDelete = 21021;
 constexpr int kAiSave = 21023;
 constexpr int kAiTest = 21024;
+// 真实最小回答测试；与 GET 模型列表分开，结果核对已保存 revision。
+constexpr int kAiRespond = 21025;
 // 功能：配置方案保存/删除动作 ID；自测与页面渲染共用。
 constexpr int kSchemeSave = 20300;
 constexpr int kSchemeDeleteBase = 20330;
@@ -302,10 +305,7 @@ class ManagementWindow : public ui::Window {
   int page_ = 0;
   int property_tab_ = 0;
   std::string selected_widget_id_;
-  std::string monitor_value_;
-  std::string anchor_value_;
   std::string todo_list_value_;
-  std::string data_layout_value_;
   std::vector<std::string> todo_list_ids_;
   std::vector<std::string> widget_ids_;
   std::map<std::string, WidgetDraft> drafts_;
@@ -346,7 +346,6 @@ class ManagementWindow : public ui::Window {
   int library_size_columns_ = 2;
   int library_size_rows_ = 2;
   config::WidgetType library_type_ = config::WidgetType::kClock;
-  ui::RectF library_category_anchor_;
   ui::RectF library_screen_anchor_;
   ui::RectF params_anchor_;
   ui::RectF container_anchor_;

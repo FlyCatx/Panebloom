@@ -272,7 +272,7 @@ LRESULT ChatWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM
     case WM_COMMAND:
       if (LOWORD(wparam) == 101) SendCurrent();
       if (LOWORD(wparam) == 102) {
-        if (service_) service_->Stop();
+        if (service_) service_->StopConversation(conversation_id_);
         Refresh();
       }
       return 0;

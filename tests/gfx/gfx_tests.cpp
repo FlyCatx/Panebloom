@@ -20,6 +20,7 @@
 #include "gfx/render_device.h"
 #include "gfx/surface.h"
 #include "gfx/wallpaper.h"
+#include "gfx/wallpaper_host.h"
 #include "scene/scene.h"
 
 using namespace dw;
@@ -326,7 +327,7 @@ TEST_CASE(HostImageCacheDecodesOffThreadAndReusesResult) {
   cache.Stop();
 }
 
-TEST_CASE(GlassMaterialRunsGpuPathAndProducesPixels) {
+TEST_CASE(GlassMaterialRefractsBeforeGaussianAndAddsSharpHighlight) {
   CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
   gfx::RenderDevice device;
   std::string error;
@@ -342,7 +343,7 @@ TEST_CASE(GlassMaterialRunsGpuPathAndProducesPixels) {
   for (UINT y = 0; y < image->height; ++y) {
     for (UINT x = 0; x < image->width; ++x) {
       uint8_t* pixel = image->bgra.data() + y * image->pitch + x * 4;
-      pixel[0] = static_cast<uint8_t>(255 - x * 4);  // B
+      pixel[0] = static_cast<uint8_t>((x / 3 % 2) * 255);  // B
       pixel[1] = static_cast<uint8_t>(x * 2);        // G
       pixel[2] = static_cast<uint8_t>(x * 4);        // R
       pixel[3] = 255;
@@ -380,9 +381,14 @@ TEST_CASE(GlassMaterialRunsGpuPathAndProducesPixels) {
   std::vector<uint8_t> pixels;
   UINT width = 0;
   UINT height = 0;
+  // 梯度边缘用于验证真正的高斯卷积；先关掉光学参数建立同位置对照。
+  params.refraction = 0;
+  params.tint = 0;
+  params.highlight = 0;
   const bool drawn = render_glass(0.0f, &pixels, &width, &height, &error);
   CHECK(drawn);
   CHECK(backdrop.glass_supported());
+  CHECK(backdrop.glass_csharp_used());
   CHECK_EQ(width, 64u);
   CHECK_EQ(height, 64u);
   bool has_visible = false;
@@ -390,6 +396,54 @@ TEST_CASE(GlassMaterialRunsGpuPathAndProducesPixels) {
     if (pixels[i + 3] != 0) has_visible = true;
   }
   CHECK(has_visible);
+  const size_t left = (static_cast<size_t>(width) * (height / 2) + 1) * 4 + 2;
+  const size_t middle = (static_cast<size_t>(width) * (height / 2) + width / 2) * 4 + 2;
+  std::vector<uint8_t> softened;
+  params.blur = 6;
+  CHECK(render_glass(0.0f, &softened, &width, &height, &error));
+  CHECK(softened[left] > pixels[left]);
+  CHECK(std::abs(static_cast<int>(softened[middle]) - pixels[middle]) <= 2);
+  params.refraction = 10;
+  CHECK(render_glass(0.0f, &pixels, &width, &height, &error));
+  // Compare with a Gaussian convolution of the already refracted image.
+  params.blur = 0;
+  std::vector<uint8_t> refracted;
+  CHECK(render_glass(0.0f, &refracted, &width, &height, &error));
+  params.blur = 1;
+  std::vector<uint8_t> blurred_refraction;
+  CHECK(render_glass(0.0f, &blurred_refraction, &width, &height, &error));
+  CHECK_EQ(refracted.size(), blurred_refraction.size());
+  int greatest_error = 0;
+  for (int y = 3; y < 12; ++y) {
+    for (int x = 3; x < 61; ++x) {
+      double sum = 0;
+      double weight_sum = 0;
+      for (int dy = -3; dy <= 3; ++dy) {
+        for (int dx = -3; dx <= 3; ++dx) {
+          const double weight = std::exp(-0.5 * (dx * dx + dy * dy));
+          sum += weight * refracted.at(((y + dy) * width + x + dx) * 4);
+          weight_sum += weight;
+        }
+      }
+      const int actual = blurred_refraction.at((y * width + x) * 4);
+      greatest_error = std::max(greatest_error,
+          std::abs(actual - static_cast<int>(std::lround(sum / weight_sum))));
+    }
+  }
+  CHECK(greatest_error <= 2);
+  const size_t edge_green = (width / 2) * 4 + 1;
+  params.highlight = 1;
+  std::vector<uint8_t> lit_blurred;
+  CHECK(render_glass(0.0f, &lit_blurred, &width, &height, &error));
+  params.blur = 0;
+  std::vector<uint8_t> lit_sharp;
+  CHECK(render_glass(0.0f, &lit_sharp, &width, &height, &error));
+  const int highlight = lit_sharp.at(edge_green) - refracted.at(edge_green);
+  CHECK(highlight > 5);
+  const size_t corner_green = (3 * width + 3) * 4 + 1;
+  CHECK(lit_sharp.at(corner_green) - refracted.at(corner_green) > 10);
+  CHECK_EQ(lit_blurred.at(edge_green) - blurred_refraction.at(edge_green), highlight);
+  params.highlight = 0;
   std::vector<uint8_t> dispersed;
   UINT dispersed_width = 0;
   UINT dispersed_height = 0;
@@ -529,4 +583,134 @@ TEST_CASE(ControlledDeviceDomainRebuildRestoresRendering) {
   device.Shutdown();
   DestroyWindow(hwnd);
   CoUninitialize();
+}
+
+TEST_CASE(WallpaperFrameFingerprintDetectsContentChange) {
+  std::vector<uint8_t> first(64 * 64 * 4, 0);
+  for (size_t index = 0; index < first.size(); index += 4) {
+    first[index] = static_cast<uint8_t>((index / 4) * 3);
+  }
+  const uint64_t baseline = gfx::FrameFingerprint(first, 64, 64, 64 * 4);
+  CHECK(baseline != 0);
+  CHECK_EQ(baseline, gfx::FrameFingerprint(first, 64, 64, 64 * 4));
+  std::vector<uint8_t> second = first;
+  second[0] = static_cast<uint8_t>(second[0] + 200);
+  CHECK(gfx::FrameFingerprint(second, 64, 64, 64 * 4) != baseline);
+  // 空帧或非法 pitch 返回 0，调用方据此跳过重复帧比较。
+  CHECK_EQ(gfx::FrameFingerprint({}, 0, 0, 0), static_cast<uint64_t>(0));
+  CHECK_EQ(gfx::FrameFingerprint(first, 64, 64, 4), static_cast<uint64_t>(0));
+}
+
+TEST_CASE(LiveWallpaperInjectedFramesFeedGlassSampling) {
+  CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  gfx::RenderDevice device;
+  std::string error;
+  CHECK(device.Initialize(&error));
+  gfx::WallpaperBackdrop backdrop;
+  backdrop.Initialize(&device);
+  auto image = std::make_shared<gfx::WallpaperImage>();
+  image->path = L"live-static.png";
+  image->width = 64;
+  image->height = 64;
+  image->pitch = 64 * 4;
+  image->bgra.assign(static_cast<size_t>(image->pitch) * image->height, 90);
+  for (size_t index = 3; index < image->bgra.size(); index += 4) image->bgra[index] = 255;
+  gfx::WallpaperMonitor monitor;
+  monitor.rect = RECT{0, 0, 64, 64};
+  monitor.dpi = 96;
+  monitor.wallpaper = L"live-static.png";
+  monitor.position = 2;
+  monitor.key = L"live-test";
+  gfx::WallpaperSource source;
+  source.request_id = 1;
+  source.ok = true;
+  source.monitors.push_back(monitor);
+  source.images.push_back(image);
+  backdrop.SetSourceForTesting(std::move(source));
+  CHECK(backdrop.Prepare());
+  HWND hwnd = CreateTestWindow(false, 64, 64);
+  CHECK(hwnd != nullptr);
+  std::unique_ptr<gfx::Surface> surface;
+  CHECK(device.CreateSurface(hwnd, true, 64, 64, 96.0f, &surface, &error));
+  gfx::WallpaperBackdrop::GlassParams params;
+  const auto render = [&](std::vector<uint8_t>* output, bool plain = false) {
+    UINT width = 0;
+    UINT height = 0;
+    return surface->DrawCallbackAndCapture(
+        [&](ID2D1RenderTarget* target, std::string* draw_error) {
+          if (plain) return backdrop.Draw(target, RECT{0, 0, 64, 64}, 96.0f, draw_error);
+          return backdrop.DrawGlass(target, RECT{0, 0, 64, 64}, 96.0f, 64.0f, 64.0f, 12.0f,
+                                    params, draw_error);
+        },
+        output, &width, &height, &error);
+  };
+  const auto average_luma = [](const std::vector<uint8_t>& pixels) {
+    double sum = 0.0;
+    size_t count = 0;
+    for (size_t index = 0; index + 3 < pixels.size(); index += 4) {
+      sum += pixels[index] * 0.114 + pixels[index + 1] * 0.587 + pixels[index + 2] * 0.299;
+      ++count;
+    }
+    return count == 0 ? 0.0 : sum / static_cast<double>(count);
+  };
+  std::vector<uint8_t> dark(static_cast<size_t>(64) * 64 * 4, 0);
+  CHECK(backdrop.InjectLiveFrameForTesting(dark, 64, 64));
+  std::vector<uint8_t> dark_pixels;
+  CHECK(render(&dark_pixels));
+  const double dark_luma = average_luma(dark_pixels);
+  std::vector<uint8_t> bright(static_cast<size_t>(64) * 64 * 4, 255);
+  CHECK(backdrop.InjectLiveFrameForTesting(bright, 64, 64));
+  std::vector<uint8_t> bright_pixels;
+  CHECK(render(&bright_pixels));
+  const double bright_luma = average_luma(bright_pixels);
+  // 注入帧变化必须改变玻璃采样结果，否则说明动态帧没有进入 C# 材质。
+  CHECK(bright_luma > dark_luma + 40.0);
+  CHECK(render(&bright_pixels, true));
+  CHECK(backdrop.InjectLiveFrameForTesting(dark, 64, 64));
+  CHECK(render(&dark_pixels, true));
+  CHECK(average_luma(bright_pixels) > average_luma(dark_pixels) + 40.0);
+  CHECK(backdrop.live_active());
+  surface.reset();
+  DestroyWindow(hwnd);
+  backdrop.Shutdown();
+  device.Shutdown();
+  CoUninitialize();
+}
+
+TEST_CASE(WidgetMaskClipsOpaqueForegroundAtFractionalDpi) {
+  gfx::RenderDevice device;
+  std::string error;
+  CHECK(device.Initialize(&error));
+  HWND hwnd = CreateTestWindow(true, 96, 96);
+  CHECK(hwnd != nullptr);
+  std::unique_ptr<gfx::Surface> surface;
+  CHECK(device.CreateSurface(hwnd, false, 96, 96, 144.0f, &surface, &error));
+  scene::Scene foreground;
+  scene::Command panel;
+  panel.op = scene::Op::kRect;
+  panel.width = 64;
+  panel.height = 64;
+  foreground.commands.push_back(panel);
+  CHECK(surface->DrawWithMaskedBackground(
+      [](ID2D1RenderTarget*, std::string*) { return true; }, foreground, 64, 64, 26, &error));
+  std::vector<uint8_t> bgra;
+  UINT width = 0;
+  UINT height = 0;
+  CHECK(surface->CaptureBgra(&bgra, &width, &height, &error));
+  CHECK_EQ(bgra[3], static_cast<uint8_t>(0));
+  CHECK_EQ(bgra[(width * (height / 2) + width / 2) * 4 + 3], static_cast<uint8_t>(255));
+  int partial[4]{};
+  for (UINT y = 0; y < height; ++y) {
+    for (UINT x = 0; x < width; ++x) {
+      const auto pixel = (y * width + x) * 4;
+      const auto alpha = bgra[pixel + 3];
+      if (alpha > 0 && alpha < 255) {
+        ++partial[(x >= width / 2 ? 1 : 0) + (y >= height / 2 ? 2 : 0)];
+      }
+      CHECK(bgra[pixel] <= alpha && bgra[pixel + 1] <= alpha && bgra[pixel + 2] <= alpha);
+    }
+  }
+  for (int count : partial) CHECK(count >= 4);
+  surface.reset();
+  DestroyWindow(hwnd);
 }

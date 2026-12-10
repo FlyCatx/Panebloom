@@ -18,10 +18,12 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <span>
 #include <string>
 #include <vector>
 
 #include "app/input_dialog.h"
+#include "app/layout_service.h"
 #include "app/scene_builder.h"
 #include "common/json.h"
 #include "common/log.h"
@@ -30,6 +32,7 @@
 #include "common/time_util.h"
 #include "cJSON.h"
 #include "i18n/localization.h"
+#include "gfx/scene_painter.h"
 #include "ui/controls.h"
 #include "ui/geometry.h"
 #include "widget/registry.h"
@@ -73,14 +76,33 @@ constexpr int kLocateProp = 317;
 
 constexpr int kDraggable = 320;
 constexpr int kReadOnly = 321;
-constexpr int kLayerNormal = 323;
-constexpr int kLayerTopmost = 324;
-constexpr int kLayerDesktop = 325;
 
 constexpr int kMonitorSelect = 330;
-constexpr int kAnchorSelect = 331;
+constexpr int kGridSpanSelect = 331;
 constexpr int kTodoSelect = 332;
 constexpr int kDataLayoutSelect = 333;
+constexpr int kClockFaceSelect = 334;
+constexpr int kDataMetricSelect = 335;
+constexpr int kShowcaseDefaults = 336;
+constexpr int kClockNumbersToggle = 337;
+constexpr int kDataRowUpBase = 13000;
+constexpr int kDataRowDownBase = 13020;
+constexpr int kDataRowRemoveBase = 13040;
+constexpr int kMaxMetricRows = 12;
+
+struct DisplayChoice {
+  const char* value;
+  S name;
+};
+constexpr DisplayChoice kClockFaces[] = {
+    {"auto", S::kClockFaceAuto}, {"digital", S::kClockFaceDigital},
+    {"analog", S::kTypeAnalogClock},
+    {"ticks", S::kClockFaceTicks}, {"split", S::kClockFaceSplit}};
+constexpr DisplayChoice kPrimaryMetrics[] = {
+    {"cpu.usage", S::kDataCpu}, {"memory.usage", S::kDataRam},
+    {"memory.used", S::kDataUsed},
+    {"net.rx", S::kDataDownload}, {"net.tx", S::kDataUpload},
+    {"battery.percent", S::kDataBattery}};
 
 constexpr int kNameEdit = 400;
 constexpr int kFontFamilyEdit = 401;
@@ -88,11 +110,8 @@ constexpr int kFontSizeEdit = 402;
 constexpr int kTextColorEdit = 403;
 constexpr int kBgColorEdit = 404;
 constexpr int kBgOpacityEdit = 405;
-constexpr int kRadiusEdit = 406;
-constexpr int kOffsetXEdit = 407;
-constexpr int kOffsetYEdit = 408;
-constexpr int kWidthEdit = 409;
-constexpr int kHeightEdit = 410;
+constexpr int kGridColumnEdit = 407;
+constexpr int kGridRowEdit = 408;
 constexpr int kContentTextEdit = 411;
 constexpr int kImagePathEdit = 412;
 constexpr int kDataTitleEdit = 413;
@@ -199,19 +218,18 @@ std::wstring AccessibleFieldName(int id) {
     case kTextColorEdit: return WF(S::kPropTextColor);
     case kBgColorEdit: return WF(S::kPropBgColor);
     case kBgOpacityEdit: return WF(S::kPropBgOpacity);
-    case kRadiusEdit: return WF(S::kPropRadius);
-    case kOffsetXEdit: return WF(S::kPropOffsetX);
-    case kOffsetYEdit: return WF(S::kPropOffsetY);
-    case kWidthEdit: return WF(S::kPropWidth);
-    case kHeightEdit: return WF(S::kPropHeight);
+    case kGridColumnEdit: return WF(S::kGridColumn);
+    case kGridRowEdit: return WF(S::kGridRow);
     case kContentTextEdit: return WF(S::kPropContent);
     case kImagePathEdit: return WF(S::kTypeImage);
     case kDataTitleEdit: return WF(S::kPropName);
     case kHotkeyEdit: return WF(S::kSettingsHotkey);
     case kMonitorSelect: return WF(S::kPropMonitor);
-    case kAnchorSelect: return WF(S::kPropAnchor);
+    case kGridSpanSelect: return WF(S::kGridSpan);
     case kTodoSelect: return WF(S::kPropTodoList);
-    case kDataLayoutSelect: return WF(S::kPropLayer);
+    case kDataLayoutSelect: return WF(S::kPropAppearance);
+    case kClockFaceSelect: return WF(S::kClockFace);
+    case kDataMetricSelect: return WF(S::kDataAddMetric);
     case kCountdownTargetEdit: return WF(S::kCountdownTarget);
     case kPomodoroFocusEdit: return WF(S::kPomodoroFocusMinutes);
     case kPomodoroShortEdit: return WF(S::kPomodoroShortMinutes);
@@ -332,6 +350,7 @@ void ManagementWindow::FocusWidget(const std::string& id) {
 
 void ManagementWindow::FocusContentTab() {
   property_tab_ = 0;
+  property_scroll_ = 0;
   focus_id_ = kPropTabBase;
   Invalidate();
 }
@@ -481,10 +500,7 @@ bool ManagementWindow::AnyDraftDirty() const {
 }
 
 void ManagementWindow::EnsurePropertyState(const config::Widget& widget) {
-  monitor_value_ = widget.monitor;
-  anchor_value_ = std::to_string(static_cast<int>(widget.anchor));
   todo_list_value_ = widget.list_id;
-  data_layout_value_ = widget.data_layout;
   opacity_value_ = widget.background_opacity >= 0 ? static_cast<float>(widget.background_opacity)
                                                   : 1.0f;
   scale_percent_ = 100;
@@ -501,7 +517,8 @@ void ManagementWindow::RebuildTodoIds() {
 
 void ManagementWindow::SelectWidget(const std::string& id) {
   selected_widget_id_ = id;
-  property_tab_ = std::min(property_tab_, 5);
+  const auto* widget = DraftWidget();
+  if (widget && widget::HasSettingsPreview(widget->type) && property_tab_ == 5) property_tab_ = 0;
   property_scroll_ = 0.0f;
   dirty_edits_.clear();
   opacity_from_slider_ = false;
@@ -1231,10 +1248,13 @@ void ManagementWindow::RenderDesktopProperties(ui::Canvas& canvas, const RectF& 
 
   const float tabs_top = panel.top + 82.0f;
   const float gap = 4.0f;
-  const float tab_width = (panel.Width() - 32.0f - gap * 5.0f) / 6.0f;
-  const S tabs[] = {S::kPropContentTab, S::kPropAppearanceTab, S::kPropPositionTab,
-                    S::kPropInteractionTab, S::kPropLayerTab, S::kPropParamsTab};
-  for (int i = 0; i < 6; ++i) {
+  const bool has_preview = widget::HasSettingsPreview(widget->type);
+  const int tab_count = has_preview ? 5 : 6;
+  const float tab_width = (panel.Width() - 32.0f - gap * (tab_count - 1)) / tab_count;
+  const S tabs[] = {has_preview ? S::kShowcaseSettings : S::kPropContentTab,
+                    S::kPropAppearanceTab, S::kPropPositionTab, S::kPropInteractionTab,
+                    S::kPropLayerTab, S::kPropParamsTab};
+  for (int i = 0; i < tab_count; ++i) {
     const int id = kPropTabBase + i;
     const RectF tab{panel.left + 16.0f + i * (tab_width + gap), tabs_top,
                     panel.left + 16.0f + i * (tab_width + gap) + tab_width,
@@ -1263,7 +1283,51 @@ void ManagementWindow::RenderDesktopProperties(ui::Canvas& canvas, const RectF& 
   property_form_ = form;
   canvas.PushClip(form);
   current_clip_ = form;
-  const float extent = RenderPropertiesForTab(canvas, form, property_tab_, *widget);
+  float preview_height = 0;
+  if (has_preview && property_tab_ == 0 && render_device_) {
+    config::Widget preview = *widget;
+    if (const WidgetDraft* draft = CurrentDraft()) {
+      const auto& fields = widget::Fields(preview.type);
+      for (size_t index = 0; index < fields.size(); ++index) {
+        const auto value = draft->fields.find(kComponentFieldBase + static_cast<int>(index));
+        if (value != draft->fields.end()) {
+          widget::SetFieldValue(&preview, fields[index], value->second, nullptr);
+        }
+      }
+    }
+    host_->UpdateWidgetPreviewSize(&preview);
+    const float width = static_cast<float>(std::max(1.0, preview.width));
+    const float height = static_cast<float>(std::max(1.0, preview.height));
+    const float scale = std::min({1.0f, form.Width() / width, 116.0f / height});
+    const float y = form.top - property_scroll_ + 6.0f;
+    const float x = form.left + (form.Width() - width * scale) / 2;
+    if (scale > 0 && form.top < y + height * scale && y < form.bottom) {
+      const float corner = std::max(ui::kWidgetCornerRadius,
+                                    static_cast<float>(host_->Theme().corner_radius));
+      canvas.PushRoundClip(RectF{x, y, x + width * scale, y + height * scale}, corner * scale);
+      auto* target = canvas.target();
+      D2D1::Matrix3x2F original;
+      target->GetTransform(&original);
+      target->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale) *
+                           D2D1::Matrix3x2F::Translation(x, y) * original);
+      gfx::ScenePainter painter(*render_device_, target, {},
+                                static_cast<float>(GetDpiForWindow(hwnd_)));
+      painter.DrawCommands(host_->BuildWidgetPreview(preview), nullptr);
+      target->SetTransform(original);
+      canvas.PopRoundClip();
+    }
+    preview_height = height * scale + 18;
+    if (widget::CanResetSettings(widget->type)) {
+      const float reset_y = y + height * scale + 8;
+      DrawActionButton(canvas, kShowcaseDefaults,
+                       RectF{form.left, reset_y, form.right, reset_y + 28},
+                       WF(S::kShowcaseReset), ui::ButtonKind::kSecondary);
+      preview_height += 32;
+    }
+  }
+  const RectF fields{form.left, form.top + preview_height, form.right, form.bottom};
+  const float extent = preview_height +
+      RenderPropertiesForTab(canvas, fields, property_tab_, *widget);
   current_clip_ = body_rect();
   canvas.PopClip();
   property_extent_ = extent;
@@ -1519,36 +1583,81 @@ float ManagementWindow::RenderPropertiesForTab(ui::Canvas& canvas, const RectF& 
           y += 38.0f;
           break;
         }
+        case config::WidgetType::kAnalogClock:
+        case config::WidgetType::kGlass:
+        case config::WidgetType::kControlCenter:
+          return RenderComponentSettingsPage(canvas, area, widget);
         case config::WidgetType::kClock: {
-          DrawToggleRow(canvas, kDraggable + 100,
-                        RectF{area.left, y, area.right, y + 34.0f}, WF(S::kClockShowDate),
-                        L"", widget.clock_show_date);
-          y += 36.0f;
-          DrawToggleRow(canvas, kDraggable + 101,
-                        RectF{area.left, y, area.right, y + 34.0f},
-                        WF(S::kClockShowWeekday), L"", widget.clock_show_weekday);
-          y += 36.0f;
-          DrawToggleRow(canvas, kDraggable + 102,
-                        RectF{area.left, y, area.right, y + 34.0f}, WF(S::kClockUse24h),
-                        L"", widget.clock_24h);
-          y += 36.0f;
-          DrawToggleRow(canvas, kDraggable + 103,
-                        RectF{area.left, y, area.right, y + 34.0f},
-                        WF(S::kClockShowSeconds), L"", widget.clock_show_seconds);
-          y += 40.0f;
+          const auto face = std::find_if(std::begin(kClockFaces), std::end(kClockFaces),
+              [&](const DisplayChoice& choice) { return widget.clock_face == choice.value; });
+          canvas.DrawText(WF(S::kClockFace), RectF{area.left, y, area.left + 92, y + 32},
+                          ui::CaptionStyle(tokens()), palette.secondary);
+          DrawSelector(canvas, kClockFaceSelect, RectF{area.left + 92, y, area.right, y + 32},
+                       WF(face == std::end(kClockFaces) ? S::kClockFaceAuto : face->name));
+          y += row_height;
+          const auto toggle = [&](int id, S label, bool enabled) {
+            DrawToggleRow(canvas, id, RectF{area.left, y, area.right, y + 34},
+                          WF(label), L"", enabled);
+            y += 36;
+          };
+          const bool analog = widget.clock_face == "analog" ||
+              (widget.clock_face == "auto" && widget.span_columns == 1 && widget.span_rows == 1);
+          if (analog) {
+            toggle(kClockNumbersToggle, S::kClockHideNumbers, widget.clock_hide_numbers);
+          } else {
+            if (widget.span_rows >= 2 || widget.clock_face == "split") {
+              toggle(kDraggable + 100, S::kClockShowDate, widget.clock_show_date);
+              toggle(kDraggable + 101, S::kClockShowWeekday, widget.clock_show_weekday);
+            }
+            toggle(kDraggable + 102, S::kClockUse24h, widget.clock_24h);
+          }
+          if (analog || (widget.span_rows >= 2 && widget.span_columns >= 2)) {
+            toggle(kDraggable + 103, analog ? S::kClockShowSecondHand : S::kClockShowSeconds,
+                   widget.clock_show_seconds);
+          }
           break;
         }
         case config::WidgetType::kData: {
           field(WF(S::kPropName), kDataTitleEdit, widget.text);
-          ui::TextStyle caption = ui::CaptionStyle(tokens());
+          const auto caption = ui::CaptionStyle(tokens());
           canvas.DrawText(WF(S::kPropAppearance),
-                          RectF{area.left, y + 6.0f, area.left + 88.0f, y + 30.0f}, caption,
+                          RectF{area.left, y + 6, area.left + 88, y + 30}, caption,
                           palette.secondary);
-          const bool detailed = data_layout_value_ == "detailed";
-          DrawSelector(canvas, kDataLayoutSelect,
-                       RectF{area.left + 92.0f, y, area.right, y + 32.0f},
-                       detailed ? WF(S::kDataDetailed) : WF(S::kDataCompact));
+          DrawSelector(canvas, kDataLayoutSelect, RectF{area.left + 92, y, area.right, y + 32},
+                       WF(widget.data_layout == "detailed" ? S::kDataDetailed : S::kDataCompact));
           y += row_height;
+          const std::vector<std::string> rows = widget.rows.empty()
+              ? std::vector<std::string>{"cpu.usage", "memory.usage"} : widget.rows;
+          canvas.DrawText(WF(S::kDataMetricOrder),
+                          RectF{area.left, y, area.right, y + 22}, caption, palette.secondary);
+          y += 24;
+          for (int index = 0; index < static_cast<int>(rows.size()); ++index) {
+            const auto metric = std::find_if(std::begin(kPrimaryMetrics), std::end(kPrimaryMetrics),
+                [&](const DisplayChoice& choice) { return rows[index] == choice.value; });
+            const auto name = metric == std::end(kPrimaryMetrics) ? Utf8ToUtf16(rows[index])
+                                                                 : WF(metric->name);
+            canvas.DrawText(std::to_wstring(index + 1) + L". " + name,
+                            RectF{area.left, y, area.right - 108, y + 28}, caption, palette.text);
+            DrawActionButton(canvas, kDataRowUpBase + index,
+                             RectF{area.right - 104, y, area.right - 74, y + 28},
+                             L"↑", ui::ButtonKind::kSecondary, index == 0);
+            DrawActionButton(canvas, kDataRowDownBase + index,
+                             RectF{area.right - 70, y, area.right - 40, y + 28},
+                             L"↓", ui::ButtonKind::kSecondary,
+                             index + 1 == static_cast<int>(rows.size()));
+            DrawActionButton(canvas, kDataRowRemoveBase + index,
+                             RectF{area.right - 36, y, area.right, y + 28},
+                             WF(S::kCommonDelete), ui::ButtonKind::kSecondary, rows.size() <= 1);
+            y += 34;
+          }
+          const bool available = std::any_of(std::begin(kPrimaryMetrics), std::end(kPrimaryMetrics),
+              [&](const DisplayChoice& choice) {
+                return std::find(rows.begin(), rows.end(), choice.value) == rows.end();
+              });
+          DrawActionButton(canvas, kDataMetricSelect, RectF{area.left, y, area.right, y + 30},
+                           WF(S::kDataAddMetric), ui::ButtonKind::kSecondary,
+                           !available || static_cast<int>(rows.size()) >= kMaxMetricRows);
+          y += 36;
           break;
         }
         case config::WidgetType::kText: {
@@ -1572,11 +1681,7 @@ float ManagementWindow::RenderPropertiesForTab(ui::Canvas& canvas, const RectF& 
           y += 38.0f;
           break;
         default:
-          canvas.DrawText(WF(S::kPropNothing),
-                          RectF{area.left, y, area.right, y + 30.0f},
-                          ui::BodyStyle(tokens()), palette.secondary);
-          y += 38.0f;
-          break;
+          return RenderComponentSettingsPage(canvas, area, widget);
       }
       break;
     }
@@ -1589,41 +1694,28 @@ float ManagementWindow::RenderPropertiesForTab(ui::Canvas& canvas, const RectF& 
       field(WF(S::kPropBgOpacity), kBgOpacityEdit,
             widget.background_opacity >= 0 ? FormatDouble(widget.background_opacity, 2)
                                            : std::string());
-      field(WF(S::kPropRadius), kRadiusEdit,
-            widget.panel_radius >= 0 ? FormatDouble(widget.panel_radius, 2) : std::string());
       break;
     }
     case 2: {
-      ui::TextStyle caption = ui::CaptionStyle(tokens());
+      const auto caption = ui::CaptionStyle(tokens());
       canvas.DrawText(WF(S::kPropMonitor),
-                      RectF{area.left, y + 6.0f, area.left + 88.0f, y + 30.0f}, caption,
-                      palette.secondary);
-      DrawSelector(canvas, kMonitorSelect,
-                   RectF{area.left + 92.0f, y, area.right, y + 32.0f},
-                   MonitorLabel(monitor_value_));
+                      RectF{area.left, y, area.left + 88, y + 32}, caption, palette.secondary);
+      DrawSelector(canvas, kMonitorSelect, RectF{area.left + 92, y, area.right, y + 32},
+                   MonitorLabel(widget.screen_id));
       y += row_height;
-      const int anchor_index = pending_anchor_ >= 0
-                                   ? pending_anchor_
-                                   : std::clamp(static_cast<int>(widget.anchor), 0, 8);
-      const S anchors[] = {S::kAnchorTopLeft, S::kAnchorTopCenter, S::kAnchorTopRight,
-                           S::kAnchorCenterLeft, S::kAnchorCenter, S::kAnchorCenterRight,
-                           S::kAnchorBottomLeft, S::kAnchorBottomCenter,
-                           S::kAnchorBottomRight};
-      canvas.DrawText(WF(S::kPropAnchor),
-                      RectF{area.left, y + 6.0f, area.left + 88.0f, y + 30.0f}, caption,
-                      palette.secondary);
-      DrawSelector(canvas, kAnchorSelect,
-                   RectF{area.left + 92.0f, y, area.right, y + 32.0f},
-                   WF(anchors[anchor_index]));
+      canvas.DrawText(WF(S::kGridSpan),
+                      RectF{area.left, y, area.left + 88, y + 32}, caption, palette.secondary);
+      DrawSelector(canvas, kGridSpanSelect, RectF{area.left + 92, y, area.right, y + 32},
+                   std::to_wstring(widget.span_columns) + L" × " +
+                   std::to_wstring(widget.span_rows));
       y += row_height;
-      two_fields(WF(S::kPropOffsetX), kOffsetXEdit, FormatDouble(widget.offset_x, 2),
-                 WF(S::kPropOffsetY), kOffsetYEdit, FormatDouble(widget.offset_y, 2));
-      two_fields(WF(S::kPropWidth), kWidthEdit, FormatDouble(widget.width, 2),
-                 WF(S::kPropHeight), kHeightEdit, FormatDouble(widget.height, 2));
-      DrawActionButton(canvas, kLocateProp,
-                       RectF{area.left, y, area.left + 110.0f, y + 28.0f},
-                       WF(S::kBtnLocate), ui::ButtonKind::kSecondary);
-      y += 36.0f;
+      two_fields(WF(S::kGridColumn), kGridColumnEdit, std::to_string(widget.grid_column + 1),
+                 WF(S::kGridRow), kGridRowEdit, std::to_string(widget.grid_row + 1));
+      if (widget.placement == "placed") {
+        DrawActionButton(canvas, kLocateProp, RectF{area.left, y, area.right, y + 28},
+                         WF(S::kBtnLocate), ui::ButtonKind::kSecondary);
+        y += 36;
+      }
       break;
     }
     case 3: {
@@ -1636,34 +1728,11 @@ float ManagementWindow::RenderPropertiesForTab(ui::Canvas& canvas, const RectF& 
       break;
     }
     case 4: {
-      const struct {
-        int id;
-        S label;
-        bool selected;
-      } layers[] = {
-          {kLayerNormal, S::kPropLayerOverlay,
-           widget.layer == config::LayerMode::kOverlay && !widget.topmost},
-          {kLayerTopmost, S::kPropLayerTopmost,
-           widget.layer == config::LayerMode::kOverlay && widget.topmost},
-          {kLayerDesktop, S::kPropLayerDesktop, widget.layer == config::LayerMode::kDesktop}};
-      for (const auto& layer : layers) {
-        const RectF row{area.left, y, area.right, y + 40.0f};
-        if (hover_id_ == layer.id) canvas.FillRoundRect(row, 7.0f, palette.hover);
-        ui::ControlState state;
-        state.hover = hover_id_ == layer.id;
-        state.focused = focus_id_ == layer.id;
-        ui::DrawRadio(canvas, palette,
-                      RectF{row.left + 8.0f, row.Center().y - 9.0f, row.left + 26.0f,
-                            row.Center().y + 9.0f},
-                      layer.selected, state);
-        ui::TextStyle body = ui::BodyStyle(tokens());
-        canvas.DrawText(WF(layer.label),
-                        RectF{row.left + 34.0f, row.top, row.right - 8.0f, row.bottom}, body,
-                        palette.text);
-        AddHit(layer.id, row, WF(layer.label), L"radio");
-        focus_order_.push_back(layer.id);
-        y += 40.0f;
-      }
+      auto text_style = ui::BodyStyle(tokens());
+      text_style.wrap = true;
+      canvas.DrawText(WF(S::kGridDesktopLayerHint),
+                      RectF{area.left, y, area.right, y + 54}, text_style, palette.secondary);
+      y += 58;
       break;
     }
     case 5:
@@ -2930,6 +2999,29 @@ void ManagementWindow::Activate(int id) {
     }
     return;
   }
+  if (id >= kDataRowUpBase && id < kDataRowRemoveBase + kMaxMetricRows) {
+    config::Widget* widget = DraftWidget();
+    if (!widget || widget->type != config::WidgetType::kData) return;
+    if (widget->rows.empty()) widget->rows = {"cpu.usage", "memory.usage"};
+    auto& rows = widget->rows;
+    const int base = id >= kDataRowRemoveBase ? kDataRowRemoveBase
+                    : id >= kDataRowDownBase ? kDataRowDownBase : kDataRowUpBase;
+    const int index = id - base;
+    const int count = static_cast<int>(rows.size());
+    if (index >= count) return;
+    if (base == kDataRowRemoveBase && count > 1) {
+      rows.erase(rows.begin() + index);
+    } else if (base == kDataRowDownBase && index + 1 < count) {
+      std::swap(rows[index], rows[index + 1]);
+    } else if (base == kDataRowUpBase && index > 0) {
+      std::swap(rows[index], rows[index - 1]);
+    } else {
+      return;
+    }
+    MarkDraftDirty();
+    Invalidate();
+    return;
+  }
   if (id >= kWidgetRowBase && id < kWidgetRowBase + 200) {
     const int index = id - kWidgetRowBase;
     if (index >= 0 && index < static_cast<int>(widget_ids_.size())) {
@@ -3048,6 +3140,18 @@ void ManagementWindow::Activate(int id) {
     case kDraftCancel: CancelDraft(); return;
     case kDraftApply: ApplyDraft(false); return;
     case kDraftSave: ApplyDraft(true); return;
+    case kShowcaseDefaults: {
+      WidgetDraft* draft = CurrentDraft();
+      if (!draft || !widget::ResetSettings(&draft->value)) return;
+      for (size_t i = 0; i < widget::Fields(draft->value.type).size(); ++i) {
+        draft->fields.erase(kComponentFieldBase + static_cast<int>(i));
+      }
+      error_field_ = 0;
+      DestroyNativeEdits();
+      MarkDraftDirty();
+      Invalidate();
+      return;
+    }
     case kNoteEdit: {
       const config::Widget* widget = SelectedWidget();
       if (widget && !widget->note_id.empty()) {
@@ -3098,28 +3202,14 @@ void ManagementWindow::Activate(int id) {
       Invalidate();
       return;
     }
-    case kLayerNormal:
-    case kLayerTopmost:
-    case kLayerDesktop: {
-      config::Widget* widget = DraftWidget();
-      if (!widget) return;
-      if (id == kLayerDesktop) {
-        widget->layer = config::LayerMode::kDesktop;
-        widget->topmost = false;
-      } else {
-        widget->layer = config::LayerMode::kOverlay;
-        widget->topmost = id == kLayerTopmost;
-      }
-      MarkDraftDirty();
-      Invalidate();
-      return;
-    }
+    case kClockNumbersToggle:
     case kDraggable + 100:
     case kDraggable + 101:
     case kDraggable + 102:
     case kDraggable + 103: {
       config::Widget* widget = DraftWidget();
       if (!widget) return;
+      if (id == kClockNumbersToggle) widget->clock_hide_numbers = !widget->clock_hide_numbers;
       if (id == kDraggable + 100) widget->clock_show_date = !widget->clock_show_date;
       if (id == kDraggable + 101) widget->clock_show_weekday = !widget->clock_show_weekday;
       if (id == kDraggable + 102) widget->clock_24h = !widget->clock_24h;
@@ -3324,46 +3414,54 @@ void ManagementWindow::Activate(int id) {
       return;
     }
     case kMonitorSelect: {
+      const auto* widget = DraftWidget();
+      if (!widget) return;
       std::vector<PopupEntry> entries;
-      entries.push_back({WF(S::kCommonPrimaryMonitor), "primary",
-                         monitor_value_ == "primary" || monitor_value_.empty()});
-      const auto monitors = window::EnumerateMonitors();
-      for (const auto& monitor : monitors) {
-        if (monitor.primary) continue;
-        entries.push_back({monitor.device_name, Utf16ToUtf8(monitor.device_name),
-                           monitor_value_ == Utf16ToUtf8(monitor.device_name)});
+      int selected = 0;
+      for (const ScreenView& screen : host_->Screens()) {
+        if (!screen.connected) continue;
+        const bool active = screen.id == widget->screen_id;
+        if (active) selected = static_cast<int>(entries.size());
+        entries.push_back({Utf8ToUtf16(screen.label), screen.id, active});
       }
-      OpenPopup(id, HitTest(0, 0) ? RectF{} : RectF{}, entries, 0, [this](const std::string& value) {
-        monitor_value_ = value.empty() ? "primary" : value;
-        if (config::Widget* widget = DraftWidget()) widget->monitor = monitor_value_;
-        MarkDraftDirty();
-        Invalidate();
+      if (entries.empty()) return;
+      OpenPopup(id, RectF{}, std::move(entries), selected, [this](const std::string& value) {
+        if (auto* draft = DraftWidget()) {
+          draft->screen_id = value;
+          draft->region_id = "main";
+          MarkDraftDirty();
+          Invalidate();
+        }
       });
-      // 使用当前命中区作为弹层锚点。
       for (const auto& hit : hits_) {
         if (hit.id == id) popup_.anchor = hit.rect;
       }
       return;
     }
-    case kAnchorSelect: {
-      const S anchors[] = {S::kAnchorTopLeft, S::kAnchorTopCenter, S::kAnchorTopRight,
-                           S::kAnchorCenterLeft, S::kAnchorCenter, S::kAnchorCenterRight,
-                           S::kAnchorBottomLeft, S::kAnchorBottomCenter,
-                           S::kAnchorBottomRight};
+    case kGridSpanSelect: {
+      const auto* widget = DraftWidget();
+      if (!widget) return;
+      const layout::Span current{widget->span_columns, widget->span_rows};
       std::vector<PopupEntry> entries;
-      const int current = pending_anchor_ >= 0
-                              ? pending_anchor_
-                              : (HasWidget() ? static_cast<int>(SelectedWidget()->anchor) : 4);
-      for (int i = 0; i < 9; ++i) {
-        entries.push_back({WF(anchors[i]), std::to_string(i), i == current});
+      int selected = 0;
+      for (const auto& span : layout::kSpans) {
+        if (!widget::Supports(widget->type, span)) continue;
+        if (span == current) selected = static_cast<int>(entries.size());
+        entries.push_back({std::to_wstring(span.columns) + L" × " + std::to_wstring(span.rows),
+                           layout::SpanName(span), span == current});
       }
-      OpenPopup(id, RectF{}, entries, current, [this](const std::string& value) {
-        pending_anchor_ = std::atoi(value.c_str());
-        if (config::Widget* widget = DraftWidget()) {
-          widget->anchor = static_cast<config::Anchor>(pending_anchor_);
+      if (entries.empty()) return;
+      OpenPopup(id, RectF{}, std::move(entries), selected, [this](const std::string& value) {
+        auto* draft = DraftWidget();
+        if (!draft) return;
+        for (const auto& span : layout::kSpans) {
+          if (layout::SpanName(span) != value) continue;
+          draft->span_columns = span.columns;
+          draft->span_rows = span.rows;
+          MarkDraftDirty();
+          Invalidate();
+          break;
         }
-        MarkDraftDirty();
-        Invalidate();
       });
       for (const auto& hit : hits_) {
         if (hit.id == id) popup_.anchor = hit.rect;
@@ -3386,13 +3484,51 @@ void ManagementWindow::Activate(int id) {
       }
       return;
     }
+    case kClockFaceSelect:
+    case kDataMetricSelect: {
+      const config::Widget* widget = DraftWidget();
+      if (!widget) return;
+      const bool clock = id == kClockFaceSelect;
+      const std::string current = clock ? widget->clock_face : std::string();
+      const std::vector<std::string> rows = widget->rows.empty()
+          ? std::vector<std::string>{"cpu.usage", "memory.usage"} : widget->rows;
+      const std::span<const DisplayChoice> choices = clock
+          ? std::span<const DisplayChoice>(kClockFaces)
+          : std::span<const DisplayChoice>(kPrimaryMetrics);
+      std::vector<PopupEntry> entries;
+      int selected = 0;
+      for (const auto& choice : choices) {
+        if (!clock && std::find(rows.begin(), rows.end(), choice.value) != rows.end()) continue;
+        const bool active = current == choice.value;
+        if (active) selected = static_cast<int>(entries.size());
+        entries.push_back({WF(choice.name), choice.value, active});
+      }
+      OpenPopup(id, RectF{}, entries, selected, [this, clock](const std::string& value) {
+        if (config::Widget* draft = DraftWidget()) {
+          if (clock) {
+            draft->clock_face = value;
+          } else {
+            if (draft->rows.empty()) draft->rows = {"cpu.usage", "memory.usage"};
+            if (static_cast<int>(draft->rows.size()) < kMaxMetricRows) draft->rows.push_back(value);
+          }
+          MarkDraftDirty();
+          Invalidate();
+        }
+      });
+      for (const auto& hit : hits_) {
+        if (hit.id == id) popup_.anchor = hit.rect;
+      }
+      return;
+    }
     case kDataLayoutSelect: {
+      const auto* widget = DraftWidget();
+      if (!widget) return;
+      const bool detailed = widget->data_layout == "detailed";
       std::vector<PopupEntry> entries = {
-          {WF(S::kDataCompact), "compact", data_layout_value_ != "detailed"},
-          {WF(S::kDataDetailed), "detailed", data_layout_value_ == "detailed"}};
-      OpenPopup(id, RectF{}, entries, data_layout_value_ == "detailed" ? 1 : 0,
+          {WF(S::kDataCompact), "compact", !detailed},
+          {WF(S::kDataDetailed), "detailed", detailed}};
+      OpenPopup(id, RectF{}, entries, detailed ? 1 : 0,
                 [this](const std::string& value) {
-                  data_layout_value_ = value;
                   if (config::Widget* widget = DraftWidget()) widget->data_layout = value;
                   MarkDraftDirty();
                   Invalidate();
@@ -3512,43 +3648,21 @@ bool ManagementWindow::CommitDraft(WidgetDraft& draft, std::string* error) {
       widget.background_opacity = opacity;
     }
   }
-  if (read_field(kRadiusEdit, &text)) {
-    text = Trim(text);
-    if (text.empty()) {
-      widget.panel_radius = -1;
-    } else {
-      double radius = 0;
-      if (!ParseDoubleText(text, &radius) || radius < 0 || radius > 128) {
-        return fail(kRadiusEdit, i18n::F(S::kPropInvalidNumber, text));
-      }
-      widget.panel_radius = radius;
+  // UI 使用从 1 开始的列和行；配置中的网格索引从 0 开始。
+  const auto read_grid = [&](int id, int* coordinate) {
+    std::string value;
+    if (!read_field(id, &value)) return true;
+    double parsed = 0;
+    if (!ParseDoubleText(Trim(value), &parsed) ||
+        parsed < 1 || parsed > 64 || std::floor(parsed) != parsed) {
+      return fail(id, i18n::F(S::kPropInvalidNumber, value));
     }
-  }
-  double number = 0;
-  if (read_field(kOffsetXEdit, &text)) {
-    if (!ParseDoubleText(text, &number) || number < -100000 || number > 100000) {
-      return fail(kOffsetXEdit, i18n::F(S::kPropInvalidNumber, text));
-    }
-    widget.offset_x = number;
-  }
-  if (read_field(kOffsetYEdit, &text)) {
-    if (!ParseDoubleText(text, &number) || number < -100000 || number > 100000) {
-      return fail(kOffsetYEdit, i18n::F(S::kPropInvalidNumber, text));
-    }
-    widget.offset_y = number;
-  }
-  if (read_field(kWidthEdit, &text)) {
-    if (!ParseDoubleText(text, &number) || number < 16 || number > 4096) {
-      return fail(kWidthEdit, i18n::F(S::kPropInvalidNumber, text));
-    }
-    widget.width = number;
-  }
-  if (read_field(kHeightEdit, &text)) {
-    if (!ParseDoubleText(text, &number) || number < 16 || number > 4096) {
-      return fail(kHeightEdit, i18n::F(S::kPropInvalidNumber, text));
-    }
-    widget.height = number;
-  }
+    *coordinate = static_cast<int>(parsed) - 1;
+    widget.placement = "placed";
+    return true;
+  };
+  if (!read_grid(kGridColumnEdit, &widget.grid_column) ||
+      !read_grid(kGridRowEdit, &widget.grid_row)) return false;
   if (widget.type == config::WidgetType::kCountdown) {
     if (read_field(kCountdownTargetEdit, &text)) {
       text = Trim(text);
@@ -3603,10 +3717,14 @@ bool ManagementWindow::CommitDraft(WidgetDraft& draft, std::string* error) {
   const std::vector<widget::Field>& component_fields = widget::Fields(widget.type);
   for (size_t i = 0; i < component_fields.size(); ++i) {
     const int id = kComponentFieldBase + static_cast<int>(i);
+    const std::string_view key = component_fields[i].key;
+    const bool inactive = widget.type == config::WidgetType::kGlass &&
+        key != "mode" && key != "blur" && key != "tint" &&
+        widget::FieldValue(widget, component_fields.front()) == "plain";
     std::string value;
     if (!read_field(id, &value)) continue;
     std::string field_error;
-    if (!widget::SetFieldValue(&widget, component_fields[i], value, &field_error)) {
+    if (!widget::SetFieldValue(&widget, component_fields[i], value, &field_error) && !inactive) {
       return fail(id, field_error.empty() ? i18n::T(i18n::S::kParamsInvalid) : field_error);
     }
   }
@@ -3773,7 +3891,7 @@ void ManagementWindow::ResetDraftAppearance() {
   draft->value.padding = -1;
   draft->value.text_opacity = 1.0;
   for (int id : {kFontFamilyEdit, kFontSizeEdit, kTextColorEdit, kBgColorEdit,
-                 kBgOpacityEdit, kRadiusEdit}) {
+                 kBgOpacityEdit}) {
     draft->fields.erase(id);
   }
   MarkDraftDirty();
@@ -4203,7 +4321,7 @@ bool ManagementWindow::RunInteractionSelfTest(std::string* error) {
   }
   const std::string widget_id = link->id;
   SelectWidget(widget_id);
-  property_tab_ = 5;
+  FocusContentTab();
   RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
   const auto click = [this](int id) {
     const HitTarget* target = nullptr;
@@ -4231,6 +4349,71 @@ bool ManagementWindow::RunInteractionSelfTest(std::string* error) {
     RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
     return true;
   };
+  // 功能：演示配置包含真实组件时，从设置控件走到同一份保存配置并重开。
+  const auto check_showcase = [&](std::string_view id) {
+    if (!host_->Config().FindWidget(std::string(id))) return true;
+    SelectWidget(std::string(id));
+    FocusContentTab();
+    RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+    if (id == "demo-clock" || id == "clock") {
+      if (!click(kClockFaceSelect)) return false;
+      SelectPopupValue("analog");
+      RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+      if (!click(kClockNumbersToggle)) return false;
+    } else if (id == "demo-system" || id == "sysmon") {
+      if (!click(kDataRowDownBase)) return false;
+    } else {
+      if (!click(kComponentFieldBase)) return false;
+      SelectPopupValue("plain");
+      RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+      if (std::any_of(hits_.begin(), hits_.end(),
+                      [](const HitTarget& hit) { return hit.id == kComponentFieldBase + 3; })) {
+        return false;
+      }
+    }
+    WidgetDraft* staged = CurrentDraft();
+    if (!staged || !CommitDraft(*staged, error)) return false;
+    SelectWidget(std::string(id));
+    const auto* saved = SelectedWidget();
+    if (!saved) return false;
+    if (id == "demo-clock" || id == "clock") {
+      if (saved->clock_face != "analog" || !saved->clock_hide_numbers) return false;
+      if (id != "clock") return true;
+      // 主程序默认配置验证位置页绑定网格，而不是旧版像素偏移。
+      if (!click(kPropTabBase + 2)) return false;
+      layout::Metrics metrics;
+      const std::string screen = saved->screen_id;
+      const auto monitors = window::EnumerateMonitors();
+      if (!layout_service::MetricsForScreen(host_->Config(), screen, monitors, &metrics)) return false;
+      const auto occupied = layout_service::OccupantsFor(host_->Config(), screen, saved->region_id);
+      const auto fit = layout::FirstFit(metrics, occupied, {2, 2});
+      if (!fit) return false;
+      WidgetDraft* grid_draft = CurrentDraft();
+      if (!grid_draft) return false;
+      grid_draft->fields[kGridColumnEdit] = std::to_string(fit->column + 1);
+      grid_draft->fields[kGridRowEdit] = std::to_string(fit->row + 1);
+      if (!CommitDraft(*grid_draft, error)) return false;
+      const auto* moved = host_->Config().FindWidget(std::string(id));
+      if (!moved || moved->grid_column != fit->column || moved->grid_row != fit->row) return false;
+      LogInfo("ui.self_test.grid", {{"widget", std::string(id)}});
+      return true;
+    }
+    if (id == "demo-system" || id == "sysmon") return !saved->rows.empty() && saved->rows[0] == "memory.usage";
+    return widget::FieldValue(*saved, widget::Fields(saved->type).front()) == "plain";
+  };
+  for (const std::string_view id : {"clock", "sysmon", "liquid-glass",
+                                   "demo-clock", "demo-system", "demo-glass"}) {
+    if (!check_showcase(id)) {
+      if (error && error->empty()) *error = "showcase settings failed: " + std::string(id);
+      return false;
+    }
+    if (host_->Config().FindWidget(std::string(id))) {
+      LogInfo("ui.self_test.showcase", {{"widget", std::string(id)}});
+    }
+  }
+  SelectWidget(widget_id);
+  FocusContentTab();
+  RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
   const auto item_count = [&]() -> int {
     const config::Widget* current = host_->Config().FindWidget(widget_id);
     if (!current) return -1;
@@ -4387,6 +4570,24 @@ bool ManagementWindow::RunInteractionSelfTest(std::string* error) {
   const size_t widgets_before = host_->Config().widgets.size();
   SetPage(1);
   RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+  const auto categories = widget::Categories();
+  for (int category : {0, 2, -1}) {
+    if (!click(kLibCategoryBase + category + 1) || library_category_ != category) {
+      if (error) *error = "library category did not change";
+      return false;
+    }
+    RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+    if (library_visible_.empty() ||
+        (category >= 0 && std::any_of(library_visible_.begin(), library_visible_.end(),
+                                     [&](config::WidgetType type) {
+                                       const auto* entry = widget::Find(type);
+                                       return !entry ||
+                                           entry->category != categories[static_cast<size_t>(category)];
+                                     }))) {
+      if (error) *error = "library result did not follow selected category";
+      return false;
+    }
+  }
   if (!click(kLibTypeBase)) {
     if (error) *error = "library type card hit is missing";
     return false;
@@ -4586,6 +4787,10 @@ bool ManagementWindow::AccessibleChild(int index, ui::AccessibleNode* node) cons
     node->selected = property_tab_ == hit.id - kPropTabBase;
   } else if (hit.id >= kNavBase && hit.id < kNavBase + 9) {
     node->selected = page_ == hit.id - kNavBase;
+  } else if (hit.id >= kLibCategoryBase && hit.id < kLibCategoryBase + 16) {
+    node->selected = (hit.id == kLibCategoryBase && library_category_ < 0) ||
+                     (hit.id > kLibCategoryBase &&
+                      library_category_ == hit.id - kLibCategoryBase - 1);
   } else if (hit.id == kThemeBase || (hit.id > kThemeBase && hit.id < kThemeBase + 3)) {
     const int selected = host_ && host_->Settings().ui_theme == "dark"
                              ? 1
@@ -4623,6 +4828,7 @@ bool ManagementWindow::AccessibleChild(int index, ui::AccessibleNode* node) cons
     if (widget) {
       node->selected = (hit.id == kDraggable + 100 && widget->clock_show_date) ||
                        (hit.id == kDraggable + 101 && widget->clock_show_weekday) ||
+                       (hit.id == kClockNumbersToggle && widget->clock_hide_numbers) ||
                        (hit.id == kDraggable + 102 && widget->clock_24h) ||
                        (hit.id == kDraggable + 103 && widget->clock_show_seconds);
     }
@@ -4630,15 +4836,6 @@ bool ManagementWindow::AccessibleChild(int index, ui::AccessibleNode* node) cons
     node->selected = HasWidget() && SelectedWidget()->draggable;
   } else if (hit.id == kReadOnly) {
     node->selected = HasWidget() && SelectedWidget()->content_readonly;
-  } else if (hit.id == kLayerNormal || hit.id == kLayerTopmost || hit.id == kLayerDesktop) {
-    if (HasWidget()) {
-      const config::Widget* widget = SelectedWidget();
-      node->selected = (hit.id == kLayerDesktop && widget->layer == config::LayerMode::kDesktop) ||
-                       (hit.id == kLayerTopmost && widget->layer == config::LayerMode::kOverlay &&
-                        widget->topmost) ||
-                       (hit.id == kLayerNormal && widget->layer == config::LayerMode::kOverlay &&
-                        !widget->topmost);
-    }
   }
   if (hit.role == L"edit" || hit.role == L"combobox" || hit.role == L"slider") {
     const auto it = edits_.find(hit.id);
@@ -4678,8 +4875,9 @@ void ManagementWindow::AccessibleInvoke(int action_id) {
     return;
   }
   if ((action_id >= kNameEdit && action_id <= kHotkeyEdit) ||
-      action_id == kMonitorSelect || action_id == kAnchorSelect ||
+      action_id == kMonitorSelect || action_id == kGridSpanSelect ||
       action_id == kTodoSelect || action_id == kDataLayoutSelect ||
+      action_id == kClockFaceSelect || action_id == kDataMetricSelect ||
       action_id == kOpacitySlider) {
     FocusId(action_id);
     return;

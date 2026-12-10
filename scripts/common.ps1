@@ -6,6 +6,16 @@ $ErrorActionPreference = 'Stop'
 $script:RepoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $script:DefaultArtifactsRoot = Join-Path (Split-Path $script:RepoRoot -Parent) 'Desktop-widget-local'
 
+# The .NET NativeAOT Windows link step calls vswhere.exe to locate MSVC. A normal
+# PowerShell session usually lacks the Visual Studio Installer directory, so a
+# clean build fails there. Add it to PATH for this script process only; the
+# system environment and a Developer PowerShell prompt are not required.
+$script:VsInstallerDir = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer'
+if ((Test-Path -LiteralPath (Join-Path $script:VsInstallerDir 'vswhere.exe')) -and
+    (($env:PATH -split ';') -notcontains $script:VsInstallerDir)) {
+    $env:PATH = "$script:VsInstallerDir;$env:PATH"
+}
+
 function Get-RepoRoot { return $script:RepoRoot }
 
 function Resolve-ArtifactsRoot {
@@ -172,6 +182,15 @@ function Get-ToolchainInfo {
     }
     $sdk = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\Include' -Directory -ErrorAction SilentlyContinue |
         Sort-Object Name | Select-Object -Last 1
+    $localDotnet = Join-Path (Split-Path $script:RepoRoot -Parent) 'Desktop-widget-local\tooling\dotnet10\dotnet.exe'
+    $dotnet = Get-Command dotnet -ErrorAction SilentlyContinue
+    $dotnetPath = if (Test-Path -LiteralPath $localDotnet) { $localDotnet } elseif ($dotnet) {
+        $dotnet.Source
+    } else { $localDotnet }
+    $dotnetVersion = $null
+    if (Test-Path -LiteralPath $dotnetPath) {
+        $dotnetVersion = (& $dotnetPath --version 2>$null | Select-Object -First 1)
+    }
     $msvc = $null
     if ($vs) {
         $tools = Get-ChildItem (Join-Path $vs 'VC\Tools\MSVC') -Directory -ErrorAction SilentlyContinue |
@@ -186,6 +205,8 @@ function Get-ToolchainInfo {
         visual_studio_path = if ($vs) { $vs } else { 'unknown' }
         msvc = if ($msvc) { $msvc } else { 'unknown' }
         windows_sdk = if ($sdk) { $sdk.Name } else { 'unknown' }
+        dotnet_sdk = if ($dotnetVersion) { $dotnetVersion.Trim() } else { 'unknown' }
+        dotnet_path = if (Test-Path -LiteralPath $dotnetPath) { $dotnetPath } else { 'unknown' }
         powershell = $PSVersionTable.PSVersion.ToString()
         os = "$([System.Environment]::OSVersion.VersionString) build $((Get-CimInstance Win32_OperatingSystem).BuildNumber)"
         timezone = [System.TimeZoneInfo]::Local.Id

@@ -116,6 +116,7 @@ void WeatherProvider::Stop() {
   std::lock_guard<std::mutex> lock(mutex_);
   started_ = false;
   pending_.clear();
+  active_key_.clear();
   cache_.clear();
 }
 
@@ -136,9 +137,9 @@ void WeatherProvider::Request(const WeatherRequest& request) {
   const int64_t now = NowUnixMs();
   {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (active_key_ == key) return;
     const auto cached = cache_.find(key);
     if (!request.force && cached != cache_.end() && cached->second &&
-        cached->second->status != WeatherStatus::kError &&
         now < cached->second->expires_at_unix_ms) {
       return;
     }
@@ -360,7 +361,10 @@ std::shared_ptr<const WeatherSnapshot> WeatherProvider::Fetch(
   {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto it = cache_.find(key);
-    if (it != cache_.end()) previous = it->second;
+    if (it != cache_.end() && it->second &&
+        (it->second->status == WeatherStatus::kReady || it->second->status == WeatherStatus::kStale)) {
+      previous = it->second;
+    }
   }
   char url[512] = {};
   std::snprintf(
@@ -434,6 +438,7 @@ void WeatherProvider::Run() {
       if (stop_.load()) break;
       auto it = pending_.begin();
       key = it->first;
+      active_key_ = key;
       request = it->second;
       pending_.erase(it);
     }
@@ -441,6 +446,7 @@ void WeatherProvider::Run() {
     Callback callback;
     {
       std::lock_guard<std::mutex> lock(mutex_);
+      active_key_.clear();
       callback = callback_;
     }
     if (callback && snapshot) {

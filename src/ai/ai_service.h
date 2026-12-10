@@ -81,29 +81,39 @@ struct ChatView {
   bool configured = false;
 };
 
-// 功能：连接测试状态。Probe 只读取 /models，不发送聊天内容；结果由管理页轮询。
+// 功能：连接测试状态。模型发现与真实最小回答测试是两种独立动作；结果绑定
+// profileId/revision/requestId，旧结果不能覆盖新表单。
 struct ProbeState {
+  enum class Kind { kModels, kResponse };
   bool running = false;
   bool ok = false;
   int status = 0;
   uint64_t generation = 0;
   std::string connection_id;
+  std::string request_id;
+  uint64_t profile_revision = 0;
+  std::string model;
+  int64_t duration_ms = 0;
+  Kind kind = Kind::kModels;
   std::string message;
   std::vector<std::string> models;
 };
 
 // 功能：读取/保存连接元数据；凭据不进入 JSON。
+// 凭据目标绑定规范化 origin（scheme + IDNA host + 有效端口）和连接 ID；
+// 端点换源后旧密钥不再可用，必须重新授权，禁止把聊天密钥自动转发到
+// Models 的其他 origin。
 class ConfigStore {
  public:
   bool Load(const std::filesystem::path& data_dir, std::string* error);
   bool Save(std::string* error);
   const Config& config() const { return config_; }
   Config& mutable_config() { return config_; }
-  bool HasCredential(const std::string& connection_id) const;
-  bool SetCredential(const std::string& connection_id, const std::string& key,
+  bool HasCredential(const Connection& connection) const;
+  bool SetCredential(const Connection& connection, const std::string& key,
                      std::string* error);
-  bool DeleteCredential(const std::string& connection_id);
-  std::string ReadCredential(const std::string& connection_id) const;
+  bool DeleteCredential(const Connection& connection);
+  std::string ReadCredential(const Connection& connection) const;
   const std::filesystem::path& path() const { return path_; }
 
  private:
@@ -136,12 +146,17 @@ class Service {
   // 请求
   bool Send(const std::string& conversation_id, const std::string& text,
             std::string* error);
+  // 功能：停止当前请求。全局 Stop 用于退出；StopConversation 只取消指定会话，
+  // 其他卡片的在途回答不受影响。
   void Stop();
+  bool StopConversation(const std::string& conversation_id);
   void Poll();
   const ChatState& state() const { return state_; }
   bool busy() const;
-  // 连接测试：异步 GET 模型列表；运行中重复调用返回 false。
-  bool StartProbe(const std::string& connection_id, std::string* error);
+  // 连接测试：kModels 只 GET 模型列表；kResponse 发送一次最小真实回答请求。
+  // 两种动作都只针对已保存连接，运行中重复调用返回 false。
+  bool StartProbe(const std::string& connection_id, std::string* error,
+                  ProbeState::Kind kind = ProbeState::Kind::kModels);
   ProbeState probe() const;
   // 设置变化时由 UI 调用；实现广播给桌面组件与聊天窗口。
   void SetChangeCallback(std::function<void()> callback) { on_change_ = std::move(callback); }
@@ -161,7 +176,7 @@ class Service {
   std::filesystem::path history_path_;
   std::shared_ptr<Events> events_;
   ChatState state_;
-  std::atomic<bool> stop_{false};
+  std::shared_ptr<std::atomic<bool>> request_stop_;
   std::function<void()> on_change_;
   uint64_t next_request_ = 1;
   std::string active_connection_id_;
@@ -178,6 +193,10 @@ class Service {
 // 功能：把连接解析为最终请求地址；拒绝 userinfo、非 https（本机回环除外）。
 bool ResolveChatUrl(const Connection& connection, std::string* url, std::string* error);
 bool ResolveModelsUrl(const Connection& connection, std::string* url, std::string* error);
+// 功能：规范化 origin = scheme://IDNA-host[:非默认端口]，不含 path/query 和
+// userinfo。URL 非法或带 userinfo 时返回空串；用于凭据绑定和跨源判断。
+std::string CanonicalOrigin(const std::string& url);
+std::string ChatOrigin(const Connection& connection);
 bool ValidateConnection(const Connection& connection, std::string* error);
 std::string NewConnectionId(const Config& config);
 

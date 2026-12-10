@@ -1,21 +1,92 @@
-﻿// 功能：编辑器文档模型、脏状态、图片路径、工具条/属性面板布局与尺寸档位的行为测试。
+// 功能：编辑器文档模型、脏状态、图片路径、工具条/属性面板布局与尺寸档位的行为测试。
 // 这些测试直接驱动生产代码中的同一函数，不使用“源码包含某字符串”之类的伪断言。
 #include "support/test_harness.h"
 
 #include <algorithm>
 #include <filesystem>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "app/editor_document.h"
 #include "app/editor_layout.h"
 #include "app/widget_metrics.h"
+#include "app/scene_builder.h"
 #include "common/path.h"
 #include "gfx/image_decode.h"
 
 using namespace dw;
 using namespace test;
 using namespace dw::app;
+
+TEST_CASE(CompactWidgetScenesStayInsideActualWindowBounds) {
+  config::Theme theme;
+  for (config::WidgetType type : {config::WidgetType::kClock,
+                                  config::WidgetType::kCalendar,
+                                  config::WidgetType::kData,
+                                  config::WidgetType::kGlass,
+                                  config::WidgetType::kNote,
+                                  config::WidgetType::kPomodoro,
+                                  config::WidgetType::kBattery,
+                                  config::WidgetType::kMedia,
+                                  config::WidgetType::kQuickLaunch}) {
+    for (const auto& span : {std::pair{1, 1}, std::pair{2, 1},
+                             std::pair{1, 2}, std::pair{2, 2}}) {
+      config::Widget widget;
+      widget.type = type;
+      widget.span_columns = span.first;
+      widget.span_rows = span.second;
+      widget.width = span.first == 1 ? 66 : 132;
+      widget.height = span.second == 1 ? 66 : 132;
+      widget.panel = true;
+      SceneContext context;
+      context.widget = &widget;
+      context.theme = &theme;
+      const scene::Scene scene = BuildWidgetScene(context);
+      CHECK(!scene.commands.empty());
+      // 单格系统卡有 32 段指标环；其他卡片继续限制命令数量。
+      const bool single = span.first == 1 && span.second == 1;
+      const bool dial = type == config::WidgetType::kClock && single;
+      const bool ring = type == config::WidgetType::kData && single;
+      CHECK(scene.commands.size() <= (ring ? 36u : 8u));
+      bool has_content = false;
+      for (const scene::Command& command : scene.commands) {
+        if (command.op == scene::Op::kCircle) {
+          CHECK(dial);
+          CHECK(command.center_x - command.radius >= 0);
+          CHECK(command.center_y - command.radius >= 0);
+          CHECK(command.center_x + command.radius <= widget.width);
+          CHECK(command.center_y + command.radius <= widget.height);
+          has_content = true;
+          continue;
+        }
+        if (command.op == scene::Op::kLine) {
+          CHECK(dial || ring);
+          CHECK(command.x >= 0 && command.x <= widget.width);
+          CHECK(command.y >= 0 && command.y <= widget.height);
+          // 场景协议用 center_x/center_y 保存线段终点，渲染器从这里读取。
+          CHECK(command.center_x > 0 && command.center_x < widget.width);
+          CHECK(command.center_y > 0 && command.center_y < widget.height);
+          if (ring) {
+            const double cx = widget.width * 0.5;
+            CHECK(std::abs(command.center_x - cx) <= widget.width * 0.25);
+          }
+          continue;
+        }
+        CHECK(command.op == scene::Op::kText || command.op == scene::Op::kRoundRect ||
+              command.op == scene::Op::kSvgIcon);
+        if (command.op == scene::Op::kText || command.op == scene::Op::kSvgIcon) {
+          has_content = true;
+        }
+        CHECK(command.x >= 0 && command.y >= 0);
+        CHECK(command.width > 0 && command.height > 0);
+        CHECK(command.x + command.width <= widget.width + 0.01);
+        CHECK(command.y + command.height <= widget.height + 0.01);
+      }
+      CHECK(has_content);
+    }
+  }
+}
 
 namespace {
 

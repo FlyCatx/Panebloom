@@ -23,9 +23,13 @@ struct Field {
   int maximum_length = 128;
   const char* const* choices = nullptr;
   int choice_count = 0;
+  const char* default_value = "";
 };
 
 const std::vector<Field>& Fields(config::WidgetType type);
+bool HasSettingsPreview(config::WidgetType type);
+bool CanResetSettings(config::WidgetType type);
+bool ResetSettings(config::Widget* widget);
 
 // 功能：列表型设置的列定义。当前覆盖链接、日程、习惯和课程表；管理界面按列
 // 生成输入框，提交时按列写回数组对象。

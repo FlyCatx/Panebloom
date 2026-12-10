@@ -75,6 +75,15 @@ struct Metrics {
 // 功能：校验区域参数。拒绝非有限值、越界比例、非法行列和负间距。
 bool ValidateRegion(const Region& region, std::string* error);
 
+// 功能：为整个工作区生成自动区域。以逻辑目标节距和最小安全边距计算整数
+// 行列，余数平均留在两侧；结果保持方格并铺满可用工作区，不会回到固定 6x4
+// 居中块。参数只来自工作区尺寸，不读写配置，可安全用于纯逻辑测试。
+Region AutoWorkAreaRegion(const WorkArea& work);
+
+// 功能：旧 0.2.0 的固定 6x4 居中算法，仅用于识别需要升级的已保存布局。
+// 新默认路径不得调用它生成布局。
+Region LegacyDefaultRegion(const WorkArea& work);
+
 // 功能：解析有效网格。pitch 小于最小可读节距时使用可读下限并减少有效格数；
 // work 尺寸非正时返回 valid=false。
 Metrics ComputeMetrics(const Region& region, const WorkArea& work);
@@ -121,6 +130,12 @@ std::optional<Placement> FirstFit(const Metrics& metrics, const std::vector<Occu
                                   const Span& span, const std::string& self = {});
 
 // 功能：按曼哈顿距离最近的合法位置；同距保持行列扫描顺序，结果稳定。
+// 功能：找出中心距离释放点最近的合法位置；同距按行、再按列。
+std::optional<Placement> NearestFitToCenter(const Metrics& metrics,
+                                            const std::vector<Occupant>& items,
+                                            const Span& span, double x, double y,
+                                            const std::string& self);
+
 std::optional<Placement> NearestFit(const Metrics& metrics, const std::vector<Occupant>& items,
                                     const Span& span, int preferred_column,
                                     int preferred_row, const std::string& self = {});

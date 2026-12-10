@@ -24,13 +24,23 @@ artifact root. Debug and Release use different CMake caches. Visual Studio is a
 multi-config generator, so every build and CTest invocation passes an explicit
 `--config`/`-C`.
 
+The build script limits CMake/MSBuild to four parallel projects by default to
+avoid worker-node failures on memory-constrained Windows hosts. Override this
+with `-Parallelism <1..32>` when the machine has more capacity.
+
 ## Prerequisites
 
 - Windows 10/11 x64
 - Visual Studio 2026, Desktop C++ workload, MSVC x64
 - Windows 10 SDK 10.0.26100 (tested)
+- .NET 10 SDK 10.0.402 for the NativeAOT glass material build; the packaged app has no .NET runtime dependency
 - CMake 3.25+ (the Visual Studio bundled CMake works)
 - PowerShell 5.1+
+
+The NativeAOT Windows link step calls `vswhere.exe` to locate the MSVC toolchain.
+`scripts/common.ps1` adds the Visual Studio Installer directory to the current
+script process PATH, so a clean build does not require a Developer PowerShell
+prompt; the system PATH is never modified.
 
 Set `$env:CMAKE` or install `cmake` on PATH if it is not under Visual Studio.
 
@@ -46,8 +56,8 @@ Set `$env:CMAKE` or install `cmake` on PATH if it is not under Visual Studio.
 # Test (uses the existing build if -SkipBuild)
 .\scripts\test.ps1 -Configuration Debug -SkipBuild
 
-# Package the clean 0.2.0 release into the local releases record and dist
-.\scripts\package.ps1 -Version 0.2.0 -OutputRoot ..\Desktop-widget-local\dist
+# Package the clean 0.4.5 release into the local releases record and dist
+.\scripts\package.ps1 -Version 0.4.5 -OutputRoot ..\Desktop-widget-local\dist
 
 # Preview cleanup (no deletion without -Apply)
 .\scripts\clean.ps1
@@ -60,7 +70,7 @@ Set `$env:CMAKE` or install `cmake` on PATH if it is not under Visual Studio.
 $cmake = & "$env:ProgramFiles\Microsoft Visual Studio\18\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
 & $cmake -S . -B ..\Desktop-widget-local\build\dev-debug -G "Visual Studio 18 2026" -A x64 `
   -DDW_STRICT_WARNINGS=ON -DDW_BUILD_TESTS=ON -DDW_BUILD_TEST_PLUGINS=ON
-& $cmake --build ..\Desktop-widget-local\build\dev-debug --config Debug --parallel
+& $cmake --build ..\Desktop-widget-local\build\dev-debug --config Debug --parallel 4
 & ctest --test-dir ..\Desktop-widget-local\build\dev-debug -C Debug --output-on-failure
 ```
 

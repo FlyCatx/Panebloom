@@ -2,12 +2,12 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://desktop-widget.local/schemas/widget.schema.json",
   "title": "Desktop Widget host configuration",
-  "description": "Schema subset supported by the host validator. Schema 1 keeps the legacy anchor/offset layout for migration; schema 2 stores screens, regions and integer grid placements.",
+  "description": "Schema subset supported by the host validator. Schema 1 keeps the legacy anchor/offset layout for migration; schema 2 stores fixed per-screen regions; schema 3 adds auto/custom work-area modes while keeping integer grid placements authoritative.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_version", "theme", "widgets"],
   "properties": {
-    "schema_version": { "type": "integer", "enum": [1, 2] },
+    "schema_version": { "type": "integer", "enum": [1, 2, 3] },
     "theme": { "type": "string", "minLength": 1, "maxLength": 240 },
     "layout_revision": { "type": "integer", "minimum": 0, "maximum": 9007199254740992 },
     "screens": {
@@ -20,6 +20,7 @@
         "properties": {
           "id": { "type": "string", "minLength": 1, "maxLength": 128 },
           "monitor": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "mode": { "type": "string", "enum": ["auto", "custom"] },
           "region": {
             "type": "object",
             "additionalProperties": false,
@@ -27,9 +28,9 @@
             "properties": {
               "origin_x": { "type": "number", "minimum": 0, "maximum": 0.95 },
               "origin_y": { "type": "number", "minimum": 0, "maximum": 0.95 },
-              "pitch": { "type": "number", "minimum": 0.03, "maximum": 0.5 },
-              "columns": { "type": "integer", "minimum": 1, "maximum": 16 },
-              "rows": { "type": "integer", "minimum": 1, "maximum": 16 },
+              "pitch": { "type": "number", "minimum": 0.01, "maximum": 0.5 },
+              "columns": { "type": "integer", "minimum": 1, "maximum": 64 },
+              "rows": { "type": "integer", "minimum": 1, "maximum": 64 },
               "gap": { "type": "number", "minimum": 0, "maximum": 64 }
             }
           }

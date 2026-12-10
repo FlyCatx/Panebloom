@@ -3,13 +3,13 @@
   "theme": "theme.json",
   "widgets": [
     {
-"id":"note-welcome",
+      "id":"note-welcome",
       "type":"note",
       "monitor":"primary",
       "anchor":"top-left",
       "offset":{"x": 24.0, "y": 24.0},
       "size":{"width": 300.0, "height": 220.0},
-      "layer":"overlay",
+      "layer":"desktop",
       "topmost":false,
       "no_activate":true,
       "input":"interactive",
@@ -24,13 +24,13 @@
       }
     },
     {
-"id":"todo-main",
+      "id":"todo-main",
       "type":"todo",
       "monitor":"primary",
       "anchor":"top-left",
       "offset":{"x": 24.0, "y": 264.0},
       "size":{"width": 300.0, "height": 250.0},
-      "layer":"overlay",
+      "layer":"desktop",
       "topmost":false,
       "no_activate":true,
       "input":"interactive",
@@ -46,13 +46,13 @@
       }
     },
     {
-"id":"calendar-main",
+      "id":"calendar-main",
       "type":"calendar",
       "monitor":"primary",
       "anchor":"top-left",
       "offset":{"x": 348.0, "y": 24.0},
       "size":{"width": 360.0, "height": 340.0},
-      "layer":"overlay",
+      "layer":"desktop",
       "topmost":false,
       "no_activate":true,
       "input":"interactive",
@@ -67,13 +67,13 @@
       }
     },
     {
-"id":"clock",
+      "id":"clock",
       "type":"clock",
       "monitor":"primary",
       "anchor":"top-right",
       "offset":{"x": -24.0, "y": 24.0},
-      "size":{"width": 280.0, "height": 120.0},
-      "layer":"overlay",
+      "size":{"width": 132.0, "height": 132.0},
+      "layer":"desktop",
       "topmost":false,
       "no_activate":true,
       "input":"interactive",
@@ -85,6 +85,7 @@
       "max_fps":10.0,
       "settings": {
         "format": "%H:%M:%S",
+        "face": "ticks",
         "show_date": true,
         "show_weekday": true,
         "hour24": true,
@@ -94,13 +95,13 @@
       }
     },
     {
-"id":"sysmon",
+      "id":"sysmon",
       "type":"data",
       "monitor":"primary",
       "anchor":"top-right",
-      "offset":{"x": -24.0, "y": 164.0},
-      "size":{"width": 280.0, "height": 210.0},
-      "layer":"overlay",
+      "offset":{"x": -24.0, "y": 176.0},
+      "size":{"width": 132.0, "height": 132.0},
+      "layer":"desktop",
       "topmost":false,
       "no_activate":true,
       "input":"interactive",
@@ -113,8 +114,36 @@
       "settings": {
         "layout": "detailed",
         "font_size": 13.0,
-        "rows": ["cpu.usage", "memory.usage", "net.rx", "net.tx", "battery.percent"]
+        "rows": ["cpu.usage", "memory.usage", "memory.used"]
       }
+    },
+    {
+      "id": "liquid-glass",
+      "type": "glass",
+      "monitor": "primary",
+      "anchor": "top-right",
+      "offset": {"x": -172.0, "y": 24.0},
+      "size": {"width": 132.0, "height": 132.0},
+      "layer": "desktop",
+      "input": "interactive",
+      "draggable": true,
+      "no_activate": true,
+      "panel": true,
+      "settings": {"settings": {"mode": "glass"}}
+    },
+    {
+      "id": "control-center",
+      "type": "control-center",
+      "monitor": "primary",
+      "anchor": "top-right",
+      "offset": {"x": -24.0, "y": 328.0},
+      "size": {"width": 272.0, "height": 132.0},
+      "layer": "desktop",
+      "input": "interactive",
+      "draggable": true,
+      "no_activate": true,
+      "panel": true,
+      "settings": {}
     }
   ]
 }

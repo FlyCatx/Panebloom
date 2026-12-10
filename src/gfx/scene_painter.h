@@ -14,6 +14,7 @@
 
 #include "scene/scene.h"
 #include "ui/geometry.h"
+#include "ui/svg_icons.h"
 
 namespace dw::gfx {
 
@@ -46,9 +47,10 @@ class ScenePainter {
                                 const scene::Scene& scene_value, float width, float height,
                                 float radius, std::string* error);
   void InvalidateCaches();
+  // 功能：在调用方已有的绘制事务里绘制场景命令，保留调用方的坐标变换。
+  bool DrawCommands(const scene::Scene& scene_value, std::string* error);
 
  private:
-  bool DrawCommands(const scene::Scene& scene_value, std::string* error);
   Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> Brush(const scene::Color& color);
   Microsoft::WRL::ComPtr<IDWriteTextFormat> Format(const std::string& family, float size,
                                                    int weight);
@@ -64,6 +66,7 @@ class ScenePainter {
   float dpi_ = 96;
   std::map<uint32_t, Microsoft::WRL::ComPtr<ID2D1SolidColorBrush>> brushes_;
   ui::GeometryCache geometry_cache_;
+  ui::SvgIconCache svg_icons_;
   std::map<std::string, Microsoft::WRL::ComPtr<IDWriteTextFormat>> formats_;
   std::map<std::string, Microsoft::WRL::ComPtr<IDWriteTextLayout>> layouts_;
   std::map<std::string, Microsoft::WRL::ComPtr<ID2D1Bitmap>> images_;

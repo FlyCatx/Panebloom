@@ -14,12 +14,10 @@
 #include "data/data.h"
 #include "gfx/render_device.h"
 #include "gfx/surface.h"
+#include "gfx/wallpaper.h"
 #include "scene/scene.h"
 #include "window/monitor.h"
-
-namespace dw::gfx {
-class WallpaperBackdrop;
-}
+#include "widget/widget_ui.h"
 
 namespace dw::window {
 
@@ -29,15 +27,12 @@ struct WindowCallbacks {
   std::function<void(WidgetWindow*, const RECT&)> on_moved;
   std::function<void(WidgetWindow*, const std::string& action)> on_action;
   std::function<void(WidgetWindow*, long hresult)> on_surface_error;
-  std::function<void(WidgetWindow*)> on_context_menu;
+  std::function<void(WidgetWindow*, POINT)> on_context_menu;
   std::function<void(WidgetWindow*, uint32_t type, double x_dip, double y_dip)>
       on_pointer_event;
   // Returns true when a content control consumed the click; the window then
   // does not start a drag.
   std::function<bool(WidgetWindow*, double x_dip, double y_dip)> on_hit_test;
-  // 功能：拖动中的网格预览。返回吸附后的物理矩形；valid 表示该格可提交。
-  // 宿主只在松开时提交，预览本身不写配置。
-  std::function<RECT(WidgetWindow*, const RECT& proposed, bool* valid)> on_drag_preview;
   // 功能：编辑模式下方向键按格移动（dx/dy 为 ±1）；不自由移动像素。
   std::function<void(WidgetWindow*, int dx, int dy)> on_nudge;
 };
@@ -51,7 +46,8 @@ class WidgetWindow {
 
   bool Create(gfx::RenderDevice* device, const config::Widget& widget,
               const config::Theme& theme, const RECT& rect, UINT dpi,
-              const WindowCallbacks& callbacks, std::string* error);
+              const WindowCallbacks& callbacks, std::string* error,
+              bool initially_visible = true);
   void Destroy();
 
   void SetRect(const RECT& rect, UINT dpi, bool render);
@@ -73,7 +69,10 @@ class WidgetWindow {
   void SetPluginScene(std::shared_ptr<const scene::Scene> scene_value, std::string status,
                       uint64_t generation);
   void SetPluginStatus(const std::string& status);
-  void SetSceneProvider(std::function<scene::Scene()> provider);
+  using SceneProvider = std::function<scene::Scene(std::vector<widget::HitRegion>*)>;
+  void SetSceneProvider(SceneProvider provider);
+  // 功能：从上次成功显示的场景命中区取动作，坐标为客户区 DIP。
+  std::string SceneActionAt(double x, double y) const;
   // 功能：为带时钟绑定的模板设置按需刷新周期；0 表示使用组件默认截止时间。
   void SetSceneRefreshInterval(int64_t interval_ms) { scene_refresh_ms_ = interval_ms; }
   // Applies an already-validated widget/theme update without recreating the
@@ -81,6 +80,11 @@ class WidgetWindow {
   // are handled by the host.
   void ApplyWidget(const config::Widget& widget, const config::Theme& theme);
   void SetWallpaper(gfx::WallpaperBackdrop* wallpaper) { wallpaper_ = wallpaper; }
+  void SetLightMode(bool enabled) {
+    if (light_mode_ == enabled) return;
+    light_mode_ = enabled;
+    RequestRender(0);
+  }
   void SetVisible(bool visible);
   bool visible() const;
   // 功能：会话锁定期间停止持续绘制；期限事件仍由宿主计时器按绝对时间处理。
@@ -96,6 +100,7 @@ class WidgetWindow {
   void SetInlineHost(HWND host);
   void LayoutInlineHost();
 
+  static gfx::WallpaperBackdrop::GlassParams GlassSettings(const config::Widget& widget);
   HWND hwnd() const { return hwnd_; }
   const config::Widget& config() const { return widget_; }
   const config::Theme& theme() const { return theme_; }
@@ -106,6 +111,10 @@ class WidgetWindow {
   bool uses_composition() const;
   bool last_draw_ok() const;
   long last_hresult() const;
+  // 功能：玻璃材质最后一次实际绘制结果。false 表示已回退普通壁纸或尚未绘制，
+  // 前景状态文字必须读取该值，不能按 mode 猜测 GPU 成功。
+  bool glass_material_ok() const { return glass_material_ok_; }
+  const std::string& glass_material_error() const { return glass_material_error_; }
   bool CaptureBgra(std::vector<uint8_t>* pixels, UINT* width, UINT* height,
                    std::string* error) const;
   // 功能：重建当前场景并在 Present 前读取像素，避免 flip 交换链回读空后缓冲。
@@ -123,7 +132,12 @@ class WidgetWindow {
   bool CreateSurface(std::string* error);
   bool RecreateSurface(std::string* error);
   void ScheduleTimer(int64_t delay_ms);
-  void SaveMovedRect();
+  void UpdateWindowShape();
+  void UpdateGlassSettings();
+  RECT DragRect(POINT cursor) const;
+  void MoveDrag(POINT cursor);
+  void ReleaseDrag(POINT cursor);
+  void EndDrag(bool restore);
   void SendPluginEvent(uint32_t type, double x_dip, double y_dip);
   double DpiScale() const { return static_cast<double>(dpi_) / 96.0; }
 
@@ -139,7 +153,8 @@ class WidgetWindow {
   HWND inline_host_ = nullptr;
   std::shared_ptr<const data::Snapshot> data_;
   std::shared_ptr<const scene::Scene> plugin_scene_;
-  std::function<scene::Scene()> scene_provider_;
+  SceneProvider scene_provider_;
+  std::vector<widget::HitRegion> scene_hits_;
   int64_t scene_refresh_ms_ = 0;
   std::string plugin_status_ = "starting";
   uint64_t plugin_generation_ = 0;
@@ -152,16 +167,27 @@ class WidgetWindow {
   bool inline_editing_ = false;
   bool session_locked_ = false;
   bool dragging_ = false;
+  bool desktop_mouse_drag_ = false;
+  bool desktop_release_polled_ = false;
+  HWND drag_foreground_ = nullptr;
   bool render_posted_ = false;
   bool rendering_ = false;
   bool destroying_ = false;
   bool last_ok_ = true;
+  gfx::WallpaperBackdrop::GlassParams glass_params_;
+  bool plain_glass_ = false;
   bool glass_logged_ = false;
+  bool glass_material_ok_ = false;
+  bool light_mode_ = false;
+  std::string glass_material_error_;
   POINT drag_start_cursor_{};
   RECT drag_start_rect_{};
   RECT drag_preview_rect_{};
-  bool drag_preview_valid_ = true;
+  Microsoft::WRL::ComPtr<ID2D1PathGeometry> window_shape_;
   bool dragging_started_ = false;
+  bool drag_render_pending_ = false;
+  ULONGLONG drag_rendered_at_ = 0;
+  UINT32 touch_id_ = 0;
   UINT_PTR timer_id_ = 1;
   uint64_t render_failures_ = 0;
 };

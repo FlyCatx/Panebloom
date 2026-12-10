@@ -7,8 +7,10 @@
 // 线程：只在 UI 线程构建；逐帧绘制不调用本文件的构建入口。
 
 #include <cstdint>
+#include <optional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "config/config.h"
@@ -17,6 +19,10 @@
 #include "data/data.h"
 #include "data/weather.h"
 #include "scene/scene.h"
+
+namespace dw::ui {
+struct WidgetCardTokens;
+}
 
 namespace dw::widget {
 
@@ -33,16 +39,22 @@ struct UiContext {
   int columns = 1;
   int rows = 1;
   bool wallpaper_backdrop = false;
+  bool widget_light_mode = false;
+  const ui::WidgetCardTokens* card_tokens = nullptr;
   // 宿主维护的共享快照（可为空）；组件不得在构建中触发刷新。
   const void* folder_snapshot = nullptr;
   const void* media_snapshot = nullptr;
   const void* clipboard_snapshot = nullptr;
   const void* audio_snapshot = nullptr;
   const void* brightness_snapshot = nullptr;
+  std::optional<bool> desktop_icons_visible;
   const void* ai_snapshot = nullptr;
   const void* image_cache = nullptr;
   // 容器嵌套深度；0 为桌面实例。容器内部禁止再次嵌套容器。
   int nesting = 0;
+  // 玻璃材质真实执行结果（来自窗口最后一次绘制），不由 mode 猜测。
+  bool glass_material_ok = false;
+  std::string glass_material_error;
 };
 
 struct HitRegion {
@@ -102,6 +114,16 @@ scene::Color ThemeAccent(const UiContext& context);
 scene::Color RGBA(uint32_t rgba);
 scene::Color Mix(const scene::Color& a, const scene::Color& b, double t);
 
+// 功能：从只读场景上下文读取桌面样式，独立预览使用相同的编译期默认值。
+const ui::WidgetCardTokens& CardTokens(const UiContext& context);
+double CardInset(const UiContext& context);
+// 功能：按实际边界绘制单行卡片文字，先在可读范围内拟合，再缩短长文本。
+void AddCardText(BuildResult* result, const UiContext& context, double x, double y,
+                 double width, double height, const std::string& text, double size,
+                 int weight, scene::Color color, const char* align = "left");
+
+void AddSvgIcon(scene::Scene* scene, double x, double y, double width, double height,
+                std::string_view icon, scene::Color color);
 void AddText(scene::Scene* scene, double x, double y, double width, double height,
              const std::string& text, double font_size, int weight,
              const scene::Color& color, const char* align = "left", bool wrap = true,
@@ -143,5 +165,13 @@ bool ApplyGameAction(config::Widget* widget, const std::string& action, std::str
 // 功能：堆叠/组合容器的子项动作路由。子项设置保存在父组件 settings_json 中。
 bool ApplyContainerAction(config::Widget* widget, const std::string& action,
                           std::string* error);
+// 功能：把 "stack.child:<index>:<action>" / "group.child:<index>:<id>:<action>"
+// 解析为独立子实例与真实动作，供宿主执行系统/媒体/打开等服务动作。
+bool ResolveContainerChild(const config::Widget& parent, const std::string& action,
+                           config::Widget* child, std::string* child_action,
+                           std::string* error);
+// 功能：把宿主执行后的子实例设置写回父容器 settings_json。
+bool PersistContainerChild(config::Widget* parent, const config::Widget& child,
+                           std::string* error);
 
 }  // namespace dw::widget

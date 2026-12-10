@@ -95,6 +95,7 @@ class WeatherProvider {
   std::condition_variable wake_;
   std::atomic<bool> stop_{false};
   bool started_ = false;
+  std::string active_key_;
   std::map<std::string, WeatherRequest> pending_;
   std::map<std::string, std::shared_ptr<const WeatherSnapshot>> cache_;
   uint64_t generation_ = 0;

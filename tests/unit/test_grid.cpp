@@ -5,6 +5,7 @@
 #include "ai/ai_service.h"
 #include "app/layout_service.h"
 #include "config/config.h"
+#include "gfx/wallpaper.h"
 #include "layout/grid.h"
 #include "support/test_harness.h"
 #include "widget/registry.h"
@@ -51,6 +52,62 @@ TEST_CASE(GridSpansMetricsAndPlacementAreBounded) {
   CHECK(snapped.row >= 0 && snapped.row <= metrics.rows - 2);
 }
 
+TEST_CASE(WidgetUsesItsFullGridSpanAndReleasesCellsWhenShrunk) {
+  const layout::Region region{0.0, 0.0, 0.10, 10, 8, 20.0};
+  const auto metrics = layout::ComputeMetrics(region, {0, 0, 1000, 800});
+  const auto single = app::layout_service::WidgetVisualRect(metrics, {0, 0, {1, 1}});
+  const auto wide = app::layout_service::WidgetVisualRect(metrics, {0, 0, {2, 1}});
+  const auto tall = app::layout_service::WidgetVisualRect(metrics, {0, 0, {1, 2}});
+  const auto next = app::layout_service::WidgetVisualRect(metrics, {1, 0, {1, 1}});
+  CHECK_NEAR(single.width, 80.0, 0.01);
+  CHECK_NEAR(single.height, 80.0, 0.01);
+  CHECK_NEAR(wide.width, 180.0, 0.01);
+  CHECK_NEAR(tall.height, 180.0, 0.01);
+  CHECK_NEAR(next.x - (single.x + single.width), 20.0, 0.01);
+  std::vector<layout::Occupant> items{{"first", {0, 0, {2, 1}}, true}};
+  CHECK(!layout::CanPlace(metrics, items, "second", {1, 0, {1, 1}}));
+  items.front().placement.span = {1, 1};
+  CHECK(layout::CanPlace(metrics, items, "second", {1, 0, {1, 1}}));
+}
+
+TEST_CASE(GridReflowKeepsValidCardsAndMovesDisplacedCards) {
+  const auto metrics = layout::ComputeMetrics({0, 0, 0.125, 3, 2, 8}, {0, 0, 800, 600});
+  config::AppConfig config;
+  config.widgets.resize(4);
+  for (size_t i = 0; i < config.widgets.size(); ++i) {
+    auto& widget = config.widgets[i];
+    widget.id = std::to_string(i);
+    widget.type = config::WidgetType::kClock;
+    widget.screen_id = "display";
+    widget.placement = "placed";
+    widget.span_columns = 2;
+    widget.span_rows = 1;
+  }
+  config.widgets[0].grid_column = 3;
+  config.widgets[1].grid_column = 1;
+  config.widgets[2].grid_column = 4;
+  config.widgets[3].screen_id = "offline";
+  config.widgets[3].grid_column = 9;
+
+  app::layout_service::ReflowRegion(&config, "display", metrics);
+  CHECK_EQ(config.widgets[1].grid_column, 1);
+  CHECK_EQ(config.widgets[1].grid_row, 0);
+  CHECK_EQ(config.widgets[0].placement, std::string("placed"));
+  CHECK_EQ(config.widgets[0].grid_row, 1);
+  CHECK_EQ(config.widgets[2].placement, std::string("unplaced"));
+  CHECK_EQ(config.widgets[3].grid_column, 9);
+}
+
+TEST_CASE(GridEdgesStayAlignedAtFractionalDpi) {
+  window::MonitorInfo monitor;
+  monitor.dpi = 120;
+  const auto left = window::DipToPhysicalRect(-400.4, 7.3, 60.4, 49.6, monitor);
+  const auto right = window::DipToPhysicalRect(-340.0, 7.3, 60.4, 49.6, monitor);
+  CHECK_EQ(left.right, right.left);
+  CHECK_EQ(left.top, right.top);
+  CHECK_EQ(left.bottom, right.bottom);
+}
+
 TEST_CASE(GridFirstFitNeverOverlapsAndRejectsFullGrid) {
   layout::Region region;
   region.pitch = 0.12;
@@ -80,6 +137,43 @@ TEST_CASE(GridFirstFitNeverOverlapsAndRejectsFullGrid) {
   CHECK_EQ(moved->row, 0);
 }
 
+TEST_CASE(GridDropUsesExactCenterAndStableTieOrder) {
+  const layout::Region region{0, 0, 0.10, 5, 5, 20};
+  const auto metrics = layout::ComputeMetrics(region, {-1000, -500, 1000, 500});
+  const layout::Span span{1, 1};
+  const auto middle = layout::CellRect(metrics, {2, 2, span});
+  const double x = middle.x + middle.width / 2;
+  const double y = middle.y + middle.height / 2;
+  const std::vector<layout::Occupant> blocked{{"other", {2, 2, span}, true}};
+  const auto tie = layout::NearestFitToCenter(metrics, blocked, span, x, y, "dragged");
+  CHECK(tie.has_value());
+  CHECK_EQ(tie->column, 2);
+  CHECK_EQ(tie->row, 1);
+  const auto lower_right = layout::NearestFitToCenter(
+      metrics, blocked, span, x + 35, y + 45, "dragged");
+  CHECK(lower_right.has_value());
+  CHECK_EQ(lower_right->column, 2);
+  CHECK_EQ(lower_right->row, 3);
+  const auto self = layout::NearestFitToCenter(metrics, blocked, span, x, y, "other");
+  CHECK(self.has_value());
+  CHECK_EQ(self->row, 2);
+  CHECK_EQ(self->column, 2);
+
+  std::vector<layout::Occupant> almost_full;
+  for (int row = 0; row < metrics.rows; ++row) {
+    for (int col = 0; col < metrics.columns; ++col) {
+      if ((col == 0 && row == 2) || (col == 4 && row == 4)) continue;
+      almost_full.push_back({"occupied", {col, row, span}, true});
+    }
+  }
+  const auto nearest = layout::NearestFitToCenter(
+      metrics, almost_full, span, x + 45, y + 45, "dragged");
+  CHECK(nearest.has_value());
+  CHECK_EQ(nearest->column, 4);
+  CHECK_EQ(nearest->row, 4);
+  CHECK(!layout::NearestFitToCenter(metrics, almost_full, {2, 1}, x, y, "dragged"));
+}
+
 TEST_CASE(WidgetRegistryMatchesSerializedTypeNames) {
   std::string error;
   CHECK(widget::ValidateRegistry(&error));
@@ -93,6 +187,37 @@ TEST_CASE(WidgetRegistryMatchesSerializedTypeNames) {
   CHECK(definition != nullptr);
   if (definition) CHECK(definition->type == config::WidgetType::kControlCenter);
   CHECK(widget::FindByName("does-not-exist") == nullptr);
+}
+
+TEST_CASE(GridAutoWorkAreaFillsEntireWorkspace) {
+  const layout::WorkArea works[] = {
+      {0, 0, 1920, 1040}, {0, 0, 2560, 1400}, {0, 0, 3840, 2120},
+      {-1080, 0, 1080, 1880}, {0, 0, 1536, 832},
+  };
+  for (const layout::WorkArea& work : works) {
+    const layout::Region region = layout::AutoWorkAreaRegion(work);
+    layout::Metrics metrics = layout::ComputeMetrics(region, work);
+    CHECK(metrics.valid);
+    CHECK(metrics.columns >= 4);
+    CHECK(metrics.columns == region.columns);
+    CHECK(metrics.rows == region.rows);
+    CHECK(metrics.pitch >= 40.0);
+    const double used_width = metrics.columns * metrics.pitch - metrics.gap;
+    const double used_height = metrics.rows * metrics.pitch - metrics.gap;
+    CHECK(metrics.origin_x <= 24.0);
+    CHECK(metrics.origin_y <= 24.0);
+    CHECK(metrics.origin_x + used_width >= work.width - 24.0);
+    CHECK(metrics.origin_y + used_height >= work.height - 24.0);
+    CHECK(used_width <= work.width + 0.01);
+    CHECK(used_height <= work.height + 0.01);
+    CHECK_NEAR(work.width - (metrics.origin_x + used_width), metrics.origin_x, 1.0);
+    CHECK_NEAR(work.height - (metrics.origin_y + used_height), metrics.origin_y, 1.0);
+    // 旧默认仍然可识别，但不能再作为新默认使用。
+    const layout::Region legacy = layout::LegacyDefaultRegion(work);
+    CHECK(!(legacy.columns == region.columns && legacy.rows == region.rows &&
+            std::fabs(legacy.pitch - region.pitch) < 0.001 &&
+            std::fabs(legacy.origin_x - region.origin_x) < 0.001));
+  }
 }
 
 TEST_CASE(LayoutMigrationPlacesWithoutOverlapAndIsIdempotent) {
@@ -129,7 +254,7 @@ TEST_CASE(LayoutMigrationPlacesWithoutOverlapAndIsIdempotent) {
   monitor.dpi = 96;
   std::string error;
   CHECK(app::layout_service::MigrateLayout(&config, {monitor}, &error));
-  CHECK_EQ(config.schema_version, 2);
+  CHECK_EQ(config.schema_version, 3);
   CHECK(!config.needs_layout_migration);
   int placed = 0;
   std::vector<layout::Placement> placements;
@@ -159,6 +284,130 @@ TEST_CASE(LayoutMigrationPlacesWithoutOverlapAndIsIdempotent) {
     if (config.widgets[i].placement != "placed") continue;
     CHECK_EQ(config.widgets[i].grid_column, before[i].column);
     CHECK_EQ(config.widgets[i].grid_row, before[i].row);
+  }
+}
+
+TEST_CASE(LayoutMigrationUpgradesOldDefaultButPreservesCustom) {
+  window::MonitorInfo monitor;
+  monitor.device_name = L"\\\\.\\DISPLAY1";
+  monitor.work = RECT{0, 0, 1920, 1040};
+  monitor.bounds = monitor.work;
+  monitor.dpi = 96;
+  monitor.primary = true;
+  const layout::WorkArea work = app::layout_service::WorkAreaDip(monitor);
+  const layout::Region legacy = layout::LegacyDefaultRegion(work);
+  const layout::Region automatic = layout::AutoWorkAreaRegion(work);
+
+  config::AppConfig config;
+  config.schema_version = 2;
+  config.needs_layout_migration = true;
+  config::ScreenLayout screen;
+  screen.id = "\\\\.\\DISPLAY1";
+  screen.monitor = screen.id;
+  screen.mode = "custom";
+  screen.region = legacy;
+  config.screens.push_back(screen);
+  config::Widget widget;
+  widget.id = "clock";
+  widget.type = config::WidgetType::kClock;
+  widget.type_name = "clock";
+  widget.placement = "placed";
+  widget.screen_id = screen.id;
+  widget.region_id = "main";
+  widget.grid_column = 1;
+  widget.grid_row = 1;
+  widget.span_columns = 2;
+  widget.span_rows = 2;
+  config.widgets.push_back(widget);
+  std::string error;
+  CHECK(app::layout_service::MigrateLayout(&config, {monitor}, &error));
+  CHECK_EQ(config.schema_version, 3);
+  CHECK_EQ(config.screens.front().mode, std::string("auto"));
+  CHECK_EQ(config.screens.front().region.columns, automatic.columns);
+  CHECK_NEAR(config.screens.front().region.pitch, automatic.pitch, 0.0001);
+  CHECK_EQ(config.widgets.front().placement, std::string("placed"));
+  const int migrated_column = config.widgets.front().grid_column;
+  const int migrated_row = config.widgets.front().grid_row;
+  // 二次启动不重复迁移，不移动已迁移组件。
+  CHECK(app::layout_service::MigrateLayout(&config, {monitor}, &error));
+  CHECK_EQ(config.widgets.front().grid_column, migrated_column);
+  CHECK_EQ(config.widgets.front().grid_row, migrated_row);
+
+  // 用户自定义局部区域必须原样保留，不能被自动铺满覆盖。
+  config::AppConfig custom;
+  custom.schema_version = 2;
+  custom.needs_layout_migration = true;
+  config::ScreenLayout custom_screen;
+  custom_screen.id = "\\\\.\\DISPLAY1";
+  custom_screen.monitor = custom_screen.id;
+  custom_screen.mode = "custom";
+  custom_screen.region = layout::Region{0.05, 0.05, 0.1, 4, 4, 10.0};
+  custom.screens.push_back(custom_screen);
+  custom.widgets.push_back(widget);
+  CHECK(app::layout_service::MigrateLayout(&custom, {monitor}, &error));
+  CHECK_EQ(custom.schema_version, 3);
+  CHECK_EQ(custom.screens.front().mode, std::string("custom"));
+  CHECK_NEAR(custom.screens.front().region.pitch, 0.1, 0.0001);
+  CHECK_EQ(custom.screens.front().region.columns, 4);
+  CHECK_EQ(custom.widgets.front().grid_column, 1);
+  CHECK_EQ(custom.widgets.front().grid_row, 1);
+}
+
+TEST_CASE(DisconnectedScreenKeepsPlacementAndDoesNotFallBackToPrimary) {
+  window::MonitorInfo primary;
+  primary.device_name = L"\\\\.\\DISPLAY1";
+  primary.work = RECT{0, 0, 1920, 1040};
+  primary.bounds = primary.work;
+  primary.dpi = 96;
+  primary.primary = true;
+  config::AppConfig config;
+  config.schema_version = 2;
+  config.needs_layout_migration = true;
+  config::ScreenLayout offline;
+  offline.id = "\\\\.\\DISPLAY2";
+  offline.monitor = offline.id;
+  offline.mode = "custom";
+  offline.region = layout::Region{0.1, 0.1, 0.1, 4, 4, 10.0};
+  config.screens.push_back(offline);
+  config::Widget widget;
+  widget.id = "offline-clock";
+  widget.type = config::WidgetType::kClock;
+  widget.type_name = "clock";
+  widget.placement = "placed";
+  widget.screen_id = offline.id;
+  widget.region_id = "main";
+  widget.grid_column = 1;
+  widget.grid_row = 1;
+  widget.span_columns = 2;
+  widget.span_rows = 2;
+  config.widgets.push_back(widget);
+  std::string error;
+  CHECK(app::layout_service::MigrateLayout(&config, {primary}, &error));
+  layout::Metrics metrics;
+  CHECK(!app::layout_service::MetricsForScreen(config, offline.id, {primary}, &metrics));
+  CHECK_EQ(config.widgets.front().placement, std::string("placed"));
+  CHECK_EQ(config.widgets.front().screen_id, offline.id);
+  const auto occupants = app::layout_service::OccupantsFor(config, offline.id, "main");
+  CHECK_EQ(occupants.size(), static_cast<size_t>(1));
+  const auto primary_occupants =
+      app::layout_service::OccupantsFor(config, "\\\\.\\DISPLAY1", "main");
+  CHECK(primary_occupants.empty());
+}
+
+TEST_CASE(FirstRunCreatesAutoWorkAreaRegion) {
+  window::MonitorInfo monitor;
+  monitor.device_name = L"\\\\.\\DISPLAY1";
+  monitor.work = RECT{0, 0, 2560, 1400};
+  monitor.bounds = monitor.work;
+  monitor.dpi = 144;
+  monitor.primary = true;
+  config::AppConfig config;
+  app::layout_service::EnsureScreens(&config, {monitor});
+  CHECK_EQ(config.screens.size(), static_cast<size_t>(1));
+  if (!config.screens.empty()) {
+    CHECK_EQ(config.screens.front().mode, std::string("auto"));
+    CHECK(config.screens.front().region.columns >= 6);
+    CHECK(config.screens.front().region.origin_x <= 0.02);
   }
 }
 
@@ -200,6 +449,26 @@ TEST_CASE(LayoutServiceScalesAt125And150PercentDpi) {
     CHECK(std::fabs(static_cast<double>(physical.bottom - physical.top) - dip.height * scale) <=
           2.0);
   }
+}
+
+TEST_CASE(GlassEdgeWeightsFollowLightDirection) {
+  const gfx::GlassEdgeWeights right = gfx::ComputeGlassEdgeWeights(0.0f);
+  CHECK_NEAR(right.right, 1.0f, 1e-4);
+  CHECK_NEAR(right.left, 0.0f, 1e-4);
+  CHECK_NEAR(right.top, 0.0f, 1e-4);
+  CHECK_NEAR(right.bottom, 0.0f, 1e-4);
+  const gfx::GlassEdgeWeights bottom = gfx::ComputeGlassEdgeWeights(90.0f);
+  CHECK_NEAR(bottom.bottom, 1.0f, 1e-4);
+  CHECK_NEAR(bottom.right, 0.0f, 1e-4);
+  const gfx::GlassEdgeWeights left = gfx::ComputeGlassEdgeWeights(180.0f);
+  CHECK_NEAR(left.left, 1.0f, 1e-4);
+  const gfx::GlassEdgeWeights top = gfx::ComputeGlassEdgeWeights(270.0f);
+  CHECK_NEAR(top.top, 1.0f, 1e-4);
+  const gfx::GlassEdgeWeights diagonal = gfx::ComputeGlassEdgeWeights(45.0f);
+  CHECK_NEAR(diagonal.right, 0.7071f, 1e-3);
+  CHECK_NEAR(diagonal.bottom, 0.7071f, 1e-3);
+  CHECK_NEAR(diagonal.left, 0.0f, 1e-4);
+  CHECK_NEAR(diagonal.top, 0.0f, 1e-4);
 }
 
 TEST_CASE(AiConnectionValidationAndUrlResolution) {

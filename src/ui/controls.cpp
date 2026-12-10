@@ -30,6 +30,7 @@ Color ButtonFill(const Palette& palette, ButtonKind kind, const ControlState& st
   }
   if (state.pressed) return palette.pressed;
   if (state.hover) return palette.hover;
+  if (state.selected) return WithAlpha(palette.accent, 0.22f);
   return palette.control;
 }
 

@@ -63,6 +63,25 @@ Useful manual runs:
 `--diagnostics` writes window backends, rectangles, visible state, present counts,
 plugin worker state, data values, content revision and the device generation.
 
+Widget and wallpaper diagnostics (development evidence, not part of the release
+UI):
+
+- `--capture-widgets <dir>`: composed window/screen PNG per widget; falls back to
+  an offscreen scene readback when window capture is unavailable.
+- `--capture-widget-scenes <dir>`: scene-only PNG per widget. Useful to verify
+  compact card layout when windows are covered or the system refuses
+  `Windows.Graphics.Capture` for the target window.
+- `--capture-live-wallpaper <dir>`: enumerates dynamic wallpaper hosts, attempts
+  a short `Windows.Graphics.Capture` session and writes `live-wallpaper.json`
+  plus any captured frame PNG. `--no-live-wallpaper` disables the live path so a
+  run can be compared against the static wallpaper path.
+- `dw_live_wallpaper_probe.exe` (`tools/live_wallpaper_probe.cpp`, not installed
+  into the release package): creates a full-screen top-level window with moving
+  stripes and a frame counter for the same host-discovery/capture entry;
+  `--seconds N` bounds the run, `--capture-self PATH` performs an independent
+  `CaptureWindowBgra` self-test to separate "system capture unavailable" from
+  "target window type rejected".
+
 For UI acceptance, use a copied configuration and an isolated data
 directory (never the repository `config/`), then open the management center.
 The final evidence is stored under the unique `test-runs/<run-id>/` together

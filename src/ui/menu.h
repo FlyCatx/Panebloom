@@ -31,7 +31,8 @@ class PopupMenu {
   PopupMenu(const PopupMenu&) = delete;
   PopupMenu& operator=(const PopupMenu&) = delete;
 
-  int Show(HWND owner, POINT screen_point, std::vector<MenuItem> items, bool dark);
+  int Show(HWND owner, POINT screen_point, std::vector<MenuItem> items, bool dark,
+           bool desktop_context = false);
   // 功能：用同一套绘制代码离屏生成示例菜单 PNG，用于透明边缘/DPI/长文字验收。
   bool CapturePreview(const std::filesystem::path& path, bool dark, std::string* error);
 

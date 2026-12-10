@@ -191,7 +191,122 @@ TEST_CASE(AiStreamingIgnoresLateEventsAfterStop) {
   }
 }
 
-TEST_CASE(AiStreamingAcceptsTruncatedSseWithoutCrash) {  const std::string sse =
+TEST_CASE(AiCanonicalOriginBindsSchemeHostAndPort) {
+  CHECK_EQ(ai::CanonicalOrigin("HTTPS://API.Example.COM:443/v1?q=1#x"),
+           std::string("https://api.example.com"));
+  CHECK_EQ(ai::CanonicalOrigin("https://api.example.com:8443/chat"),
+           std::string("https://api.example.com:8443"));
+  CHECK_EQ(ai::CanonicalOrigin("http://127.0.0.1:11434/v1"),
+           std::string("http://127.0.0.1:11434"));
+  CHECK(ai::CanonicalOrigin("https://user:pass@example.com/v1").empty());
+  CHECK(ai::CanonicalOrigin("ftp://example.com/v1").empty());
+  CHECK(ai::CanonicalOrigin("not a url").empty());
+  ai::Connection connection;
+  connection.id = "c";
+  connection.base_url = "https://api.example.com/v1";
+  connection.chat_url = "https://proxy.example.com/chat";
+  CHECK_EQ(ai::ChatOrigin(connection), std::string("https://proxy.example.com"));
+  connection.chat_url.clear();
+  CHECK_EQ(ai::ChatOrigin(connection), std::string("https://api.example.com"));
+}
+
+TEST_CASE(AiStopConversationIsIsolated) {
+  const std::string sse =
+      "data: {\"choices\":[{\"delta\":{\"content\":\"LATE\"}}]}\n\n";
+  LoopbackHttpServer server(200, "text/event-stream", sse, 400);
+  CHECK(server.port() != 0);
+  ai::Service service;
+  std::string error;
+  CHECK(service.Load(MakeDataDir("ai-http-stop-isolated"), &error));
+  service.Config().mutable_config().connections.push_back(MakeConnection(server.port()));
+  const std::string first = service.NewConversation("loopback");
+  CHECK(service.Send(first, "hello", &error));
+  CHECK(!service.StopConversation("another-conversation"));
+  CHECK(service.state().status == ai::ChatStatus::kConnecting ||
+        service.state().status == ai::ChatStatus::kStreaming);
+  CHECK(service.StopConversation(first));
+  CHECK(service.state().status == ai::ChatStatus::kCancelled);
+}
+
+TEST_CASE(AiResendAfterStopDoesNotWaitForCancelledHttpRead) {
+  const std::string sse =
+      "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\n"
+      "data: [DONE]\n\n";
+  LoopbackHttpServer delayed(200, "text/event-stream", sse, 1500);
+  LoopbackHttpServer immediate(200, "text/event-stream", sse);
+  CHECK(delayed.port() != 0);
+  CHECK(immediate.port() != 0);
+  ai::Service service;
+  std::string error;
+  CHECK(service.Load(MakeDataDir("ai-http-resend-after-stop"), &error));
+  service.Config().mutable_config().connections.push_back(MakeConnection(delayed.port()));
+  ai::Connection next_connection = MakeConnection(immediate.port());
+  next_connection.id = "loopback-next";
+  next_connection.name = "loopback-next";
+  service.Config().mutable_config().connections.push_back(next_connection);
+  const std::string first = service.NewConversation("loopback");
+  CHECK(service.Send(first, "first", &error));
+  CHECK(service.StopConversation(first));
+
+  const std::string next = service.NewConversation("loopback-next");
+  const auto started = std::chrono::steady_clock::now();
+  CHECK(service.Send(next, "second", &error));
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - started).count();
+  CHECK(elapsed < 500);
+  CHECK(WaitForTerminal(&service, 8000));
+  CHECK(service.state().status == ai::ChatStatus::kCompleted);
+  const ai::Conversation* conversation = service.FindConversation(next);
+  CHECK(conversation != nullptr);
+  if (conversation && !conversation->messages.empty()) {
+    CHECK(conversation->messages.back().content.find("OK") != std::string::npos);
+  }
+}
+
+TEST_CASE(AiServiceShutdownDoesNotWaitForCancelledHttpRead) {
+  LoopbackHttpServer delayed(200, "text/event-stream",
+                            "data: [DONE]\n\n", 1500);
+  CHECK(delayed.port() != 0);
+  const auto started = std::chrono::steady_clock::now();
+  {
+    ai::Service service;
+    std::string error;
+    CHECK(service.Load(MakeDataDir("ai-http-shutdown-cancel"), &error));
+    service.Config().mutable_config().connections.push_back(MakeConnection(delayed.port()));
+    const std::string conversation = service.NewConversation("loopback");
+    CHECK(service.Send(conversation, "hello", &error));
+  }
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - started).count();
+  CHECK(elapsed < 500);
+}
+
+TEST_CASE(AiResponseProbeIsSeparateFromModelDiscovery) {
+  const std::string sse =
+      "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\n"
+      "data: [DONE]\n\n";
+  LoopbackHttpServer server(200, "text/event-stream", sse);
+  CHECK(server.port() != 0);
+  ai::Service service;
+  std::string error;
+  CHECK(service.Load(MakeDataDir("ai-http-response-probe"), &error));
+  service.Config().mutable_config().connections.push_back(MakeConnection(server.port()));
+  CHECK(service.StartProbe("loopback", &error, ai::ProbeState::Kind::kResponse));
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(8000);
+  while (service.probe().running && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  const ai::ProbeState probe = service.probe();
+  CHECK(!probe.running);
+  CHECK(probe.ok);
+  CHECK(probe.kind == ai::ProbeState::Kind::kResponse);
+  CHECK(probe.message.find("真实响应") != std::string::npos);
+  CHECK(probe.duration_ms >= 0);
+}
+
+TEST_CASE(AiStreamingAcceptsTruncatedSseWithoutCrash) {
+  const std::string sse =
       "data: {\"choices\":[{\"delta\":{\"content\":\"A\"}}]}\n\n";
   LoopbackHttpServer server(200, "text/event-stream", sse);
   CHECK(server.port() != 0);

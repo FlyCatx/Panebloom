@@ -1,4 +1,4 @@
-﻿#include "widget/widget_settings.h"
+#include "widget/widget_settings.h"
 
 #include <algorithm>
 #include <cmath>
@@ -31,16 +31,25 @@ std::vector<Field> Build(config::WidgetType type) {
               {"current", i18n::S::kFieldCurrent, FieldType::kNumber, 0, 1000000, 16, nullptr,
                0},
               {"unit", i18n::S::kFieldUnit, FieldType::kText, 0, 0, 16, nullptr, 0}};
+    case config::WidgetType::kAnalogClock:
+      return {{"hide_numbers", i18n::S::kClockHideNumbers, FieldType::kBool, 0, 0, 8, nullptr, 0, "0"},
+              {"hide_second_hand", i18n::S::kClockHideSecondHand,
+               FieldType::kBool, 0, 0, 8, nullptr, 0, "0"}};
+    case config::WidgetType::kControlCenter:
+      return {{"hide_network", i18n::S::kControlHideNetwork, FieldType::kBool, 0, 0, 8, nullptr, 0},
+              {"hide_brightness", i18n::S::kControlHideBrightness,
+               FieldType::kBool, 0, 0, 8, nullptr, 0},
+              {"hide_media", i18n::S::kControlHideMedia, FieldType::kBool, 0, 0, 8, nullptr, 0},
+              {"hide_desktop_icons", i18n::S::kControlHideDesktopIcons,
+               FieldType::kBool, 0, 0, 8, nullptr, 0}};
     case config::WidgetType::kGlass:
-      return {{"blur", i18n::S::kGlassBlur, FieldType::kNumber, 0, 48, 8, nullptr, 0},
-              {"refraction", i18n::S::kGlassRefraction, FieldType::kNumber, 0, 40, 8, nullptr,
-               0},
-              {"dispersion", i18n::S::kGlassDispersion, FieldType::kNumber, 0, 8, 8, nullptr, 0},
-              {"tint", i18n::S::kGlassTint, FieldType::kNumber, 0, 0.9, 8, nullptr, 0},
-              {"highlight", i18n::S::kGlassHighlight, FieldType::kNumber, 0, 1, 8, nullptr, 0},
-              {"light_angle", i18n::S::kGlassDirection, FieldType::kNumber, 0, 360, 8, nullptr,
-               0},
-              {"mode", i18n::S::kFieldMode, FieldType::kChoice, 0, 0, 16, kGlassModes, 2}};
+      return {{"mode", i18n::S::kGlassMode, FieldType::kChoice, 0, 0, 16, kGlassModes, 2, "glass"},
+              {"blur", i18n::S::kGlassBlur, FieldType::kNumber, 0, 48, 8, nullptr, 0, "18"},
+              {"tint", i18n::S::kGlassTint, FieldType::kNumber, 0, 0.9, 8, nullptr, 0, "0.18"},
+              {"refraction", i18n::S::kGlassRefraction, FieldType::kNumber, 0, 40, 8, nullptr, 0, "10"},
+              {"dispersion", i18n::S::kGlassDispersion, FieldType::kNumber, 0, 8, 8, nullptr, 0, "1.5"},
+              {"highlight", i18n::S::kGlassHighlight, FieldType::kNumber, 0, 1, 8, nullptr, 0, "0.55"},
+              {"light_angle", i18n::S::kGlassDirection, FieldType::kNumber, 0, 360, 8, nullptr, 0, "45"}};
     case config::WidgetType::kFolder:
       return {{"path", i18n::S::kFieldPath, FieldType::kText, 0, 0, 1024, nullptr, 0}};
     case config::WidgetType::kSlideshow:
@@ -107,6 +116,11 @@ const ListSpec* List(config::WidgetType type) {
   if (found != specs.end()) return &found->second;
   ListSpec spec;
   switch (type) {
+    case config::WidgetType::kSearch:
+      spec.array_key = "items";
+      spec.fields = {{"label", i18n::S::kListName, false, 64},
+                     {"target", i18n::S::kListUrl, false, 2048}};
+      break;
     case config::WidgetType::kLinks:
       spec.array_key = "items";
       spec.fields = {{"name", i18n::S::kListName, false, 64},
@@ -139,12 +153,10 @@ const ListSpec* List(config::WidgetType type) {
 }
 
 const std::vector<Field>& Fields(config::WidgetType type) {
-  static std::vector<std::pair<config::WidgetType, std::vector<Field>>> cache;
-  for (const auto& entry : cache) {
-    if (entry.first == type) return entry.second;
-  }
-  cache.emplace_back(type, Build(type));
-  return cache.back().second;
+  static std::map<config::WidgetType, std::vector<Field>> cache;
+  const auto found = cache.find(type);
+  if (found != cache.end()) return found->second;
+  return cache.emplace(type, Build(type)).first->second;
 }
 
 std::string FieldValue(const config::Widget& widget, const Field& field) {
@@ -155,7 +167,7 @@ std::string FieldValue(const config::Widget& widget, const Field& field) {
     return {};
   }
   const cJSON* item = Find(document.root(), field.key);
-  if (!item) return {};
+  if (!item) return field.default_value;
   if (field.type == FieldType::kBool) {
     return cJSON_IsTrue(item) ? "1" : "0";
   }
@@ -210,6 +222,44 @@ bool SetFieldValue(config::Widget* widget, const Field& field, const std::string
     cJSON_AddStringToObject(root, field.key, value.c_str());
   }
   widget->settings_json = json::PrintUnformatted(root);
+  return true;
+}
+
+bool HasSettingsPreview(config::WidgetType type) {
+  using config::WidgetType;
+  return type != WidgetType::kUnknown && type != WidgetType::kPlugin &&
+         type != WidgetType::kTemplate;
+}
+
+bool CanResetSettings(config::WidgetType type) {
+  using config::WidgetType;
+  return type == WidgetType::kClock || type == WidgetType::kAnalogClock ||
+         type == WidgetType::kData || type == WidgetType::kGlass ||
+         type == WidgetType::kControlCenter;
+}
+
+// 功能：只重置所属组件的内容参数，保留布局、主题和同一实例标识。
+bool ResetSettings(config::Widget* widget) {
+  if (!widget || !CanResetSettings(widget->type)) return false;
+  const config::Widget defaults;
+  if (widget->type == config::WidgetType::kClock) {
+    widget->clock_format = defaults.clock_format;
+    widget->clock_face = defaults.clock_face;
+    widget->clock_24h = defaults.clock_24h;
+    widget->clock_show_date = defaults.clock_show_date;
+    widget->clock_show_weekday = defaults.clock_show_weekday;
+    widget->clock_show_seconds = defaults.clock_show_seconds;
+    widget->clock_hide_numbers = defaults.clock_hide_numbers;
+  } else if (widget->type == config::WidgetType::kData) {
+    widget->data_layout = defaults.data_layout;
+    widget->rows = {"cpu.usage", "memory.usage"};
+  } else {
+    config::Widget updated = *widget;
+    for (const Field& field : Fields(widget->type)) {
+      if (!SetFieldValue(&updated, field, field.default_value, nullptr)) return false;
+    }
+    widget->settings_json = std::move(updated.settings_json);
+  }
   return true;
 }
 

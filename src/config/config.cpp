@@ -504,14 +504,24 @@ bool ReadSettings(const cJSON* widget, const cJSON* settings, Widget* out,
                                   std::to_string(out->text.size()), "text is too long"));
     }
   } else if (out->type == WidgetType::kClock) {
-    reject_unknown({"format", "show_date", "show_weekday", "hour24", "show_seconds",
+    reject_unknown({"format", "face", "show_date", "show_weekday", "hour24", "show_seconds",
+                    "hide_numbers",
                     "font_family", "font_size", "font_weight", "align", "color",
                     "opacity", "radius", "panel", "padding"});
     get_string("format", &out->clock_format);
+    get_string("face", &out->clock_face);
+    if (out->clock_face != "auto" && out->clock_face != "digital" &&
+        out->clock_face != "ticks" && out->clock_face != "split" &&
+        out->clock_face != "analog") {
+      errors->push_back(MakeError("widget.json", settings_path + ".face",
+                                  "auto|digital|ticks|split|analog", out->clock_face,
+                                  "invalid clock face"));
+    }
     get_bool("show_date", &out->clock_show_date);
     get_bool("show_weekday", &out->clock_show_weekday);
     get_bool("hour24", &out->clock_24h);
     get_bool("show_seconds", &out->clock_show_seconds);
+    get_bool("hide_numbers", &out->clock_hide_numbers);
     if (!ValidateClockFormat(out->clock_format, &error)) {
       errors->push_back(MakeError("widget.json", settings_path + ".format", "strftime subset",
                                   out->clock_format, error));
@@ -1564,16 +1574,18 @@ LoadResult Load(const std::filesystem::path& config_dir,
   candidate.schema_dir = schema_dir;
   const cJSON* root = document.root();
   if (!json::GetInt(root, "schema_version", "$", &candidate.schema_version, &error)) {
-    result.errors.push_back(MakeError(widget_file, "$.schema_version", "integer 1 or 2", "", error));
+    result.errors.push_back(MakeError(widget_file, "$.schema_version", "integer 1..3", "", error));
     return result;
   }
-  if (candidate.schema_version != 1 && candidate.schema_version != 2) {
-    result.errors.push_back(MakeError(widget_file, "$.schema_version", "1 or 2",
+  if (candidate.schema_version < 1 || candidate.schema_version > 3) {
+    result.errors.push_back(MakeError(widget_file, "$.schema_version", "1, 2 or 3",
                                       std::to_string(candidate.schema_version),
                                       "unsupported configuration schema version"));
     return result;
   }
-  candidate.needs_layout_migration = candidate.schema_version == 1;
+  // schema 1 需要 anchor/offset 迁移；schema 2 需要把旧 0.2 固定 6x4 区域升级为
+  // 自动工作区并保留用户自定义区域；schema 3 已带 mode，不再迁移。
+  candidate.needs_layout_migration = candidate.schema_version < 3;
   if (!json::GetString(root, "theme", "$", &candidate.theme_file, &error)) {
     result.errors.push_back(MakeError(widget_file, "$.theme", "theme file name", "", error));
     return result;
@@ -1635,6 +1647,24 @@ LoadResult Load(const std::filesystem::path& config_dir,
           monitor = id;
         }
         parsed.monitor = monitor;
+        // schema 3 明确保存 auto/custom；旧配置缺少该字段时先按 custom 读入，
+        // 迁移阶段再依据旧默认算法识别并升级，绝不凭近似值覆盖用户自定义。
+        std::string mode = "custom";
+        if (const cJSON* mode_item = Opt(screen, "mode")) {
+          if (!cJSON_IsString(mode_item) || !mode_item->valuestring) {
+            result.errors.push_back(MakeError(widget_file, screen_path + ".mode",
+                                              "auto or custom", json::TypeName(mode_item),
+                                              "invalid region mode"));
+          } else {
+            mode = mode_item->valuestring;
+          }
+        }
+        if (mode != "auto" && mode != "custom") {
+          result.errors.push_back(MakeError(widget_file, screen_path + ".mode",
+                                            "auto or custom", mode, "invalid region mode"));
+          mode = "custom";
+        }
+        parsed.mode = mode;
         const cJSON* region = Opt(screen, "region");
         if (!region || !cJSON_IsObject(region)) {
           result.errors.push_back(MakeError(widget_file, screen_path + ".region", "object",
@@ -1673,9 +1703,9 @@ LoadResult Load(const std::filesystem::path& config_dir,
         candidate.screens.push_back(std::move(parsed));
       }
     }
-  } else if (candidate.schema_version == 2) {
-    result.errors.push_back(MakeError(widget_file, "$.screens", "array (required for schema 2)",
-                                      json::TypeName(screens), "schema 2 requires screens"));
+  } else if (candidate.schema_version >= 2) {
+    result.errors.push_back(MakeError(widget_file, "$.screens", "array (required for schema 2+)",
+                                      json::TypeName(screens), "schema 2+ requires screens"));
   }
 
   const cJSON* widgets = Opt(root, "widgets");
@@ -1705,7 +1735,7 @@ LoadResult Load(const std::filesystem::path& config_dir,
                                             "duplicate widget id"));
         }
       }
-      if (candidate.schema_version == 2) {
+      if (candidate.schema_version >= 2) {
         if (!layout::LegalSpan(layout::Span{parsed.span_columns, parsed.span_rows})) {
           result.errors.push_back(MakeError(widget_file, path + ".grid",
                                             "one of the seven legal spans",
@@ -1889,6 +1919,8 @@ std::string SerializeWidget(const Widget& widget, std::string* error) {
       break;
     case WidgetType::kClock:
       AppendStringSetting(&out, "format", widget.clock_format, &first);
+      AppendStringSetting(&out, "face", widget.clock_face, &first);
+      if (widget.clock_hide_numbers) AppendBoolSetting(&out, "hide_numbers", true, &first);
       AppendBoolSetting(&out, "show_date", widget.clock_show_date, &first);
       AppendBoolSetting(&out, "show_weekday", widget.clock_show_weekday, &first);
       AppendBoolSetting(&out, "hour24", widget.clock_24h, &first);
@@ -2068,7 +2100,7 @@ std::string SerializeWidget(const Widget& widget, std::string* error) {
 
 std::string Serialize(const AppConfig& config, std::string* error) {
   if (error) error->clear();
-  std::string out = "{\n  \"schema_version\": 2,\n  \"layout_revision\": ";
+  std::string out = "{\n  \"schema_version\": 3,\n  \"layout_revision\": ";
   out += std::to_string(config.layout_revision);
   out += ",\n  \"theme\": \"";
   out += JsonEscape(config.theme_file);
@@ -2077,7 +2109,9 @@ std::string Serialize(const AppConfig& config, std::string* error) {
     const ScreenLayout& screen = config.screens[i];
     if (i) out += ",";
     out += "\n    {\"id\": \"" + JsonEscape(screen.id) + "\", \"monitor\": \"" +
-           JsonEscape(screen.monitor) + "\", \"region\": {\"origin_x\": " +
+           JsonEscape(screen.monitor) + "\", \"mode\": \"" +
+           JsonEscape(screen.mode == "auto" ? "auto" : "custom") +
+           "\", \"region\": {\"origin_x\": " +
            FormatDouble(screen.region.origin_x) + ", \"origin_y\": " +
            FormatDouble(screen.region.origin_y) + ", \"pitch\": " +
            FormatDouble(screen.region.pitch) + ", \"columns\": " +

@@ -108,6 +108,56 @@ textures belong to the current `RenderDevice` generation.
 The background worker is a bounded decode path, not a hard timeout: an
 external codec can still block one call, and shutdown waits for that call.
 
+## Dynamic wallpaper
+
+`FindWallpaperHosts` enumerates desktop windows and looks for the window a
+wallpaper program (Wallpaper Engine, Lively and similar) renders the desktop
+background into. A candidate must be visible, at least about half the size of a
+monitor and must have a top-level ancestor whose subtree does not contain
+`SHELLDLL_DefView` / `SysListView32`; otherwise the capture would include
+desktop icons. Only the desktop background window is captured, never the whole
+screen. `WallpaperCaptureCandidates` returns the content window and each parent
+up to the top level, because `Windows.Graphics.Capture` may reject child or
+shell windows; `QueryGraphicsCaptureSupported` checks the system capability
+before attempting a session.
+
+`WallpaperFrameCapturer` owns one free-threaded `Windows.Graphics.Capture`
+session with a two-buffer frame pool. `Poll` copies the newest frame into its own
+texture and closes nothing; a size change, host destruction, device change or
+capture error closes the session and lets the next update re-detect. Capture is
+driven from the host's `kTimerWallpaper` at about 8 frames per second, only on
+the UI thread, and is skipped while no desktop widget is visible.
+
+`WallpaperFrameDownsampler` copies a frame into a reusable staging texture,
+maps it once and box-averages it to at most 960x600 BGRA. `FrameFingerprint`
+samples a 32x32 lattice; identical frames do not trigger redraws or C# material
+recomputation. The C# glass renderer samples these CPU pixels with the monitor
+rectangle as its draw transform, so a static widget over a moving wallpaper
+keeps updating and a dragged widget keeps following its screen position. When
+no host exists, the session fails, or the option is disabled, the static
+wallpaper blur path is used unchanged and diagnostics report `live_status` and
+`live_error`.
+
+Windows 10 22H2 refuses `GraphicsCaptureItem.CreateForWindow` for the Wallpaper
+Engine `WPEDesktopDX11Window` (a child of `WorkerW`) and for the `WorkerW` /
+`Progman` shell windows with `E_INVALIDARG`; the probe tool shows the same error
+even for an ordinary top-level window in a separate process on this machine.
+The production code therefore treats every failure as "static fallback" and
+logs the HRESULT. `InjectLiveFrameForTesting` feeds synthetic BGRA frames through
+the same live-frame store, which the gfx test uses to verify that changing the
+source frame changes the rendered glass pixels (render-chain verification only).
+
+## Compact legacy widget cards
+
+`src/app/widget_metrics.*` owns shape selection (`CompactShapeFor`), text width
+estimation and font fitting. The estimator is an approximation for layout
+decisions only; DirectWrite still performs final typesetting. `scene_builder`
+uses it to draw the 1x1/1x2/2x1/2x2 cards for legacy content widgets and for
+functional registered widgets, so a card never contains the old full layout.
+Image, text and the 2x2 liquid-glass preview keep their own scene paths; the
+glass preview therefore still shows its real material status instead of a type
+glyph.
+
 
 ## Resize and device loss
 

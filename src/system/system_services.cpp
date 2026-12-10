@@ -637,9 +637,9 @@ std::string SaveMediaCover(
     std::error_code ec;
     std::filesystem::create_directories(cache_dir, ec);
     if (ec) return {};
-    const std::filesystem::path temporary = cache_dir / L"media-cover.tmp";
-    const std::filesystem::path target =
-        cache_dir / (std::wstring(L"media-cover.") + Utf8ToUtf16(extension));
+    const std::wstring name = L"media-cover-" + Utf8ToUtf16(RandomHex(12));
+    const std::filesystem::path temporary = cache_dir / (name + L".tmp");
+    const std::filesystem::path target = cache_dir / (name + L"." + Utf8ToUtf16(extension));
     {
       std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
       if (!output) return {};
@@ -649,10 +649,9 @@ std::string SaveMediaCover(
     }
     std::filesystem::rename(temporary, target, ec);
     if (ec) {
-      std::filesystem::remove(target, ec);
-      std::filesystem::rename(temporary, target, ec);
+      std::filesystem::remove(temporary, ec);
+      return {};
     }
-    if (ec) return {};
     return Utf16ToUtf8(target.wstring());
   } catch (...) {
     return {};
@@ -683,6 +682,10 @@ void MediaService::Stop() {
   stop_.store(true);
   if (thread_.joinable()) thread_.join();
   running_ = false;
+  if (impl_ && !impl_->cover_path.empty()) {
+    std::error_code ec;
+    std::filesystem::remove(Utf8ToUtf16(impl_->cover_path), ec);
+  }
   impl_.reset();
 }
 
@@ -746,7 +749,16 @@ void MediaService::ExecuteCommand(int command) {
     const auto session = impl_->manager->GetCurrentSession();
     if (!session) return;
     if (command == 1) {
-      session.TryTogglePlayPauseAsync().get();
+      const auto info = session.GetPlaybackInfo();
+      const auto controls = info.Controls();
+      if (controls.IsPlayPauseToggleEnabled()) {
+        session.TryTogglePlayPauseAsync().get();
+      } else if (info.PlaybackStatus() == winrt::Windows::Media::Control::
+          GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing) {
+        if (controls.IsPauseEnabled()) session.TryPauseAsync().get();
+      } else if (controls.IsPlayEnabled()) {
+        session.TryPlayAsync().get();
+      }
     } else if (command == 2) {
       session.TrySkipNextAsync().get();
     } else if (command == 3) {
@@ -761,7 +773,7 @@ void MediaService::ExecuteSeek() {
   if (fraction < 0.0 || !impl_ || !impl_->manager.has_value()) return;
   try {
     const auto session = impl_->manager->GetCurrentSession();
-    if (!session) return;
+    if (!session || !session.GetPlaybackInfo().Controls().IsPlaybackPositionEnabled()) return;
     const auto timeline = session.GetTimelineProperties();
     const int64_t start = timeline.StartTime().count();
     const int64_t end = timeline.EndTime().count();
@@ -788,10 +800,15 @@ void MediaService::PollOnce() {
         snapshot->source_app = ToUtf8(session.SourceAppUserModelId().c_str());
         if (impl_) {
           const std::string cover_key =
-              snapshot->title + "|" + snapshot->artist + "|" + snapshot->source_app;
+              snapshot->title + "|" + snapshot->artist + "|" + snapshot->source_app + "|" +
+              ToUtf8(properties.AlbumTitle().c_str()) + "|" + std::to_string(properties.TrackNumber());
           if (cover_key != impl_->cover_key) {
             impl_->cover_key = cover_key;
-            impl_->cover_path.clear();
+            if (!impl_->cover_path.empty()) {
+              std::error_code ec;
+              std::filesystem::remove(Utf8ToUtf16(impl_->cover_path), ec);
+              impl_->cover_path.clear();
+            }
             try {
               if (properties.Thumbnail()) {
                 impl_->cover_path = SaveMediaCover(properties.Thumbnail(), impl_->cache_dir);
@@ -807,6 +824,9 @@ void MediaService::PollOnce() {
                                          GlobalSystemMediaTransportControlsSessionPlaybackStatus::
                                              Playing;
         const auto controls = info.Controls();
+        snapshot->can_play_pause = controls.IsPlayPauseToggleEnabled() ||
+            (snapshot->playing ? controls.IsPauseEnabled() : controls.IsPlayEnabled());
+        snapshot->can_seek = controls.IsPlaybackPositionEnabled();
         snapshot->can_next = controls.IsNextEnabled();
         snapshot->can_previous = controls.IsPreviousEnabled();
         const auto timeline = session.GetTimelineProperties();
@@ -827,7 +847,10 @@ void MediaService::PollOnce() {
     const MediaSnapshot& old = *snapshot_;
     changed = old.has_session != snapshot->has_session || old.playing != snapshot->playing ||
               old.title != snapshot->title || old.artist != snapshot->artist ||
-              old.can_next != snapshot->can_next ||
+              old.source_app != snapshot->source_app || old.cover_path != snapshot->cover_path ||
+              old.error != snapshot->error ||
+              old.can_play_pause != snapshot->can_play_pause ||
+              old.can_seek != snapshot->can_seek || old.can_next != snapshot->can_next ||
               old.can_previous != snapshot->can_previous ||
               std::abs(old.position_ms - snapshot->position_ms) > 900 ||
               old.duration_ms != snapshot->duration_ms;

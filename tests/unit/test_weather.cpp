@@ -139,6 +139,7 @@ TEST_CASE(WeatherKeyAndCodeTextAreDeterministic) {
 
 TEST_CASE(WeatherProviderReportsParseFailureWithoutFakeValues) {
   data::WeatherProvider provider;
+  std::atomic<int> delivered{0};
   provider.SetTransportForTesting(
       [](const std::string&, std::string* body, std::string* error) {
         (void)error;
@@ -146,7 +147,7 @@ TEST_CASE(WeatherProviderReportsParseFailureWithoutFakeValues) {
         return true;
       });
   std::string error;
-  CHECK(provider.Start([](std::shared_ptr<const data::WeatherSnapshot>) {}, &error));
+  CHECK(provider.Start([&](std::shared_ptr<const data::WeatherSnapshot>) { ++delivered; }, &error));
   data::WeatherRequest request;
   request.latitude = 1.0;
   request.longitude = 2.0;
@@ -161,5 +162,10 @@ TEST_CASE(WeatherProviderReportsParseFailureWithoutFakeValues) {
   CHECK(failed != nullptr);
   CHECK(!failed->error.empty());
   CHECK_NEAR(failed->temperature, 0.0, 0.01);
+  CHECK(WaitFor([&] { return delivered.load() == 1; }, 2000));
+  request.force = true;
+  provider.Request(request);
+  CHECK(WaitFor([&] { return delivered.load() == 2; }, 2000));
+  CHECK(provider.Get(key)->status == data::WeatherStatus::kError);
   provider.Stop();
 }

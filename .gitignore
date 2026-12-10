@@ -25,3 +25,5 @@ __pycache__/
 *.etl
 *.bak
 /Desktop-widget-local/
+/src/managed/**/bin/
+/src/managed/**/obj/

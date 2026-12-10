@@ -15,6 +15,8 @@
 
 namespace dw::app::layout_service {
 
+
+
 // 功能：稳定屏幕 ID。使用显示器设备名（如 \\.\DISPLAY1），不使用枚举索引。
 std::string ScreenIdFor(const window::MonitorInfo& monitor);
 
@@ -45,6 +47,9 @@ std::vector<layout::Occupant> OccupantsFor(const config::AppConfig& config,
 // 功能：组件在 DIP 中的目标矩形；未放置、屏幕断开或越界返回 false。
 bool WidgetRectDip(const config::AppConfig& config, const config::Widget& widget,
                    const std::vector<window::MonitorInfo>& monitors, layout::RectD* rect);
+// 功能：按当前跨度生成窗口、绘制、吸附与占位共用的矩形。
+layout::RectD WidgetVisualRect(const layout::Metrics& metrics,
+                               const layout::Placement& placement);
 
 // 功能：组件在物理像素中的窗口矩形。
 bool WidgetWindowRect(const config::AppConfig& config, const config::Widget& widget,
@@ -69,6 +74,10 @@ bool FirstFitFor(const config::AppConfig& config, const std::string& screen_id,
                  const std::string& self, layout::Placement* placement, std::string* error);
 
 // 功能：请求的跨度是否能在该组件当前位置附近合法放置；用于尺寸切换预览。
+// 功能：显式修改网格时保留仍合法的组件，将越界项放入最近空位。
+void ReflowRegion(config::AppConfig* config, const std::string& screen_id,
+                  const layout::Metrics& metrics);
+
 bool PreviewSpanPlacement(const config::AppConfig& config, const config::Widget& widget,
                           const layout::Span& span,
                           const std::vector<window::MonitorInfo>& monitors,

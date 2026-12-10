@@ -246,6 +246,7 @@ const char* OpName(Op op) {
     case Op::kImage: return "image";
     case Op::kLine: return "line";
     case Op::kCircle: return "circle";
+    case Op::kSvgIcon: return "svg_icon";
   }
   return "unknown";
 }
@@ -353,6 +354,14 @@ bool ValidateCommand(const Command& command, const Limits& limits, std::string* 
       }
       break;
     }
+    case Op::kSvgIcon:
+      if (!check(command.x, "x") || !check(command.y, "y") ||
+          !check(command.width, "width") || !check(command.height, "height") ||
+          command.width <= 0 || command.height <= 0 || command.image.empty() ||
+          command.image.size() > 32) {
+        return Fail(error, "invalid host SVG icon command");
+      }
+      break;
     case Op::kLine:
       if (!check(command.x, "x1") || !check(command.y, "y1") ||
           !check(command.center_x, "x2") || !check(command.center_y, "y2") ||
@@ -467,6 +476,13 @@ void AppendCommand(std::string* output, const Command& command) {
       }
       output->append("}");
       return;
+    case Op::kSvgIcon:
+      output->append(",\"x\":"); AppendNumber(output, command.x);
+      output->append(",\"y\":"); AppendNumber(output, command.y);
+      output->append(",\"w\":"); AppendNumber(output, command.width);
+      output->append(",\"h\":"); AppendNumber(output, command.height);
+      output->append(",\"icon\":\""); output->append(JsonEscape(command.image)); output->append("\"");
+      break;
     case Op::kLine:
       output->append(",\"x1\":"); AppendNumber(output, command.x);
       output->append(",\"y1\":"); AppendNumber(output, command.y);

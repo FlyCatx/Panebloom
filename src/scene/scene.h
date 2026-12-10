@@ -25,6 +25,7 @@ enum class Op {
   kImage,
   kLine,
   kCircle,
+  kSvgIcon,  // 仅用于宿主内置图标，插件解析不接受此命令。
 };
 
 struct Color {
@@ -52,7 +53,7 @@ struct Command {
   int font_weight = 400;
   std::string align = "left";
   bool wrap = true;
-  std::string image;  // safe relative path, or absolute host path when system_path
+  std::string image;  // 图片路径，或内置 SVG 图标名。
   // 仅宿主构造的场景可置 true：图片来自用户显式选择的系统文件（轮播）。插件
   // 场景反序列化不会设置该字段，仍只允许资源根内相对路径。
   bool system_path = false;

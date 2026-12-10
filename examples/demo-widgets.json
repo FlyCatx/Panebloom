@@ -1,0 +1,380 @@
+{
+  "schema_version": 1,
+  "theme": "theme.json",
+  "widgets": [
+    {
+      "id": "demo-clock",
+      "type": "clock",
+      "monitor": "primary",
+      "anchor": "top-left",
+      "offset": {
+        "x": 124,
+        "y": 94
+      },
+      "size": {
+        "width": 128,
+        "height": 128
+      },
+      "layer": "desktop",
+      "input": "interactive",
+      "draggable": true,
+      "no_activate": true,
+      "panel": true,
+      "settings": {
+        "format": "%H:%M:%S",
+        "hour24": true,
+        "show_seconds": true,
+        "show_date": true,
+        "show_weekday": true,
+        "align": "center",
+        "font_size": 34,
+        "face": "ticks"
+      }
+    },
+    {
+      "id": "demo-glass",
+      "type": "glass",
+      "monitor": "primary",
+      "anchor": "top-left",
+      "offset": {
+        "x": 268,
+        "y": 94
+      },
+      "size": {
+        "width": 128,
+        "height": 128
+      },
+      "layer": "desktop",
+      "input": "interactive",
+      "draggable": true,
+      "no_activate": true,
+      "panel": true,
+      "settings": {
+        "settings": {
+          "mode": "glass",
+          "blur": 18,
+          "refraction": 10,
+          "dispersion": 1.5,
+          "tint": 0.18,
+          "highlight": 0.55,
+          "light_angle": 45
+        }
+      }
+    },
+    {
+      "id": "demo-system",
+      "type": "data",
+      "monitor": "primary",
+      "anchor": "top-left",
+      "offset": {
+        "x": 412,
+        "y": 94
+      },
+      "size": {
+        "width": 62,
+        "height": 62
+      },
+      "layer": "desktop",
+      "input": "interactive",
+      "draggable": true,
+      "no_activate": true,
+      "panel": true,
+      "settings": {
+        "layout": "detailed",
+        "rows": [
+          "cpu.usage",
+          "memory.usage",
+          "memory.used"
+        ],
+        "font_size": 13
+      }
+    },
+    {
+      "id": "demo-control-center",
+      "type": "control-center",
+      "monitor": "primary",
+      "anchor": "top-left",
+      "offset": {
+        "x": 124,
+        "y": 245
+      },
+      "size": {
+        "width": 264,
+        "height": 128
+      },
+      "layer": "desktop",
+      "input": "interactive",
+      "draggable": true,
+      "no_activate": true,
+      "panel": true,
+      "settings": {}
+    },
+    {
+      "id": "demo-analog-clock",
+      "type": "analog-clock",
+      "monitor": "primary",
+      "anchor": "top-left",
+      "offset": {
+        "x": 412,
+        "y": 245
+      },
+      "size": {
+        "width": 128,
+        "height": 128
+      },
+      "layer": "desktop",
+      "input": "interactive",
+      "draggable": true,
+      "no_activate": true,
+      "panel": true,
+      "settings": {}
+    },
+    {
+      "id": "demo-countdown",
+      "type": "countdown",
+      "monitor": "primary",
+      "anchor": "top-left",
+      "offset": {
+        "x": 124,
+        "y": 406
+      },
+      "size": {
+        "width": 62,
+        "height": 62
+      },
+      "layer": "desktop",
+      "input": "interactive",
+      "draggable": true,
+      "no_activate": true,
+      "panel": true,
+      "settings": {
+        "duration_ms": 300000,
+        "remind": true
+      }
+    },
+    {
+      "id": "demo-pomodoro",
+      "type": "pomodoro",
+      "monitor": "primary",
+      "anchor": "top-left",
+      "offset": {
+        "x": 268,
+        "y": 406
+      },
+      "size": {
+        "width": 128,
+        "height": 62
+      },
+      "layer": "desktop",
+      "input": "interactive",
+      "draggable": true,
+      "no_activate": true,
+      "panel": true,
+      "settings": {
+        "focus_minutes": 25,
+        "short_minutes": 5,
+        "long_minutes": 15,
+        "rounds_before_long": 4,
+        "auto_start": false
+      }
+    },
+    {
+      "id": "demo-weather-square",
+      "type": "weather",
+      "monitor": "primary",
+      "anchor": "top-left",
+      "offset": {
+        "x": 412,
+        "y": 406
+      },
+      "size": {
+        "width": 62,
+        "height": 62
+      },
+      "layer": "desktop",
+      "input": "interactive",
+      "draggable": true,
+      "no_activate": true,
+      "panel": true,
+      "settings": {
+        "location": "上海",
+        "latitude": 31.2304,
+        "longitude": 121.4737,
+        "unit": "celsius"
+      }
+    },
+    {
+      "id": "demo-media",
+      "type": "media",
+      "monitor": "primary",
+      "anchor": "top-left",
+      "offset": {
+        "x": 124,
+        "y": 548
+      },
+      "size": {
+        "width": 128,
+        "height": 62
+      },
+      "layer": "desktop",
+      "input": "interactive",
+      "draggable": true,
+      "no_activate": true,
+      "panel": true,
+      "settings": {}
+    },
+    {
+      "id": "demo-weather-wide",
+      "type": "weather",
+      "monitor": "primary",
+      "anchor": "top-left",
+      "offset": {
+        "x": 556,
+        "y": 406
+      },
+      "size": {
+        "width": 128,
+        "height": 62
+      },
+      "layer": "desktop",
+      "input": "interactive",
+      "draggable": true,
+      "no_activate": true,
+      "panel": true,
+      "settings": {
+        "location": "上海",
+        "latitude": 31.2304,
+        "longitude": 121.4737,
+        "unit": "celsius"
+      }
+    },
+    {
+      "id": "demo-weather-tall",
+      "type": "weather",
+      "monitor": "primary",
+      "anchor": "top-left",
+      "offset": {
+        "x": 700,
+        "y": 406
+      },
+      "size": {
+        "width": 62,
+        "height": 128
+      },
+      "layer": "desktop",
+      "input": "interactive",
+      "draggable": true,
+      "no_activate": true,
+      "panel": true,
+      "settings": {
+        "location": "上海",
+        "latitude": 31.2304,
+        "longitude": 121.4737,
+        "unit": "celsius"
+      }
+    },
+    {
+      "id": "demo-todo-group",
+      "type": "group",
+      "monitor": "primary",
+      "anchor": "top-left",
+      "offset": {
+        "x": 556,
+        "y": 245
+      },
+      "size": {
+        "width": 264,
+        "height": 128
+      },
+      "layer": "desktop",
+      "input": "interactive",
+      "draggable": true,
+      "no_activate": true,
+      "panel": true,
+      "settings": {
+        "settings": {
+          "children": [
+            {
+              "id": "demo-group-todo",
+              "type": "todo",
+              "column": 0,
+              "row": 0,
+              "columns": 2,
+              "rows": 2,
+              "settings": {}
+            },
+            {
+              "id": "demo-group-date",
+              "type": "date",
+              "column": 2,
+              "row": 0,
+              "columns": 2,
+              "rows": 2,
+              "settings": {}
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "demo-media-wide",
+      "type": "media",
+      "monitor": "primary",
+      "anchor": "top-left",
+      "offset": {
+        "x": 268,
+        "y": 548
+      },
+      "size": {
+        "width": 264,
+        "height": 128
+      },
+      "layer": "desktop",
+      "input": "interactive",
+      "draggable": true,
+      "no_activate": true,
+      "panel": true,
+      "settings": {}
+    },
+    {
+      "id": "demo-date-square",
+      "type": "date",
+      "monitor": "primary",
+      "anchor": "top-left",
+      "offset": {
+        "x": 556,
+        "y": 94
+      },
+      "size": {
+        "width": 62,
+        "height": 62
+      },
+      "layer": "desktop",
+      "input": "interactive",
+      "draggable": true,
+      "no_activate": true,
+      "panel": true,
+      "settings": {}
+    },
+    {
+      "id": "demo-date-wide",
+      "type": "date",
+      "monitor": "primary",
+      "anchor": "top-left",
+      "offset": {
+        "x": 628,
+        "y": 94
+      },
+      "size": {
+        "width": 128,
+        "height": 62
+      },
+      "layer": "desktop",
+      "input": "interactive",
+      "draggable": true,
+      "no_activate": true,
+      "panel": true,
+      "settings": {}
+    }
+  ]
+}

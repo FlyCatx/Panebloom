@@ -145,9 +145,10 @@ RECT DipToPhysicalRect(double x_dip, double y_dip, double width_dip, double heig
   const double scale = Scale(monitor);
   const int left = static_cast<int>(std::lround(x_dip * scale));
   const int top = static_cast<int>(std::lround(y_dip * scale));
-  const int width = std::max(1, static_cast<int>(std::lround(width_dip * scale)));
-  const int height = std::max(1, static_cast<int>(std::lround(height_dip * scale)));
-  return RECT{left, top, left + width, top + height};
+  // 从两端分别取整，确保共用网格边的组件在分数 DPI 下仍共用同一个像素边。
+  const int right = static_cast<int>(std::lround((x_dip + width_dip) * scale));
+  const int bottom = static_cast<int>(std::lround((y_dip + height_dip) * scale));
+  return RECT{left, top, std::max(left + 1, right), std::max(top + 1, bottom)};
 }
 
 RECT ClampRectToWorkArea(const RECT& rect, const RECT& work) {

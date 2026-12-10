@@ -2,6 +2,7 @@ param(
     [ValidateSet('Debug', 'Release')][string]$Configuration = 'Debug',
     [string]$ArtifactsRoot = '',
     [string]$BuildDir = '',
+    [ValidateRange(1, 32)][int]$Parallelism = 4,
     [switch]$Clean,
     [bool]$StrictWarnings = $true,
     [switch]$WithTestPlugins
@@ -46,7 +47,7 @@ $configureArguments = @(
     '-DDW_BUILD_TESTS=ON',
     '-DDW_BUILD_TEST_PLUGINS=ON'
 )
-$buildArguments = @('--build', $BuildDir, '--config', $Configuration, '--parallel')
+$buildArguments = @('--build', $BuildDir, '--config', $Configuration, '--parallel', $Parallelism)
 
 Write-Host "Building $Configuration into $BuildDir"
 Invoke-External -FilePath $cmake -Arguments $configureArguments -LogPath $logPath

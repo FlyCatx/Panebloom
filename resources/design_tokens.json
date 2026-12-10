@@ -23,6 +23,16 @@
     "section": { "size": 16, "weight": 600 },
     "title": { "size": 22, "weight": 600 }
   },
+  "widget_card": {
+    "inset": 12,
+    "compact_inset": 6,
+    "gap": 6,
+    "primary_text": 44,
+    "title_text": 16,
+    "detail_text": 11,
+    "control": 30,
+    "cover_radius": 8
+  },
   "dark": {
     "window": "#1E1E1E",
     "sidebar": "#232323",

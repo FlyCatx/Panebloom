@@ -161,6 +161,20 @@ bool ParseDocument(const cJSON* root, Tokens* tokens, std::string* error) {
     }
   }
 
+  const cJSON* card = cJSON_GetObjectItemCaseSensitive(root, "widget_card");
+  if (cJSON_IsObject(card)) {
+    auto& style = tokens->widget_card;
+    ReadNumber(card, "inset", 4.0f, 24.0f, &style.inset);
+    ReadNumber(card, "compact_inset", 2.0f, style.inset, &style.compact_inset);
+    ReadNumber(card, "gap", 2.0f, 16.0f, &style.gap);
+    ReadNumber(card, "primary_text", 24.0f, 64.0f, &style.primary_text);
+    ReadNumber(card, "title_text", 12.0f, 24.0f, &style.title_text);
+    ReadNumber(card, "detail_text", 9.0f, 16.0f, &style.detail_text);
+    ReadNumber(card, "control", 20.0f, 40.0f, &style.control);
+    ReadNumber(card, "cover_radius", 0.0f, 20.0f, &style.cover_radius);
+    style.compact_inset = std::min(style.compact_inset, style.inset);
+  }
+
   const cJSON* dark = cJSON_GetObjectItemCaseSensitive(root, "dark");
   const cJSON* light = cJSON_GetObjectItemCaseSensitive(root, "light");
   if (!cJSON_IsObject(dark) || !cJSON_IsObject(light)) {

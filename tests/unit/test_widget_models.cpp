@@ -1,10 +1,19 @@
+#include <algorithm>
 #include <filesystem>
+#include <cmath>
+#include <ctime>
 #include <string>
 
+#include "app/scene_builder.h"
 #include "common/path.h"
 #include "common/time_util.h"
+#include "common/json.h"
 #include "config/config.h"
+#include "i18n/localization.h"
+#include "cJSON.h"
 #include "support/test_harness.h"
+#include "system/system_snapshots.h"
+#include "widget/widget_ui.h"
 
 using namespace dw;
 using namespace test;
@@ -49,6 +58,200 @@ TEST_CASE(TimeUtilParsesLocalDateTimeAndDuration) {
   CHECK_EQ(dw::FormatDurationHms(0), std::string("00:00:00"));
   CHECK_EQ(dw::FormatDurationHms(90061000), std::string("1d 01:01:01"));
   CHECK_EQ(dw::FormatDurationHms(-500), std::string("00:00:00"));
+}
+
+TEST_CASE(ConverterUnitButtonsSwapAndPreservePhysicalQuantity) {
+  config::Widget widget;
+  widget.type = config::WidgetType::kConverter;
+  widget.type_name = "converter";
+  widget.settings_json =
+      "{\"category\":\"length\",\"from\":\"m\",\"to\":\"km\",\"value\":1000}";
+  std::string error;
+  CHECK(widget::ApplyStateAction(&widget, "conv.to", &error));
+  json::Document document;
+  CHECK(json::Document::Parse(widget.settings_json, json::Limits{}, &document, &error));
+  const cJSON* to = cJSON_GetObjectItemCaseSensitive(document.root(), "to");
+  CHECK(cJSON_IsString(to));
+  const std::string first_to = to && to->valuestring ? to->valuestring : "";
+  CHECK(first_to != "km");
+  CHECK(widget::ApplyStateAction(&widget, "conv.from", &error));
+  CHECK(json::Document::Parse(widget.settings_json, json::Limits{}, &document, &error));
+  const cJSON* changed_from = cJSON_GetObjectItemCaseSensitive(document.root(), "from");
+  CHECK(cJSON_IsString(changed_from));
+  CHECK(std::string(changed_from && changed_from->valuestring ? changed_from->valuestring : "") !=
+        "m");
+
+  config::Widget swap;
+  swap.type = config::WidgetType::kConverter;
+  swap.type_name = "converter";
+  swap.settings_json =
+      "{\"category\":\"length\",\"from\":\"m\",\"to\":\"km\",\"value\":1000}";
+  CHECK(widget::ApplyStateAction(&swap, "conv.swap", &error));
+  CHECK(json::Document::Parse(swap.settings_json, json::Limits{}, &document, &error));
+  const cJSON* from = cJSON_GetObjectItemCaseSensitive(document.root(), "from");
+  const cJSON* after_to = cJSON_GetObjectItemCaseSensitive(document.root(), "to");
+  const cJSON* value = cJSON_GetObjectItemCaseSensitive(document.root(), "value");
+  CHECK(cJSON_IsString(from));
+  CHECK(cJSON_IsString(after_to));
+  CHECK(cJSON_IsNumber(value));
+  CHECK_EQ(std::string(from && from->valuestring ? from->valuestring : ""), std::string("km"));
+  CHECK_EQ(std::string(after_to && after_to->valuestring ? after_to->valuestring : ""),
+           std::string("m"));
+  // 1000 m = 1 km；交换后把 1 作为新输入，输出仍为 1000 m。
+  CHECK(std::fabs((value ? value->valuedouble : 0.0) - 1.0) < 1e-9);
+}
+
+TEST_CASE(ConverterAcceptsInputFromEitherUnitSide) {
+  config::Widget widget;
+  widget.type = config::WidgetType::kConverter;
+  widget.type_name = "converter";
+  widget.settings_json =
+      "{\"category\":\"length\",\"from\":\"m\",\"to\":\"km\",\"value\":1}";
+  std::string error;
+  CHECK(widget::ApplyStateAction(&widget, "conv.set-input:1250", &error));
+  json::Document document;
+  CHECK(json::Document::Parse(widget.settings_json, json::Limits{}, &document, &error));
+  const cJSON* value = cJSON_GetObjectItemCaseSensitive(document.root(), "value");
+  CHECK(cJSON_IsNumber(value));
+  CHECK(std::fabs((value ? value->valuedouble : 0.0) - 1250.0) < 1e-9);
+
+  CHECK(widget::ApplyStateAction(&widget, "conv.set-output:3", &error));
+  CHECK(json::Document::Parse(widget.settings_json, json::Limits{}, &document, &error));
+  value = cJSON_GetObjectItemCaseSensitive(document.root(), "value");
+  CHECK(cJSON_IsNumber(value));
+  CHECK(std::fabs((value ? value->valuedouble : 0.0) - 3000.0) < 1e-9);
+  CHECK(!widget::ApplyStateAction(&widget, "conv.set-output:nan", &error));
+}
+
+TEST_CASE(ContainerChildrenKeepStableIdsSpansAndRotationDeadline) {
+  config::Widget stack;
+  stack.id = "stack-1";
+  stack.type = config::WidgetType::kStack;
+  stack.type_name = "stack";
+  stack.span_columns = 4;
+  stack.span_rows = 2;
+  stack.width = 400;
+  stack.height = 200;
+  const int64_t now = 1893456000000LL;
+  stack.settings_json =
+      "{\"index\":0,\"rotate_seconds\":10,\"last_rotate_ms\":" +
+      std::to_string(now - 10000) +
+      ",\"children\":[{\"id\":\"child-clock\",\"type\":\"clock\",\"columns\":2,\"rows\":2,"
+      "\"settings\":{\"format\":\"%H:%M\",\"show_seconds\":false}},"
+      "{\"id\":\"child-dice\",\"type\":\"dice\",\"columns\":4,\"rows\":2,"
+      "\"settings\":{}}]}";
+  config::Widget child;
+  std::string child_action;
+  std::string error;
+  CHECK(widget::ResolveContainerChild(stack, "stack.child:0:dice.roll", &child,
+                                      &child_action, &error));
+  CHECK_EQ(child.id, std::string("child-clock"));
+  CHECK_EQ(child.span_columns, 2);
+  CHECK_EQ(child.span_rows, 2);
+  CHECK_EQ(child_action, std::string("dice.roll"));
+
+  widget::UiContext context;
+  context.widget = &stack;
+  context.now_ms = now;
+  context.width = 400;
+  context.height = 200;
+  context.columns = 4;
+  context.rows = 2;
+  const widget::BuildResult built = widget::Build(context);
+  CHECK(!built.hits.empty());
+  bool rendered_second = false;
+  for (const widget::HitRegion& hit : built.hits) {
+    if (hit.action.rfind("stack.child:1:", 0) == 0) rendered_second = true;
+  }
+  CHECK(rendered_second);
+  CHECK(built.next_update_ms > 0 && built.next_update_ms <= 10000);
+  CHECK(widget::ApplyStateAction(&stack, "stack.next", &error));
+  CHECK(stack.settings_json.find("\"index\":1") != std::string::npos);
+
+  // 新容器 last_rotate_ms=0 时从保存索引开始，不把 Unix 纪元当起点。
+  config::Widget fresh = stack;
+  fresh.settings_json =
+      "{\"index\":0,\"rotate_seconds\":10,\"last_rotate_ms\":0,"
+      "\"children\":[{\"id\":\"a\",\"type\":\"dice\",\"settings\":{}},"
+      "{\"id\":\"b\",\"type\":\"dice\",\"settings\":{}}]}";
+  context.widget = &fresh;
+  const widget::BuildResult first = widget::Build(context);
+  bool first_child = false;
+  for (const widget::HitRegion& hit : first.hits) {
+    if (hit.action.rfind("stack.child:0:", 0) == 0) first_child = true;
+  }
+  CHECK(first_child);
+}
+
+TEST_CASE(NewWidgetBuildDrawsPanelBeforeContent) {
+  config::Widget widget;
+  widget.type = config::WidgetType::kAiChat;
+  widget.type_name = "ai-chat";
+  widget.width = 600;
+  widget.height = 300;
+  widget.span_columns = 4;
+  widget.span_rows = 2;
+  widget.panel = true;
+  widget.settings_json = "{}";
+  config::Theme theme;
+  widget::UiContext context;
+  context.widget = &widget;
+  context.theme = &theme;
+  context.width = 600;
+  context.height = 300;
+  context.columns = 4;
+  context.rows = 2;
+  const widget::BuildResult built = widget::Build(context);
+  CHECK(!built.scene.commands.empty());
+  if (!built.scene.commands.empty()) {
+    CHECK(built.scene.commands.front().op == scene::Op::kRoundRect);
+    CHECK(built.scene.commands.front().color.a > 0.1f);
+    CHECK(built.scene.commands.front().width > 500.0);
+  }
+  CHECK(!built.hits.empty());
+  bool has_icon_or_input = false;
+  for (const widget::HitRegion& hit : built.hits) {
+    if (hit.action == "ai.input" || hit.action == "ai.click" || hit.action == "ai.open") {
+      has_icon_or_input = true;
+    }
+  }
+  CHECK(has_icon_or_input);
+}
+
+TEST_CASE(SearchDisplaysRegisteredLabelsAndPreservesOpenTargets) {
+  config::Widget widget;
+  widget.id = "search-model-test";
+  widget.type = config::WidgetType::kSearch;
+  widget.type_name = "search";
+  widget.span_columns = 4;
+  widget.span_rows = 2;
+  widget.settings_json =
+      "{\"query\":\"note\",\"items\":["
+      "{\"label\":\"Notepad\",\"target\":\"notepad.exe\"},"
+      "{\"label\":\"Calculator\",\"target\":\"calc.exe\"}]}";
+  config::Theme theme;
+  widget::UiContext context;
+  context.widget = &widget;
+  context.theme = &theme;
+  context.width = 480;
+  context.height = 180;
+  context.columns = 4;
+  context.rows = 2;
+  const widget::BuildResult built = widget::Build(context);
+  bool displayed_label = false;
+  bool correct_target = false;
+  bool excluded_non_match = true;
+  for (const scene::Command& command : built.scene.commands) {
+    if (command.text == "Notepad") displayed_label = true;
+    if (command.text == "notepad.exe") displayed_label = false;
+  }
+  for (const widget::HitRegion& hit : built.hits) {
+    if (hit.action == "open:notepad.exe" && hit.label == "Notepad") correct_target = true;
+    if (hit.label == "Calculator") excluded_non_match = false;
+  }
+  CHECK(displayed_label);
+  CHECK(correct_target);
+  CHECK(excluded_non_match);
 }
 
 TEST_CASE(ConfigRoundTripsCountdownPomodoroAndLauncher) {
@@ -111,4 +314,355 @@ TEST_CASE(ConfigRejectsUnsafeLauncherTargets) {
       "{\"id\":\"same\",\"name\":\"B\",\"target\":\"b.exe\",\"args\":\"\","
       "\"kind\":\"app\",\"icon\":\"app\"}]}}",
       &config));
+}
+
+TEST_CASE(ClockAndSystemCardsKeepCompleteValuesAtSmallSpans) {
+  config::Widget widget;
+  config::Theme theme;
+  app::SceneContext context;
+  context.widget = &widget;
+  context.theme = &theme;
+  CHECK(ParseLocalDateTimeMs("2026-12-09 23:59:58", &context.now_unix_ms));
+  widget.type = config::WidgetType::kClock;
+  widget.clock_show_seconds = true;
+  widget.clock_show_date = true;
+  widget.clock_24h = true;
+  const auto contains = [](const scene::Scene& card, const char* text) {
+    return std::any_of(card.commands.begin(), card.commands.end(),
+                       [text](const scene::Command& cmd) { return cmd.text == text; });
+  };
+  widget.span_columns = 2;
+  widget.span_rows = 1;
+  widget.width = 126;
+  widget.height = 59;
+  CHECK(contains(app::BuildWidgetScene(context), "23:59"));
+  CHECK_EQ(app::NextWidgetDeadlineMs(widget, context.now_unix_ms), 2000);
+  widget.span_columns = 1;
+  widget.span_rows = 2;
+  widget.width = 59;
+  widget.height = 126;
+  const auto tall = app::BuildWidgetScene(context);
+  CHECK(contains(tall, "23"));
+  CHECK(contains(tall, "59"));
+  CHECK_EQ(app::NextWidgetDeadlineMs(widget, context.now_unix_ms), 2000);
+  widget.span_rows = 1;
+  widget.height = 59;
+  const auto dial = app::BuildWidgetScene(context);
+  CHECK_EQ(app::NextWidgetDeadlineMs(widget, context.now_unix_ms), 1000);
+  CHECK(std::any_of(dial.commands.begin(), dial.commands.end(), [](const scene::Command& cmd) {
+    return cmd.op == scene::Op::kLine;
+  }));
+
+  widget.type = config::WidgetType::kData;
+  widget.span_columns = 2;
+  widget.width = 126;
+  widget.rows = {"cpu.usage", "memory.usage"};
+  data::Snapshot sample;
+  sample.values[data::Key::kCpuUsage] = {true, 0, "%", 0, "ok"};
+  sample.values[data::Key::kMemoryUsage] = {true, 100, "%", 0, "ok"};
+  context.data_snapshot = &sample;
+  const auto system = app::BuildWidgetScene(context);
+  CHECK(contains(system, "0%"));
+  CHECK(contains(system, "100%"));
+  context.data_snapshot = nullptr;
+  CHECK(contains(app::BuildWidgetScene(context), "--"));
+}
+
+TEST_CASE(ClockFacesAndControlCenterUseTheComponentSettings) {
+  const auto directory = MakeConfigDir("clock-face-settings");
+  config::AppConfig config;
+  const char clock_config[] = R"({"id":"clock","type":"clock",
+                                  "size":{"width":190,"height":100},
+                                  "settings":{"face":"split","show_date":true}})";
+  CHECK(LoadBody(directory, clock_config, &config));
+  CHECK_EQ(config.widgets.front().clock_face, std::string("split"));
+  std::string error;
+  CHECK(config::Save(config, &error));
+  config::AppConfig restored;
+  CHECK(config::Load(directory, test::SourceDir() / "schemas", &restored).ok);
+  config::Widget clock = restored.widgets.front();
+  CHECK_EQ(clock.clock_face, std::string("split"));
+  clock.span_columns = 4;
+  clock.span_rows = 2;
+  clock.clock_24h = true;
+  app::SceneContext clock_context;
+  clock_context.widget = &clock;
+  clock_context.theme = &restored.theme;
+  CHECK(ParseLocalDateTimeMs("2026-12-09 23:59:58", &clock_context.now_unix_ms));
+  const scene::Scene split = app::BuildWidgetScene(clock_context);
+  const auto has_text = [&](const char* text) {
+    return std::any_of(split.commands.begin(), split.commands.end(),
+                       [text](const scene::Command& cmd) { return cmd.text == text; });
+  };
+  CHECK(has_text("23"));
+  CHECK(has_text("59"));
+  clock.clock_face = "ticks";
+  const scene::Scene ticks = app::BuildWidgetScene(clock_context);
+  CHECK(std::any_of(ticks.commands.begin(), ticks.commands.end(), [](const scene::Command& cmd) {
+    return cmd.op == scene::Op::kLine && cmd.center_y > cmd.y;
+  }));
+
+  config::Widget center;
+  center.type = config::WidgetType::kControlCenter;
+  system::AudioSnapshot audio;
+  audio.valid = true;
+  audio.volume = 0.64f;
+  system::BrightnessSnapshot brightness;
+  brightness.valid = true;
+  brightness.percent = 32;
+  widget::UiContext context;
+  context.widget = &center;
+  context.theme = &restored.theme;
+  context.columns = 2;
+  context.rows = 2;
+  context.width = 128;
+  context.height = 128;
+  context.audio_snapshot = &audio;
+  context.brightness_snapshot = &brightness;
+  const auto has_hit = [](const widget::BuildResult& card, const char* action) {
+    return std::any_of(card.hits.begin(), card.hits.end(),
+                       [action](const widget::HitRegion& hit) { return hit.action == action; });
+  };
+  const auto compact = widget::Build(context);
+  CHECK(has_hit(compact, "control.wifi"));
+  CHECK(has_hit(compact, "control.mute"));
+  CHECK(has_hit(compact, "brightness.down"));
+  center.settings_json = "{\"hide_network\":true,\"hide_brightness\":true}";
+  const auto custom = widget::Build(context);
+  CHECK(!has_hit(custom, "control.wifi"));
+  CHECK(!has_hit(custom, "brightness.down"));
+  CHECK(has_hit(custom, "control.theme"));
+  context.columns = 4;
+  context.rows = 4;
+  context.width = 260;
+  context.height = 260;
+  context.desktop_icons_visible = true;
+  const auto large = widget::Build(context);
+  CHECK(has_hit(large, "control.sound"));
+  CHECK(has_hit(large, "control.mic"));
+  CHECK(has_hit(large, "control.desktop_icons"));
+  for (const auto& hit : large.hits) {
+    CHECK(hit.x >= 0 && hit.y >= 0);
+    CHECK(hit.x + hit.width <= context.width && hit.y + hit.height <= context.height);
+  }
+}
+
+TEST_CASE(CompactCardsDrawControlsThatMatchTheirHitTargets) {
+  config::Widget widget;
+  config::Theme theme;
+  content::Store content;
+  config::UserSettings settings;
+  app::SceneContext context;
+  context.widget = &widget;
+  context.theme = &theme;
+  context.now_unix_ms = 1893456000000LL;
+  widget.width = 62;
+  widget.height = 62;
+  widget.span_columns = 1;
+  widget.span_rows = 1;
+  const auto check = [&](config::WidgetType type, i18n::S label, const char* name) {
+    widget.type = type;
+    const auto rendered = app::BuildWidgetScene(context);
+    const auto button = std::find_if(rendered.commands.begin(), rendered.commands.end(),
+        [&](const auto& command) { return command.text == i18n::T(label); });
+    CHECK(button != rendered.commands.end());
+    std::string action;
+    CHECK(app::HitTestWidget(widget, theme, content, settings, {},
+        button->x + button->width / 2, button->y + button->height / 2, &action));
+    CHECK_EQ(action, std::string(name));
+  };
+  check(config::WidgetType::kCountdown, i18n::S::kCountdownReset, "countdown.reset");
+  check(config::WidgetType::kPomodoro, i18n::S::kPomodoroStart, "pomodoro.toggle");
+  check(config::WidgetType::kWeather, i18n::S::kWeatherDetails, "weather.details");
+}
+TEST_CASE(CompactMediaShowsOnlyTheCurrentTrackAndPlaybackAction) {
+  config::Widget widget;
+  widget.type = config::WidgetType::kMedia;
+  config::Theme theme;
+  system::MediaSnapshot media;
+  widget::UiContext context;
+  context.widget = &widget;
+  context.theme = &theme;
+  context.width = 62;
+  context.height = 62;
+  context.columns = 1;
+  context.rows = 1;
+  context.media_snapshot = &media;
+  CHECK(widget::Build(context).hits.empty());
+  media.has_session = true;
+  media.playing = true;
+  media.can_play_pause = true;
+  media.title = "Current";
+  const auto card = widget::Build(context);
+  CHECK_EQ(card.hits.size(), static_cast<size_t>(1));
+  CHECK_EQ(card.hits.front().action, std::string("media.playpause"));
+  CHECK(card.hits.front().x + card.hits.front().width <= context.width);
+  CHECK(card.hits.front().y + card.hits.front().height <= context.height);
+  CHECK(std::any_of(card.scene.commands.begin(), card.scene.commands.end(), [](const auto& item) {
+    return item.text == "Current";
+  }));
+}
+TEST_CASE(GlassTintLeavesRoomForTheFilteredWallpaper) {
+  config::Widget widget;
+  widget.type = config::WidgetType::kGlass;
+  widget.panel = true;
+  widget.width = 128;
+  widget.height = 128;
+  widget.background_color = "#FFFFFFFF";
+  config::Theme theme;
+  app::SceneContext context;
+  context.widget = &widget;
+  context.theme = &theme;
+  context.wallpaper_backdrop = true;
+  const auto glass = app::BuildWidgetScene(context);
+  CHECK(!glass.commands.empty());
+  CHECK(glass.commands.front().color.a <= 0.40f);
+
+  context.wallpaper_backdrop = false;
+  const auto without_wallpaper = app::BuildWidgetScene(context);
+  CHECK(!without_wallpaper.commands.empty());
+  CHECK_EQ(without_wallpaper.commands.front().color.a, 1.0f);
+}
+
+TEST_CASE(GroupTodoExposesOnlyTheVisibleTasksAndRoutesByChildId) {
+  const auto directory = test::WorkDir() / "group-todo-044";
+  CHECK(path::EnsureDirectory(directory, nullptr));
+  content::Store store;
+  CHECK(store.Load(directory, nullptr));
+  std::string list_id, task_id, other_id;
+  CHECK(store.CreateList("Milestone", &list_id).ok());
+  CHECK(store.CreateTask(list_id, "Review the grouped card", "", &task_id).ok());
+  CHECK(store.CreateTask(list_id, "Already completed", "", &other_id).ok());
+  CHECK(store.SetTaskDone(other_id, true).ok());
+
+  config::Widget group;
+  group.id = "group";
+  group.type = config::WidgetType::kGroup;
+  group.settings_json = R"({"children":[{"id":"todo-child","type":"todo","column":0,"row":0,"columns":2,"rows":2,"settings":{"hide_done":true,"list_id":")"
+      + list_id + R"("}},{"id":"clock-child","type":"clock","column":2,"row":0,"columns":2,"rows":2}]})";
+  config::Theme theme;
+  widget::UiContext context;
+  context.widget = &group;
+  context.content = &store;
+  context.theme = &theme;
+  context.width = 264;
+  context.height = 128;
+  context.columns = 4;
+  context.rows = 2;
+  const auto built = widget::Build(context);
+  const std::string action = "group.child:0:todo-child:todo.toggle:" + task_id;
+  const auto hit = std::find_if(built.hits.begin(), built.hits.end(),
+      [&](const auto& item) { return item.action == action; });
+  CHECK(hit != built.hits.end());
+  CHECK(hit->x >= 10 && hit->x + hit->width <= 132);
+  CHECK(std::none_of(built.hits.begin(), built.hits.end(), [&](const auto& item) {
+    return item.action.ends_with(other_id);
+  }));
+  config::Widget child;
+  std::string child_action;
+  CHECK(widget::ResolveContainerChild(group, action, &child, &child_action, nullptr));
+  CHECK_EQ(child.list_id, list_id);
+  CHECK_EQ(child_action, "todo.toggle:" + task_id);
+  CHECK(!widget::ResolveContainerChild(group, "group.child:0:clock-child:todo.toggle:" + task_id,
+                                       &child, &child_action, nullptr));
+}
+
+TEST_CASE(WeatherUsesDifferentContentForSquareWideAndTallCards) {
+  config::Widget weather;
+  weather.type = config::WidgetType::kWeather;
+  config::Theme theme;
+  data::WeatherSnapshot snapshot;
+  snapshot.status = data::WeatherStatus::kReady;
+  snapshot.temperature = 19;
+  snapshot.hourly = {{"10:00", 20, 0}, {"11:00", 21, 0}};
+  snapshot.daily = {{"12-11", 16, 22, 0}, {"12-12", 17, 24, 0}};
+  app::SceneContext context;
+  context.widget = &weather;
+  context.theme = &theme;
+  context.weather = &snapshot;
+  const auto check = [&](int columns, int rows, bool hourly, bool daily) {
+    weather.span_columns = columns;
+    weather.span_rows = rows;
+    weather.width = 66 * columns - 4;
+    weather.height = 66 * rows - 4;
+    const auto scene = app::BuildWidgetScene(context);
+    const auto has = [&](const std::string& value) {
+      return std::any_of(scene.commands.begin(), scene.commands.end(),
+          [&](const auto& command) { return command.text == value; });
+    };
+    CHECK(has("19°C"));
+    CHECK_EQ(has("10:00"), hourly);
+    CHECK_EQ(has("12-11"), daily);
+    for (const auto& command : scene.commands) {
+      if (command.op != scene::Op::kText) continue;
+      CHECK(command.x >= 0 && command.y >= 0);
+      CHECK(command.x + command.width <= weather.width + 0.01);
+      CHECK(command.y + command.height <= weather.height + 0.01);
+    }
+  };
+  check(1, 1, false, false);
+  check(2, 1, true, false);
+  check(1, 2, false, true);
+}
+
+TEST_CASE(DateUsesSnapshotAndKeepsTheDayAsThePrimaryValue) {
+  config::Widget date;
+  date.type = config::WidgetType::kDate;
+  config::Theme theme;
+  app::SceneContext context;
+  context.theme = &theme;
+  context.widget = &date;
+  std::tm local{};
+  local.tm_year = 130;
+  local.tm_mon = 0;
+  local.tm_mday = 1;
+  local.tm_hour = 12;
+  local.tm_isdst = -1;
+  context.now_unix_ms = static_cast<int64_t>(std::mktime(&local)) * 1000;
+  date.width = 134;
+  date.height = 62;
+  date.span_columns = 2;
+  date.span_rows = 1;
+  const auto card = app::BuildWidgetScene(context);
+  const auto primary = std::max_element(card.commands.begin(), card.commands.end(),
+      [](const auto& a, const auto& b) { return a.font_size < b.font_size; });
+  CHECK(primary != card.commands.end());
+  CHECK_EQ(primary->text, "1");
+  CHECK(std::any_of(card.commands.begin(), card.commands.end(), [](const auto& cmd) {
+    return cmd.text == i18n::MonthTitle(2030, 1);
+  }));
+  CHECK(std::none_of(card.commands.begin(), card.commands.end(), [](const auto& cmd) {
+    return cmd.op == scene::Op::kSvgIcon;
+  }));
+  CHECK_EQ(app::NextWidgetDeadlineMs(date, context.now_unix_ms), 0);
+}
+
+TEST_CASE(WideMediaAddsArtworkAndArtistWithoutInventingSeekOrPlaybackControls) {
+  config::Widget media_widget;
+  media_widget.type = config::WidgetType::kMedia;
+  config::Theme theme;
+  system::MediaSnapshot media;
+  media.has_session = true;
+  media.title = "Current track";
+  media.artist = "Test artist";
+  media.duration_ms = 120000;
+  widget::UiContext context;
+  context.widget = &media_widget;
+  context.theme = &theme;
+  context.media_snapshot = &media;
+  context.width = 264;
+  context.height = 128;
+  context.columns = 4;
+  context.rows = 2;
+  const auto wide = widget::Build(context);
+  CHECK(std::any_of(wide.scene.commands.begin(), wide.scene.commands.end(),
+      [&](const auto& cmd) { return cmd.text == media.artist; }));
+  CHECK(std::any_of(wide.scene.commands.begin(), wide.scene.commands.end(),
+      [](const auto& cmd) { return cmd.op == scene::Op::kSvgIcon && cmd.image == "music"; }));
+  CHECK(wide.hits.empty());
+  CHECK_EQ(wide.next_update_ms, 0);
+  media.can_next = true;
+  const auto next = widget::Build(context);
+  CHECK_EQ(next.hits.size(), static_cast<size_t>(1));
+  CHECK_EQ(next.hits.front().action, "media.next");
 }

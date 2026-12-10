@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(DesktopWidget VERSION 0.2.0 LANGUAGES C CXX)
+project(DesktopWidget VERSION 0.4.5 LANGUAGES C CXX)
 
 enable_testing()
 
@@ -102,7 +102,7 @@ target_link_libraries(dw_data PUBLIC dw_common pdh psapi iphlpapi ws2_32 winhttp
 dw_set_first_party_warnings(dw_data)
 
 # 共用几何库：场景绘制与管理界面都使用同一组贝塞尔圆角路径。
-add_library(dw_geometry STATIC src/ui/geometry.cpp)
+add_library(dw_geometry STATIC src/ui/geometry.cpp src/ui/svg_icons.cpp)
 target_include_directories(dw_geometry PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(dw_geometry PUBLIC d2d1)
 dw_set_first_party_warnings(dw_geometry)
@@ -116,6 +116,7 @@ add_library(dw_gfx STATIC
   src/gfx/host_image_cache.cpp
   src/gfx/wallpaper.cpp
   src/gfx/wallpaper_source.cpp
+  src/gfx/wallpaper_host.cpp
   src/gfx/window_capture.cpp
 )
 target_include_directories(dw_gfx PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -220,6 +221,34 @@ target_link_libraries(plugin_worker PRIVATE
 dw_set_first_party_warnings(plugin_worker)
 
 set(DW_RUNTIME_DIR "${CMAKE_BINARY_DIR}/bin/$<CONFIG>")
+
+# Wallpaper refraction and Gaussian filtering use a C# NativeAOT library.
+# NativeAOT keeps CLR startup and managed code out of the render loop; C++ loads
+# this versioned C ABI on demand and falls back to the normal wallpaper blur.
+get_filename_component(DW_LOCAL_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../Desktop-widget-local" ABSOLUTE)
+find_program(DW_DOTNET_EXECUTABLE dotnet
+  HINTS "${DW_LOCAL_ROOT}/tooling/dotnet10" "${DW_LOCAL_ROOT}/tooling/dotnet10/x64")
+if(NOT DW_DOTNET_EXECUTABLE)
+  message(FATAL_ERROR "The .NET 10 SDK is required to build the C# glass material module.")
+endif()
+set(DW_GLASS_PUBLISH_DIR "${CMAKE_BINARY_DIR}/managed/glass-material")
+set(DW_GLASS_BUILD_DIR "${CMAKE_BINARY_DIR}/managed/glass-build")
+set(DW_GLASS_MATERIAL_DLL "${DW_GLASS_PUBLISH_DIR}/GlassMaterial.dll")
+add_custom_command(
+  OUTPUT "${DW_GLASS_MATERIAL_DLL}"
+  COMMAND "${DW_DOTNET_EXECUTABLE}" publish
+          "${CMAKE_CURRENT_SOURCE_DIR}/src/managed/glass_material/GlassMaterial.csproj"
+          --configuration Release --runtime win-x64 --output "${DW_GLASS_PUBLISH_DIR}"
+          "-p:BaseIntermediateOutputPath=${DW_GLASS_BUILD_DIR}/obj/"
+          "-p:BaseOutputPath=${DW_GLASS_BUILD_DIR}/bin/"
+  DEPENDS
+    src/managed/glass_material/GlassMaterial.csproj
+    src/managed/glass_material/GlassRenderer.cs
+  WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+  COMMENT "Publishing the C# NativeAOT glass material"
+  VERBATIM
+)
+add_custom_target(dw_glass_material DEPENDS "${DW_GLASS_MATERIAL_DLL}")
 set(DW_PLUGIN_DIR "${CMAKE_BINARY_DIR}/bin/$<CONFIG>/plugins")
 set_target_properties(plugin_worker PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${DW_RUNTIME_DIR}")
 
@@ -297,12 +326,13 @@ add_library(dw_app STATIC
   src/widget/widgets_containers.cpp
   src/ai/ai_service.cpp
   src/app/chat_window.cpp
+  src/app/ai_chat_input.cpp
   src/app/color_picker.cpp
   src/system/system_services.cpp
 )
 target_include_directories(dw_app PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_definitions(dw_app PRIVATE
-  DW_VERSION="0.2.0"
+  DW_VERSION="${PROJECT_VERSION}"
   DW_GIT_COMMIT="${DW_GIT_COMMIT}"
   DW_BUILD_TYPE="$<CONFIG>"
 )
@@ -341,6 +371,7 @@ target_link_libraries(dw_app PUBLIC
   wtsapi32
   winhttp
   ws2_32
+  normaliz
   mmdevapi
   windowsapp
   uuid
@@ -372,6 +403,16 @@ add_custom_command(TARGET dw_ui_gallery POST_BUILD
     "$<TARGET_FILE_DIR:dw_ui_gallery>/resources/design_tokens.json"
 )
 
+# 可控动态壁纸源：只用于验收动态壁纸抓取链路，不安装到发行包。
+add_executable(dw_live_wallpaper_probe tools/live_wallpaper_probe.cpp)
+target_include_directories(dw_live_wallpaper_probe PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/src
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(dw_live_wallpaper_probe PRIVATE dw_gfx user32 gdi32)
+set_target_properties(dw_live_wallpaper_probe PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${DW_RUNTIME_DIR}")
+dw_set_first_party_warnings(dw_live_wallpaper_probe)
+
 add_executable(desktop_widget WIN32
   src/app/main.cpp
   resources/app.rc
@@ -382,6 +423,12 @@ target_include_directories(desktop_widget PRIVATE
 )
 target_link_libraries(desktop_widget PRIVATE dw_app)
 set_target_properties(desktop_widget PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${DW_RUNTIME_DIR}")
+add_dependencies(desktop_widget dw_glass_material)
+add_custom_command(TARGET desktop_widget POST_BUILD
+  COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+          "${DW_GLASS_MATERIAL_DLL}" "$<TARGET_FILE_DIR:desktop_widget>/GlassMaterial.dll"
+  VERBATIM
+)
 # 运行期只读取一次类型化视觉参数；资源随程序目录分发，不依赖源码树。
 add_custom_command(TARGET desktop_widget POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:desktop_widget>/resources"
@@ -423,6 +470,7 @@ if(DW_BUILD_TESTS)
     tests/unit/test_panel_service.cpp
     tests/unit/test_weather.cpp
     tests/unit/test_grid.cpp
+    tests/unit/test_widget_metrics.cpp
     tests/unit/test_widget_settings.cpp
     tests/unit/test_ai_http.cpp
     tests/unit/test_system_services.cpp
@@ -494,6 +542,12 @@ if(DW_BUILD_TESTS)
     ole32
   )
   set_target_properties(dw_gfx_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${DW_RUNTIME_DIR}")
+  add_dependencies(dw_gfx_tests dw_glass_material)
+  add_custom_command(TARGET dw_gfx_tests POST_BUILD
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${DW_GLASS_MATERIAL_DLL}" "$<TARGET_FILE_DIR:dw_gfx_tests>/GlassMaterial.dll"
+    VERBATIM
+  )
   dw_set_first_party_warnings(dw_gfx_tests)
   add_test(NAME gfx COMMAND dw_gfx_tests
     --repo "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -573,6 +627,7 @@ endif()
 # ---------------------------------------------------------------------------
 # Install / staging whitelist. Never zip a build directory directly.
 install(TARGETS desktop_widget plugin_worker RUNTIME DESTINATION .)
+install(FILES "${DW_GLASS_MATERIAL_DLL}" DESTINATION .)
 install(TARGETS sample_rect RUNTIME DESTINATION plugins/sample_rect)
 install(TARGETS sample_cpp RUNTIME DESTINATION plugins/sample_cpp)
 install(FILES
@@ -585,6 +640,8 @@ install(FILES
   plugins/sample_cpp/settings.schema.json
   DESTINATION plugins/sample_cpp
 )
+install(FILES examples/demo-widgets.json examples/demo-content.json DESTINATION examples)
+install(FILES examples/run-demo.cmd DESTINATION .)
 install(DIRECTORY config/ DESTINATION config FILES_MATCHING PATTERN "*.json")
 install(FILES resources/design_tokens.json DESTINATION resources)
 install(DIRECTORY schemas/ DESTINATION schemas)

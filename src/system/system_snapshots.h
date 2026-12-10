@@ -29,6 +29,8 @@ struct MediaSnapshot {
   uint64_t generation = 0;
   bool has_session = false;
   bool playing = false;
+  bool can_play_pause = false;
+  bool can_seek = false;
   bool can_next = false;
   bool can_previous = false;
   std::string title;

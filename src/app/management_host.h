@@ -1,5 +1,7 @@
 #pragma once
 
+#include "scene/scene.h"
+
 #include <string>
 #include <vector>
 
@@ -55,6 +57,8 @@ class ManagementHost {
   virtual config::UserSettings& Settings() = 0;
 
   virtual bool ApplyWidget(const config::Widget& widget, std::string* error) = 0;
+  virtual scene::Scene BuildWidgetPreview(const config::Widget& draft) = 0;
+  virtual void UpdateWidgetPreviewSize(config::Widget* draft) const = 0;
   virtual bool AddWidget(config::WidgetType type, std::string* error) = 0;
   virtual bool AddWidgetOnScreen(config::WidgetType type, const std::string& screen_id,
                                  std::string* error) = 0;

@@ -35,7 +35,14 @@ int64_t NowMs() {
       .count();
 }
 
-std::wstring CredentialTarget(const std::string& connection_id) {
+std::wstring CredentialTarget(const std::string& origin,
+                              const std::string& connection_id) {
+  return L"DesktopWidget/AI/" + Utf8ToUtf16(origin) + L"/" +
+         Utf8ToUtf16(connection_id);
+}
+
+// 旧 0.2.0 仅按连接 ID 保存的目标名。只用于删除清理，读取时不再信任。
+std::wstring LegacyCredentialTarget(const std::string& connection_id) {
   return L"DesktopWidget/AI/" + Utf8ToUtf16(connection_id);
 }
 
@@ -96,6 +103,12 @@ bool IsLoopback(const std::string& url) {
   const std::string rest = lowered.substr(scheme + 3);
   return rest.rfind("localhost", 0) == 0 || rest.rfind("127.0.0.1", 0) == 0 ||
          rest.rfind("[::1]", 0) == 0;
+}
+
+bool DisableRedirects(HINTERNET request) {
+  DWORD feature = WINHTTP_DISABLE_REDIRECTS;
+  return WinHttpSetOption(request, WINHTTP_OPTION_DISABLE_FEATURE, &feature,
+                          sizeof(feature)) != FALSE;
 }
 
 class SseFramer {
@@ -236,6 +249,44 @@ bool ValidateConnection(const Connection& connection, std::string* error) {
   return true;
 }
 
+std::string CanonicalOrigin(const std::string& url) {
+  if (url.empty() || url.size() > 2048 || HasUserInfo(url)) return {};
+  const std::wstring wide = Utf8ToUtf16(url);
+  URL_COMPONENTS components{};
+  components.dwStructSize = sizeof(components);
+  components.dwHostNameLength = static_cast<DWORD>(-1);
+  components.dwSchemeLength = static_cast<DWORD>(-1);
+  if (!WinHttpCrackUrl(wide.c_str(), 0, 0, &components)) return {};
+  const std::wstring scheme(components.lpszScheme, components.dwSchemeLength);
+  const std::wstring host(components.lpszHostName, components.dwHostNameLength);
+  if (scheme.empty() || host.empty()) return {};
+  // 使用系统 IDNA 解析器把 Unicode 主机转成 ASCII；不靠字符串前缀比较。
+  wchar_t ascii_host[256] = {};
+  if (IdnToAscii(0, host.c_str(), -1, ascii_host,
+                 static_cast<int>(sizeof(ascii_host) / sizeof(ascii_host[0]))) == 0) {
+    return {};
+  }
+  std::wstring canonical_host = ascii_host;
+  while (!canonical_host.empty() && canonical_host.back() == L'.') canonical_host.pop_back();
+  if (canonical_host.empty()) return {};
+  std::string scheme_text = ToLowerAscii(Utf16ToUtf8(scheme));
+  std::string host_text = ToLowerAscii(Utf16ToUtf8(canonical_host));
+  if (scheme_text != "https" && scheme_text != "http") return {};
+  const bool default_port =
+      (scheme_text == "https" && components.nPort == 443) ||
+      (scheme_text == "http" && components.nPort == 80);
+  std::string origin = scheme_text + "://" + host_text;
+  if (!default_port) origin += ":" + std::to_string(components.nPort);
+  return origin;
+}
+
+std::string ChatOrigin(const Connection& connection) {
+  std::string url;
+  std::string error;
+  if (!ResolveChatUrl(connection, &url, &error)) return {};
+  return CanonicalOrigin(url);
+}
+
 bool ResolveChatUrl(const Connection& connection, std::string* url, std::string* error) {
   if (!url) return false;
   std::string base = Trim(connection.base_url);
@@ -256,8 +307,7 @@ bool ResolveChatUrl(const Connection& connection, std::string* url, std::string*
   return true;
 }
 
-bool ResolveModelsUrl(const Connection& connection, std::string* url, std::string* error) {
-  if (!url) return false;
+bool ResolveModelsUrl(const Connection& connection, std::string* url, std::string* error) {  if (!url) return false;
   std::string base = Trim(connection.base_url);
   if (!connection.models_url.empty()) {
     *url = Trim(connection.models_url);
@@ -399,17 +449,24 @@ bool ConfigStore::Save(std::string* error) {
   return path::WriteFileAtomic(path_, text, error);
 }
 
-bool ConfigStore::HasCredential(const std::string& connection_id) const {
+bool ConfigStore::HasCredential(const Connection& connection) const {
+  const std::string origin = ChatOrigin(connection);
+  if (origin.empty()) return false;
   PCREDENTIALW credential = nullptr;
-  const std::wstring target = CredentialTarget(connection_id);
+  const std::wstring target = CredentialTarget(origin, connection.id);
   const BOOL ok = CredReadW(target.c_str(), CRED_TYPE_GENERIC, 0, &credential);
   if (credential) CredFree(credential);
   return ok != FALSE;
 }
 
-bool ConfigStore::SetCredential(const std::string& connection_id, const std::string& key,
+bool ConfigStore::SetCredential(const Connection& connection, const std::string& key,
                                 std::string* error) {
-  if (connection_id.empty() || key.empty()) {
+  const std::string origin = ChatOrigin(connection);
+  if (connection.id.empty() || origin.empty()) {
+    if (error) *error = "连接地址无效，无法绑定密钥";
+    return false;
+  }
+  if (key.empty()) {
     if (error) *error = "密钥为空";
     return false;
   }
@@ -417,7 +474,7 @@ bool ConfigStore::SetCredential(const std::string& connection_id, const std::str
     if (error) *error = "密钥过长";
     return false;
   }
-  const std::wstring target = CredentialTarget(connection_id);
+  const std::wstring target = CredentialTarget(origin, connection.id);
   CREDENTIALW credential{};
   credential.Type = CRED_TYPE_GENERIC;
   credential.TargetName = const_cast<LPWSTR>(target.c_str());
@@ -433,15 +490,23 @@ bool ConfigStore::SetCredential(const std::string& connection_id, const std::str
   return true;
 }
 
-bool ConfigStore::DeleteCredential(const std::string& connection_id) {
-  const std::wstring target = CredentialTarget(connection_id);
-  CredDeleteW(target.c_str(), CRED_TYPE_GENERIC, 0);
+bool ConfigStore::DeleteCredential(const Connection& connection) {
+  const std::string origin = ChatOrigin(connection);
+  if (!origin.empty()) {
+    const std::wstring target = CredentialTarget(origin, connection.id);
+    CredDeleteW(target.c_str(), CRED_TYPE_GENERIC, 0);
+  }
+  // 删除连接时一并清理旧版仅按 ID 的凭据，避免残留无法再绑定的密钥。
+  const std::wstring legacy = LegacyCredentialTarget(connection.id);
+  CredDeleteW(legacy.c_str(), CRED_TYPE_GENERIC, 0);
   return true;
 }
 
-std::string ConfigStore::ReadCredential(const std::string& connection_id) const {
+std::string ConfigStore::ReadCredential(const Connection& connection) const {
+  const std::string origin = ChatOrigin(connection);
+  if (origin.empty()) return {};
   PCREDENTIALW credential = nullptr;
-  const std::wstring target = CredentialTarget(connection_id);
+  const std::wstring target = CredentialTarget(origin, connection.id);
   if (!CredReadW(target.c_str(), CRED_TYPE_GENERIC, 0, &credential) || !credential) {
     return {};
   }
@@ -467,8 +532,6 @@ struct Service::Events {
   };
   std::mutex mutex;
   std::deque<Event> queue;
-  std::atomic<bool> stop{false};
-
   void Push(Event event) {
     std::lock_guard<std::mutex> lock(mutex);
     if (queue.size() > 4096) queue.pop_front();
@@ -503,6 +566,7 @@ struct ProbeHttpResult {
   bool ok = false;
   int status = 0;
   std::string error;
+  std::string answer;
   std::vector<std::string> models;
 };
 
@@ -541,6 +605,7 @@ ProbeHttpResult PerformModelsProbe(const std::string& url, const std::string& ap
     WinHttpCloseHandle(session);
     return result;
   }
+  DisableRedirects(handle);
   std::wstring headers = L"Accept: application/json\r\n";
   if (auth && !api_key.empty()) {
     headers += L"Authorization: Bearer " + Utf8ToUtf16(api_key) + L"\r\n";
@@ -609,6 +674,7 @@ ProbeHttpResult PerformModelsProbe(const std::string& url, const std::string& ap
 }
 
 HttpResult PerformStreaming(const HttpRequest& request, const std::shared_ptr<Service::Events>& events,
+                            const std::shared_ptr<std::atomic<bool>>& stop,
                             const std::string& request_id, bool* streamed) {
   HttpResult result;
   std::wstring host;
@@ -641,6 +707,7 @@ HttpResult PerformStreaming(const HttpRequest& request, const std::shared_ptr<Se
     WinHttpCloseHandle(session);
     return result;
   }
+  DisableRedirects(handle);
   std::wstring headers = L"Content-Type: application/json\r\nAccept: text/event-stream\r\n";
   if (request.auth && !request.api_key.empty()) {
     headers += L"Authorization: Bearer " + Utf8ToUtf16(request.api_key) + L"\r\n";
@@ -688,7 +755,7 @@ HttpResult PerformStreaming(const HttpRequest& request, const std::shared_ptr<Se
     // 非流响应：读取完整正文，由调用方按普通 JSON 解析；不伪造流式。
     std::string body;
     for (;;) {
-      if (events->stop.load()) {
+      if (stop && stop->load()) {
         result.cancelled = true;
         break;
       }
@@ -784,7 +851,7 @@ HttpResult PerformStreaming(const HttpRequest& request, const std::shared_ptr<Se
   });
   const auto started = std::chrono::steady_clock::now();
   for (;;) {
-    if (events->stop.load()) {
+    if (stop && stop->load()) {
       result.cancelled = true;
       break;
     }
@@ -828,8 +895,7 @@ HttpResult PerformStreaming(const HttpRequest& request, const std::shared_ptr<Se
   return result;
 }
 
-std::string BuildRequestBody(const Connection& connection, const Conversation& conversation) {
-  cJSON* root = cJSON_CreateObject();
+std::string BuildRequestBody(const Connection& connection, const Conversation& conversation) {  cJSON* root = cJSON_CreateObject();
   cJSON_AddStringToObject(root, "model", conversation.model.empty() ? connection.model.c_str()
                                                                    : conversation.model.c_str());
   cJSON_AddBoolToObject(root, "stream", true);
@@ -859,14 +925,53 @@ std::string BuildRequestBody(const Connection& connection, const Conversation& c
   return body;
 }
 
+// 功能：最小真实回答测试。使用与普通聊天相同的 SSE/非流解析路径，但消费到
+// 本地事件队列，不写入用户会话；结果只报告状态、耗时和截断预览。
+ProbeHttpResult PerformChatProbe(const HttpRequest& request, int64_t* duration_ms) {
+  ProbeHttpResult result;
+  const auto started = std::chrono::steady_clock::now();
+  auto events = std::make_shared<Service::Events>();
+  const auto stop = std::make_shared<std::atomic<bool>>(false);
+  bool streamed = false;
+  const HttpResult http = PerformStreaming(request, events, stop, "probe-response", &streamed);
+  std::string answer;
+  Service::Events::Event event;
+  while (events->Pop(&event)) {
+    if (event.type == Service::Events::Type::kDelta) answer += event.text;
+  }
+  if (duration_ms) {
+    *duration_ms = static_cast<int64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - started)
+            .count());
+  }
+  result.status = http.status;
+  if (!http.ok) {
+    result.error = http.error.empty() ? "真实响应测试失败" : http.error;
+    return result;
+  }
+  if (answer.empty()) {
+    result.error = "响应测试成功建立连接，但回答为空";
+    return result;
+  }
+  result.ok = true;
+  std::string preview = answer.substr(0, 80);
+  for (char& ch : preview) {
+    if (ch == '\r' || ch == '\n' || ch == '\t') ch = ' ';
+  }
+  result.answer = preview;
+  return result;
+}
+
 }  // namespace
 
 Service::Service() : events_(std::make_shared<Events>()) {}
 Service::~Service() {
-  stop_.store(true);
-  events_->stop.store(true);
+  if (request_stop_) request_stop_->store(true);
   probe_stop_.store(true);
-  if (worker_.joinable()) worker_.join();
+  // 聊天 worker 只持有请求快照、取消令牌和共享事件队列，不访问 Service；
+  // 退出时发出取消后脱离同步 WinHTTP 读取，避免在 UI 线程等待网络超时。
+  if (worker_.joinable()) worker_.detach();
   if (probe_worker_.joinable()) probe_worker_.join();
 }
 
@@ -1017,7 +1122,8 @@ ProbeState Service::probe() const {
   return probe_;
 }
 
-bool Service::StartProbe(const std::string& connection_id, std::string* error) {
+bool Service::StartProbe(const std::string& connection_id, std::string* error,
+                         ProbeState::Kind kind) {
   {
     std::lock_guard<std::mutex> lock(probe_mutex_);
     if (probe_.running) {
@@ -1034,35 +1140,87 @@ bool Service::StartProbe(const std::string& connection_id, std::string* error) {
     if (error) *error = "连接不存在";
     return false;
   }
-  const std::string key = config_store_.ReadCredential(connection_id);
-  if (connection->auth && key.empty()) {
+  const uint64_t profile_revision = connection->revision;
+  const std::string model = connection->model;
+  std::string url;
+  bool auth = connection->auth;
+  std::string key = auth ? config_store_.ReadCredential(*connection) : std::string();
+  if (auth && key.empty()) {
     if (error) *error = "该连接尚未配置 API 密钥";
     return false;
   }
-  std::string url;
-  if (!ResolveModelsUrl(*connection, &url, error)) return false;
+  std::string body;
+  if (kind == ProbeState::Kind::kModels) {
+    if (!ResolveModelsUrl(*connection, &url, error)) return false;
+    // Models 与 Chat 不同源时不复用聊天密钥：改为无认证的独立发现请求，
+    // 用户若需要带认证的模型列表必须使用同源端点。
+    const std::string models_origin = CanonicalOrigin(url);
+    const std::string chat_origin = ChatOrigin(*connection);
+    if (models_origin.empty() || models_origin != chat_origin) {
+      auth = false;
+      key.clear();
+    }
+  } else {
+    if (connection->model.empty()) {
+      if (error) *error = "请先填写模型 ID";
+      return false;
+    }
+    if (!ResolveChatUrl(*connection, &url, error)) return false;
+    Conversation probe_conversation;
+    probe_conversation.connection_id = connection->id;
+    probe_conversation.model = connection->model;
+    Message message;
+    message.role = "user";
+    message.content = "Reply with OK.";
+    probe_conversation.messages.push_back(std::move(message));
+    body = BuildRequestBody(*connection, probe_conversation);
+  }
   {
     std::lock_guard<std::mutex> lock(probe_mutex_);
     const uint64_t generation = probe_.generation + 1;
     probe_ = ProbeState{};
     probe_.running = true;
     probe_.connection_id = connection_id;
+    probe_.request_id = "probe-" + std::to_string(generation);
     probe_.generation = generation;
+    probe_.profile_revision = profile_revision;
+    probe_.model = model;
+    probe_.kind = kind;
   }
   probe_stop_.store(false);
   try {
-    probe_worker_ = std::thread([this, url, key, auth = connection->auth,
-                                 connection_id] {
-      const ProbeHttpResult result = PerformModelsProbe(url, key, auth, &probe_stop_);
+    probe_worker_ = std::thread([this, url, key, auth, connection_id, kind, body,
+                                 profile_revision, model] {
+      int64_t duration_ms = 0;
+      ProbeHttpResult result;
+      if (kind == ProbeState::Kind::kModels) {
+        result = PerformModelsProbe(url, key, auth, &probe_stop_);
+      } else {
+        HttpRequest request;
+        request.url = url;
+        request.api_key = key;
+        request.auth = auth;
+        request.body = body;
+        result = PerformChatProbe(request, &duration_ms);
+      }
       {
         std::lock_guard<std::mutex> lock(probe_mutex_);
         probe_.running = false;
         probe_.ok = result.ok;
         probe_.status = result.status;
         probe_.connection_id = connection_id;
+        probe_.profile_revision = profile_revision;
+        probe_.model = model;
+        probe_.kind = kind;
+        probe_.duration_ms = duration_ms;
         probe_.models = result.models;
         if (result.ok) {
-          probe_.message = "连接成功，模型 " + std::to_string(result.models.size()) + " 个";
+          if (kind == ProbeState::Kind::kModels) {
+            probe_.message = "模型列表成功，" + std::to_string(result.models.size()) + " 个模型";
+          } else {
+            probe_.message = "真实响应成功，" + std::to_string(duration_ms) + " ms" +
+                             (result.answer.empty() ? std::string() : " · " + result.answer);
+          }
         } else {
           probe_.message = result.error.empty() ? "连接失败" : result.error;
         }
@@ -1105,7 +1263,7 @@ bool Service::Send(const std::string& conversation_id, const std::string& text,
     return false;
   }
   const std::string key =
-      connection->auth ? config_store_.ReadCredential(connection->id) : std::string();
+      connection->auth ? config_store_.ReadCredential(*connection) : std::string();
   if (connection->auth && key.empty()) {
     if (error) *error = "未配置 API 密钥";
     return false;
@@ -1117,7 +1275,12 @@ bool Service::Send(const std::string& conversation_id, const std::string& text,
   }
   std::string url;
   if (!ResolveChatUrl(*connection, &url, error)) return false;
-  if (worker_.joinable()) worker_.join();
+  if (worker_.joinable()) {
+    // 已取消请求可能仍在 WinHTTP 的同步读取中。worker 只捕获独立请求状态，
+    // 因而可安全脱离服务对象，让 UI 不必等待读取超时后才能重发。
+    if (state_.status == ChatStatus::kCancelled) worker_.detach();
+    else worker_.join();
+  }
   if (conversation->title.empty()) {
     conversation->title = trimmed.substr(0, 80);
   }
@@ -1147,8 +1310,7 @@ bool Service::Send(const std::string& conversation_id, const std::string& text,
   active_model_ = conversation->model;
   active_profile_revision_ = connection->revision;
   active_request_id_ = state_.request_id;
-  stop_.store(false);
-  events_->stop.store(false);
+  request_stop_ = std::make_shared<std::atomic<bool>>(false);
 
   HttpRequest request;
   request.url = url;
@@ -1157,13 +1319,14 @@ bool Service::Send(const std::string& conversation_id, const std::string& text,
   request.body = BuildRequestBody(*connection, *conversation);
   const std::shared_ptr<Events> events = events_;
   const std::string request_id = state_.request_id;
-  worker_ = std::thread([this, request, events, request_id]() {
+  const auto stop = request_stop_;
+  worker_ = std::thread([request, events, stop, request_id]() {
     bool streamed = true;
     const HttpResult result =
-        PerformStreaming(request, events, request_id, &streamed);
+        PerformStreaming(request, events, stop, request_id, &streamed);
     Events::Event event;
     event.request_id = request_id;
-    if (result.cancelled || events->stop.load()) {
+    if (result.cancelled || stop->load()) {
       event.type = Events::Type::kFailed;
       event.error = "已停止";
     } else if (!result.ok) {
@@ -1180,8 +1343,7 @@ bool Service::Send(const std::string& conversation_id, const std::string& text,
 
 void Service::Stop() {
   if (!busy()) return;
-  stop_.store(true);
-  events_->stop.store(true);
+  if (request_stop_) request_stop_->store(true);
   ++state_.generation;
   state_.status = ChatStatus::kCancelled;
   Conversation* conversation = FindConversation(state_.conversation_id);
@@ -1193,6 +1355,12 @@ void Service::Stop() {
   }
   CommitHistory();
   if (on_change_) on_change_();
+}
+
+bool Service::StopConversation(const std::string& conversation_id) {
+  if (!busy() || state_.conversation_id != conversation_id) return false;
+  Stop();
+  return true;
 }
 
 void Service::Poll() {

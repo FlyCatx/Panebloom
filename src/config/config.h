@@ -143,10 +143,12 @@ struct Widget {
   std::string image_fit = "contain";
   double image_opacity = 1.0;
   std::string clock_format = "%H:%M:%S";
+  std::string clock_face = "auto";
   bool clock_show_date = false;
   bool clock_show_weekday = false;
   bool clock_24h = true;
   bool clock_show_seconds = true;
+  bool clock_hide_numbers = false;
   std::string data_layout = "compact";
   std::vector<std::string> rows;
   std::string note_id;
@@ -214,14 +216,17 @@ struct Theme {
   int font_weight = 400;
   double padding = 12;
   double gap = 8;
-  double corner_radius = 10;
+  double corner_radius = 22;
 };
 
 // 功能：一个显示器上的网格区域。screen id 使用稳定的显示器设备名，不使用
 // 易变的数组索引；monitor 字段保留同一设备名用于解析。
+// mode=auto 表示区域随有效工作区与 DPI 动态铺满，保存的数值只是最近一次
+// 解析结果；mode=custom 表示用户明确编辑过的局部区域，运行期不得覆盖。
 struct ScreenLayout {
   std::string id;
   std::string monitor;
+  std::string mode = "custom";
   layout::Region region;
 };
 

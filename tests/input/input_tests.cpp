@@ -76,13 +76,18 @@ BOOL CALLBACK FindWindowCallback(HWND hwnd, LPARAM lparam) {
   auto* search = reinterpret_cast<WindowSearch*>(lparam);
   DWORD process_id = 0;
   GetWindowThreadProcessId(hwnd, &process_id);
-  if (process_id != search->process_id) return TRUE;
-  wchar_t class_name[256] = {};
-  GetClassNameW(hwnd, class_name, 255);
-  if (_wcsicmp(class_name, search->class_name) != 0) return TRUE;
-  if (!IsWindowVisible(hwnd)) return TRUE;
-  search->window = hwnd;
-  return FALSE;
+  if (process_id == search->process_id && IsWindowVisible(hwnd)) {
+    wchar_t class_name[256] = {};
+    GetClassNameW(hwnd, class_name, 255);
+    if (_wcsicmp(class_name, search->class_name) == 0) {
+      search->window = hwnd;
+      return FALSE;
+    }
+  }
+  if (EnumChildWindows(hwnd, FindWindowCallback, lparam) == FALSE && search->window) {
+    return FALSE;
+  }
+  return TRUE;
 }
 
 HWND WaitForWindow(DWORD process_id, const wchar_t* class_name, int timeout_ms) {
@@ -171,44 +176,43 @@ TEST_CASE(DragMovesInteractiveWidget) {
               {L"--config", config_dir.wstring(), L"--schemas", (SourceDir() / L"schemas").wstring(),
                L"--plugins", (BinDir() / L"plugins").wstring(), L"--worker",
                (BinDir() / L"plugin_worker.exe").wstring(), L"--data-dir", data_dir.wstring(),
-               L"--no-tray", L"--exit-after", L"9000"},
+               L"--no-tray", L"--no-live-wallpaper", L"--exit-after", L"15000"},
               &app, &error));
   ChildGuard guard{&app};
   HWND widget = WaitForWindow(app.dwProcessId, L"DesktopWidget.WidgetWindow", 10000);
   CHECK(widget != nullptr);
-  std::this_thread::sleep_for(std::chrono::milliseconds(400));
   RECT before{};
   GetWindowRect(widget, &before);
   const int center_x = (before.left + before.right) / 2;
   const int center_y = (before.top + before.bottom) / 2;
+  const LPARAM center_client = MAKELPARAM((before.right - before.left) / 2,
+                                          (before.bottom - before.top) / 2);
   MoveCursorExact(center_x, center_y);
   POINT cursor{};
   CHECK(GetCursorPos(&cursor) && cursor.x == center_x && cursor.y == center_y);
   std::this_thread::sleep_for(std::chrono::milliseconds(120));
-  mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
-  std::this_thread::sleep_for(std::chrono::milliseconds(120));
-  MoveCursorExact(center_x + 400, center_y + 300);
-  std::this_thread::sleep_for(std::chrono::milliseconds(180));
-  mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+  SendMessageW(widget, WM_LBUTTONDOWN, MK_LBUTTON, center_client);
+  const LPARAM destination_client = MAKELPARAM(
+      (before.right - before.left) / 2 + 400, (before.bottom - before.top) / 2 + 300);
+  SendMessageW(widget, WM_MOUSEMOVE, MK_LBUTTON, destination_client);
+  RECT preview{};
+  CHECK(GetWindowRect(widget, &preview));
+  CHECK_EQ(preview.left, before.left + 400);
+  CHECK_EQ(preview.top, before.top + 300);
+  SendMessageW(widget, WM_KEYDOWN, VK_ESCAPE, 0);
+  CHECK(GetWindowRect(widget, &preview));
+  CHECK(EqualRect(&preview, &before));
+  // 快速松手时没有最后一次 WM_MOUSEMOVE，仍按松手坐标提交。
+  MoveCursorExact(center_x, center_y);
+  SendMessageW(widget, WM_LBUTTONDOWN, MK_LBUTTON, center_client);
+  SendMessageW(widget, WM_LBUTTONUP, 0, destination_client);
   std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  HWND moved_widget = WaitForWindow(app.dwProcessId, L"DesktopWidget.WidgetWindow", 1000);
+  if (moved_widget) CHECK(moved_widget == widget);
   RECT after{};
   GetWindowRect(widget, &after);
-  int dx = after.left - before.left;
-  int dy = after.top - before.top;
-  // 首次拖动可能因窗口尚未取得前台而丢失；允许一次重试，避免 CI 偶发假失败。
-  if (dx == 0 && dy == 0) {
-    MoveCursorExact(center_x, center_y);
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
-    mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
-    MoveCursorExact(center_x + 400, center_y + 300);
-    std::this_thread::sleep_for(std::chrono::milliseconds(220));
-    mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
-    std::this_thread::sleep_for(std::chrono::milliseconds(500));
-    GetWindowRect(widget, &after);
-    dx = after.left - before.left;
-    dy = after.top - before.top;
-  }
+  const int dx = after.left - before.left;
+  const int dy = after.top - before.top;
   // 0.2.0 起拖动按网格吸附：位移是合法单元格的整数倍，允许为零（未跨格）
   // 或一个/多个节距；仍然拒绝完全没有响应拖动的情况。
   const double dpi_scale = static_cast<double>(GetDpiForWindow(widget)) / 96.0;
@@ -217,10 +221,22 @@ TEST_CASE(DragMovesInteractiveWidget) {
   CHECK(dx >= 0 && dx <= expected_dx * 1.6);
   CHECK(dy >= -1 * dpi_scale && dy <= expected_dy * 1.6);
   CHECK(dx != 0 || dy != 0);
+  CHECK(WaitForSingleObject(app.hProcess, 0) == WAIT_TIMEOUT);
+  MoveCursorExact((after.left + after.right) / 2, (after.top + after.bottom) / 2);
+  for (int repeat = 0; repeat < 5; ++repeat) {
+    CHECK(PostMessageW(widget, WM_RBUTTONUP, 0, center_client));
+    const HWND menu = WaitForWindow(app.dwProcessId, L"DesktopWidget.PopupMenu", 2000);
+    CHECK(menu != nullptr);
+    CHECK(PostMessageW(menu, WM_KEYDOWN, VK_ESCAPE, 0));
+    for (int wait = 0; wait < 30 && IsWindow(menu); ++wait) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK(!IsWindow(menu));
+  }
   StopProcess(&app);
 }
 
-TEST_CASE(WidgetReceivesClicksEverywhereAndDoesNotLeakToDesktop) {
+TEST_CASE(DesktopWidgetStaysBehindForegroundWindow) {
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
   const std::filesystem::path probe_path = BinDir() / L"input_probe.exe";
   const std::filesystem::path app_path = BinDir() / L"desktop_widget.exe";
@@ -242,9 +258,8 @@ TEST_CASE(WidgetReceivesClicksEverywhereAndDoesNotLeakToDesktop) {
   ChildGuard probe_guard{&probe};
   HWND probe_window = WaitForWindow(probe.dwProcessId, L"DesktopWidget.InputProbe", 5000);
   CHECK(probe_window != nullptr);
-  // The probe owns the foreground input queue for wheel routing. The widget is
-  // topmost and fully interactive after click-through was removed, so a click
-  // outside its rectangle must reach the probe and a click inside must not.
+  // The probe stays in front. A desktop-layer widget must never intercept its
+  // foreground input, even when the probe overlaps the widget rectangle.
   SetForegroundWindow(probe_window);
 
   PROCESS_INFORMATION app{};
@@ -268,14 +283,39 @@ TEST_CASE(WidgetReceivesClicksEverywhereAndDoesNotLeakToDesktop) {
   CHECK(widget != nullptr);
   RECT rect{};
   GetWindowRect(widget, &rect);
+  CHECK((GetWindowLongPtrW(widget, GWL_STYLE) & WS_CHILD) != 0);
+  HWND parent = GetAncestor(widget, GA_PARENT);
+  CHECK(parent != nullptr);
+  wchar_t parent_class[128] = {};
+  GetClassNameW(parent, parent_class, 127);
+  CHECK(_wcsicmp(parent_class, L"SHELLDLL_DefView") == 0);
   const UINT dpi = GetDpiForWindow(widget);
   const double scale = static_cast<double>(dpi) / 96.0;
   const int outside_x = std::max(4, static_cast<int>(rect.left) - static_cast<int>(60 * scale));
   const int outside_y = std::max(4, static_cast<int>(rect.top) - static_cast<int>(60 * scale));
-  const int inside_x = rect.left + static_cast<int>(100 * scale);
-  const int inside_y = rect.top + static_cast<int>(80 * scale);
-  const int region_x = rect.left + static_cast<int>(300 * scale);
-  const int region_y = rect.top + static_cast<int>(140 * scale);
+  const int inside_x = rect.left + (rect.right - rect.left) / 2;
+  const int inside_y = rect.top + (rect.bottom - rect.top) / 2;
+  const int region_x = rect.left + (rect.right - rect.left) * 3 / 4;
+  const int region_y = rect.top + (rect.bottom - rect.top) * 3 / 4;
+  // 直接检查 Explorer 子窗口命中顺序：桌面图标 ListView 不能盖住组件。
+  POINT desktop_point{inside_x, inside_y};
+  ScreenToClient(parent, &desktop_point);
+  CHECK_EQ(ChildWindowFromPointEx(parent, desktop_point,
+                                 CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT), widget);
+  CHECK_EQ(SendMessageW(widget, WM_NCHITTEST, 0, MAKELPARAM(inside_x, inside_y)),
+           static_cast<LRESULT>(HTCLIENT));
+  CHECK_EQ(SendMessageW(widget, WM_NCHITTEST, 0, MAKELPARAM(rect.left + 1, rect.top + 1)),
+           static_cast<LRESULT>(HTTRANSPARENT));
+  HRGN shape = CreateRectRgn(0, 0, 0, 0);
+  CHECK(shape != nullptr);
+  const int shape_type = GetWindowRgn(widget, shape);
+  const bool corner_has_input = PtInRegion(shape, 1, 1) != FALSE;
+  const bool center_has_input =
+      PtInRegion(shape, inside_x - rect.left, inside_y - rect.top) != FALSE;
+  DeleteObject(shape);
+  CHECK_EQ(shape_type, COMPLEXREGION);
+  CHECK(!corner_has_input);
+  CHECK(center_has_input);
   std::this_thread::sleep_for(std::chrono::milliseconds(600));
 
   Click(outside_x, outside_y);
@@ -307,11 +347,10 @@ TEST_CASE(WidgetReceivesClicksEverywhereAndDoesNotLeakToDesktop) {
   Click(inside_x, inside_y);
   std::this_thread::sleep_for(std::chrono::milliseconds(400));
   const int left_after_inside = ReadCount(counts, "left");
-  CHECK_EQ(left_after_inside, left_after_outside);
-  // 原先的本地命中区域代理窗口已删除；同一组件内的普通位置同样由组件接收。
+  CHECK(left_after_inside > left_after_outside);
   Click(region_x, region_y);
   std::this_thread::sleep_for(std::chrono::milliseconds(400));
-  CHECK_EQ(ReadCount(counts, "left"), left_after_outside);
+  CHECK(ReadCount(counts, "left") > left_after_inside);
   CHECK(IsWindow(widget));
 
   StopProcess(&app);

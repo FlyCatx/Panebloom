@@ -14,6 +14,7 @@
 #include "cJSON.h"
 #include "ai/ai_service.h"
 #include "common/strings.h"
+#include "common/time_util.h"
 #include "i18n/localization.h"
 #include "gfx/host_image_cache.h"
 #include "system/system_snapshots.h"
@@ -85,8 +86,9 @@ BuildResult BuildLinks(const UiContext& context) {
     return result;
   }
   if (context.columns == 1 && context.rows == 1) {
-    AddText(&result.scene, 0, context.height * 0.18, context.width, context.height * 0.42,
-            "🔗", context.height * 0.32, 400, ThemeAccent(context), "center");
+    const double icon_size = std::min(context.width, context.height) * 0.32;
+    AddSvgIcon(&result.scene, (context.width - icon_size) / 2, context.height * 0.23,
+               icon_size, icon_size, "launch", ThemeAccent(context));
     AddText(&result.scene, 0, context.height * 0.62, context.width, context.height * 0.24,
             std::to_string(links.size()), context.height * 0.14, 600, ThemeText(context),
             "center");
@@ -115,10 +117,12 @@ BuildResult BuildSearch(const UiContext& context) {
   AddPanel(context, &result);
   const Settings settings(*context.widget);
   const std::string query = settings.GetString("query", "", 64);
+  const std::string folded_query = ToLowerAscii(query);
   const double padding = 12.0;
   if (context.columns == 1 && context.rows == 1) {
-    AddText(&result.scene, 0, context.height * 0.22, context.width, context.height * 0.5,
-            "⌕", context.height * 0.36, 400, ThemeAccent(context), "center");
+    const double icon_size = std::min(context.width, context.height) * 0.36;
+    AddSvgIcon(&result.scene, (context.width - icon_size) / 2, context.height * 0.29,
+               icon_size, icon_size, "search", ThemeAccent(context));
     AddHit(&result, 0, 0, context.width, context.height, "search.open", i18n::T(i18n::S::kSearchHint));
     return result;
   }
@@ -131,7 +135,7 @@ BuildResult BuildSearch(const UiContext& context) {
          i18n::T(i18n::S::kSearchHint));
   json::Document document;
   std::string error;
-  std::vector<std::string> matches;
+  std::vector<std::pair<std::string, std::string>> matches;
   if (json::Document::Parse(context.widget->settings_json, json::Limits{}, &document, &error)) {
     const cJSON* items = cJSON_GetObjectItemCaseSensitive(document.root(), "items");
     if (items && cJSON_IsArray(items)) {
@@ -140,11 +144,14 @@ BuildResult BuildSearch(const UiContext& context) {
         const cJSON* label = item ? cJSON_GetObjectItemCaseSensitive(item, "label") : nullptr;
         const cJSON* target = item ? cJSON_GetObjectItemCaseSensitive(item, "target") : nullptr;
         if (!cJSON_IsString(label) || !label->valuestring) continue;
-        if (!query.empty() && std::string(label->valuestring).find(query) == std::string::npos) {
+        if (!folded_query.empty() &&
+            ToLowerAscii(label->valuestring).find(folded_query) == std::string::npos) {
           continue;
         }
-        matches.push_back(cJSON_IsString(target) && target->valuestring ? target->valuestring
-                                                                        : label->valuestring);
+        const std::string resolved_target =
+            cJSON_IsString(target) && target->valuestring ? target->valuestring
+                                                         : label->valuestring;
+        matches.emplace_back(label->valuestring, resolved_target);
       }
     }
   }
@@ -156,9 +163,9 @@ BuildResult BuildSearch(const UiContext& context) {
     for (size_t i = 0; i < matches.size() && i < 8; ++i) {
       const double y = padding + 40 + static_cast<double>(i) * 24.0;
       AddText(&result.scene, padding + 8, y, context.width - 2 * padding - 16, 22,
-              matches[i], 11, 400, ThemeText(context), "left", false);
+              matches[i].first, 11, 400, ThemeText(context), "left", false);
       AddHit(&result, padding, y, context.width - 2 * padding, 22,
-             "open:" + matches[i], matches[i]);
+             "open:" + matches[i].second, matches[i].first);
     }
   }
   return result;
@@ -511,8 +518,8 @@ BuildResult BuildConverter(const UiContext& context) {
   AddHeader(context, &result, i18n::T(i18n::S::kTypeConverter), category_label);
   AddText(&result.scene, padding, padding + 30, context.width - 2 * padding, 26,
           FormatNumber(value) + " " + from->label, 14, 600, ThemeText(context));
-  AddText(&result.scene, padding, padding + 58, context.width - 2 * padding, 18, "=", 12,
-          400, ThemeMuted(context), "center");
+  AddSvgIcon(&result.scene, (context.width - 18) / 2, padding + 58, 18, 18, "swap",
+             ThemeMuted(context));
   AddText(&result.scene, padding, padding + 76, context.width - 2 * padding, 30,
           FormatNumber(converted) + " " + to->label, 18, 600, ThemeAccent(context));
   const double button_y = context.height - padding - 30;
@@ -526,7 +533,11 @@ BuildResult BuildConverter(const UiContext& context) {
   AddText(&result.scene, padding + width + 8, button_y + 5, width, 18,
           std::string(to->id) + " >", 11, 400, ThemeText(context), "center");
   AddHit(&result, padding + width + 8, button_y, width, 28, "conv.to", to->id);
-  AddHit(&result, padding, padding + 70, context.width - 2 * padding, 34, "conv.swap",
+  AddHit(&result, padding, padding + 30, context.width - 2 * padding, 26,
+         "conv.edit.from", "输入换算的源数值");
+  AddHit(&result, padding, padding + 76, context.width - 2 * padding, 30,
+         "conv.edit.to", "按目标单位输入数值");
+  AddHit(&result, context.width * 0.5 - 20, padding + 58, 40, 18, "conv.swap",
          i18n::T(i18n::S::kConverterSwap));
   return result;
 }
@@ -703,7 +714,7 @@ BuildResult BuildAiChat(const UiContext& context) {
                RGBA(0xFFFFFF12));
   AddText(&result.scene, padding + 10, input_y + 6, context.width - 2 * padding - 90,
           input_height - 12, i18n::T(i18n::S::kAiPlaceholder), 10, 400, ThemeMuted(context));
-  AddHit(&result, padding, input_y, context.width - 2 * padding, input_height, "ai.open",
+  AddHit(&result, padding, input_y, context.width - 2 * padding, input_height, "ai.input",
          i18n::T(i18n::S::kAiPlaceholder));
   const bool busy = view->status == ai::ChatStatus::kConnecting ||
                     view->status == ai::ChatStatus::kStreaming;
@@ -713,7 +724,7 @@ BuildResult BuildAiChat(const UiContext& context) {
           busy ? i18n::T(i18n::S::kAiStop) : i18n::T(i18n::S::kAiSend), 11, 600,
           RGBA(0xFFFFFFFF), "center");
   AddHit(&result, context.width - padding - 72, input_y + 4, 64, input_height - 8,
-         busy ? "ai.stop" : "ai.open",
+         busy ? "ai.stop" : "ai.send_inline",
          busy ? i18n::T(i18n::S::kAiStop) : i18n::T(i18n::S::kAiSend));
   AddHit(&result, context.width - 58, padding, 46, 24, "ai.window",
          i18n::T(i18n::S::kAiOpenWindow));
@@ -725,36 +736,44 @@ BuildResult BuildAiChat(const UiContext& context) {
 // ---- 液态玻璃预览 ----
 BuildResult BuildGlass(const UiContext& context) {
   BuildResult result;
-  const Settings settings(*context.widget);
-  const double tint = settings.GetNumber("tint", 0.18, 0.0, 0.9);
-  const double highlight = settings.GetNumber("highlight", 0.55, 0.0, 1.0);
-  const std::string mode = settings.GetString("mode", "glass", 12);
-  const bool glass = mode != "plain";
-  // 背景由窗口层在壁纸位图上做模糊/折射；这里绘制蒙层、高光与清晰文字。
-  AddRoundRect(&result.scene, 0, 0, context.width, context.height, 22,
-               Mix(RGBA(0x0A1220AA), ThemeAccent(context), tint * 0.25));
-  if (glass) {
-    AddRoundRect(&result.scene, 4, 4, context.width - 8, context.height - 8, 20,
-                 RGBA(0xFFFFFF10));
-    AddLine(&result.scene, 10, 10, context.width - 10, 10, 1.2,
-            Mix(RGBA(0xFFFFFF00), ThemeAccent(context), highlight * 0.4));
+  AddPanel(context, &result);
+  if (context.wallpaper_backdrop && context.theme && !result.scene.commands.empty()) {
+    auto& tint = result.scene.commands.front().color;
+    tint.a = std::min(tint.a, context.theme->surface.a);
   }
-  const double padding = 18.0;
-  AddText(&result.scene, padding, context.height * 0.24, context.width - 2 * padding, 34,
-          "12:34", 30, 600, RGBA(0xFFFFFFFF), "center");
-  AddText(&result.scene, padding, context.height * 0.52, context.width - 2 * padding, 20,
-          glass ? i18n::T(i18n::S::kGlassMaterial) : i18n::T(i18n::S::kGlassPlain), 12, 600,
-          RGBA(0xFFFFFFFF), "center");
-  AddText(&result.scene, padding, context.height * 0.64, context.width - 2 * padding, 18,
-          std::string(i18n::T(i18n::S::kGlassStatus)) + " · " +
-              (glass ? "GPU" : i18n::T(i18n::S::kGlassFallback)),
-          9.5, 400, RGBA(0xFFFFFFB0), "center");
-  AddHit(&result, padding, context.height - 44, (context.width - 2 * padding - 8) / 2, 28,
-         "glass.mode", i18n::T(i18n::S::kGlassMode));
-  AddHit(&result, padding + (context.width - 2 * padding - 8) / 2 + 8, context.height - 44,
-         (context.width - 2 * padding - 8) / 2, 28, "glass.reset",
-         i18n::T(i18n::S::kGlassReset));
-  result.next_update_ms = 1000;
+  const Settings settings(*context.widget);
+  const bool glass = settings.GetString("mode", "glass", 12) != "plain";
+  const bool small = context.columns == 1 || context.rows == 1;
+  if (small) {
+    const double side = std::min(context.width, context.height);
+    const double icon = side * 0.48;
+    AddSvgIcon(&result.scene, (context.width - icon) / 2, (context.height - icon) / 2,
+               icon, icon, glass ? "glass" : "plain", ThemeAccent(context));
+    AddHit(&result, 0, 0, context.width, context.height, "glass.mode",
+           i18n::T(i18n::S::kGlassMode));
+    return result;
+  }
+  // 顶部显示当前材质，中间留出背景样本，底部切换到另一条同强度路径。
+  const double pad = std::clamp(context.width * 0.09, 9.0, 18.0);
+  const double width = context.width - 2 * pad;
+  const double button_height = std::clamp(context.height * 0.17, 17.0, 28.0);
+  const double y = context.height - pad - button_height;
+  const double mode_width = (width - 6.0) * 0.52;
+  const auto fill = ToSceneColor(context.theme->surface, 0.62);
+  AddText(&result.scene, pad, pad, width, button_height,
+          i18n::T(glass ? i18n::S::kGlassMaterial : i18n::S::kGlassPlain),
+          13, 650, ThemeText(context), "center", false);
+  AddRoundRect(&result.scene, pad, y, mode_width, button_height, 8, fill);
+  AddRoundRect(&result.scene, pad + mode_width + 6, y, width - mode_width - 6,
+               button_height, 8, fill);
+  const auto next_mode = glass ? i18n::S::kGlassPlain : i18n::S::kGlassMaterial;
+  AddText(&result.scene, pad, y, mode_width, button_height, i18n::T(next_mode),
+          9, 600, ThemeAccent(context), "center", false);
+  AddText(&result.scene, pad + mode_width + 6, y, width - mode_width - 6, button_height,
+          i18n::T(i18n::S::kGlassReset), 9, 600, ThemeText(context), "center", false);
+  AddHit(&result, pad, y, mode_width, button_height, "glass.mode", i18n::T(next_mode));
+  AddHit(&result, pad + mode_width + 6, y, width - mode_width - 6, button_height,
+         "glass.reset", i18n::T(i18n::S::kGlassReset));
   return result;
 }
 
@@ -829,21 +848,103 @@ bool ApplyToolAction(config::Widget* widget, const std::string& action, std::str
     const std::string category = action.rfind("conv.category:", 0) == 0
                                      ? action.substr(14)
                                      : std::string();
-    if (action == "conv.swap" || !category.empty()) {
-      const std::string key = action == "conv.swap" ? "swap" : "category";
-      if (action == "conv.swap") {
-        const cJSON* from = cJSON_GetObjectItemCaseSensitive(root, "from");
-        const cJSON* to = cJSON_GetObjectItemCaseSensitive(root, "to");
-        const std::string from_id = from && cJSON_IsString(from) ? from->valuestring : "";
-        const std::string to_id = to && cJSON_IsString(to) ? to->valuestring : "";
-        set_string("from", to_id);
-        set_string("to", from_id);
-      } else {
-        set_string("category", category);
-        set_string("from", "");
-        set_string("to", "");
+    auto get_string = [&](const char* key) -> std::string {
+      const cJSON* item = cJSON_GetObjectItemCaseSensitive(root, key);
+      return item && cJSON_IsString(item) && item->valuestring ? item->valuestring : "";
+    };
+    auto get_number = [&](const char* key, double fallback) {
+      const cJSON* item = cJSON_GetObjectItemCaseSensitive(root, key);
+      return item && cJSON_IsNumber(item) ? item->valuedouble : fallback;
+    };
+    auto set_number = [&](const char* key, double value) {
+      cJSON_DeleteItemFromObjectCaseSensitive(root, key);
+      cJSON_AddNumberToObject(root, key, value);
+    };
+    if (action.rfind("conv.set-input:", 0) == 0 ||
+        action.rfind("conv.set-output:", 0) == 0) {
+      const bool output = action.rfind("conv.set-output:", 0) == 0;
+      const size_t prefix = output ? std::string("conv.set-output:").size()
+                                   : std::string("conv.set-input:").size();
+      const std::string raw = action.substr(prefix);
+      char* end = nullptr;
+      const double requested = std::strtod(raw.c_str(), &end);
+      if (!end || end == raw.c_str() || *end != '\0' || !std::isfinite(requested) ||
+          std::fabs(requested) > 1e9) {
+        if (error) *error = "换算数值无效";
+        return false;
       }
-      (void)key;
+      double converter_input_value = requested;
+      if (output) {
+        const std::string current_category = get_string("category").empty()
+                                                  ? "length"
+                                                  : get_string("category");
+        const UnitTable* table = TableFor(current_category);
+        const Unit* from = FindUnit(*table, get_string("from"));
+        const Unit* to = FindUnit(*table, get_string("to"));
+        if (!from) from = &table->units[0];
+        if (!to) to = &table->units[1];
+        converter_input_value =
+            ((requested + to->offset) * to->factor / from->factor) - from->offset;
+      }
+      if (!std::isfinite(converter_input_value) || std::fabs(converter_input_value) > 1e9) {
+        if (error) *error = "换算结果超出允许范围";
+        return false;
+      }
+      set_number("value", converter_input_value);
+      widget->settings_json = json::PrintUnformatted(root);
+      return true;
+    }
+    if (action == "conv.from" || action == "conv.to") {
+      const std::string current_category = get_string("category").empty()
+                                                ? "length"
+                                                : get_string("category");
+      const UnitTable* table = TableFor(current_category);
+      const bool from_button = action == "conv.from";
+      const std::string from_id = get_string("from").empty() ? table->units[0].id
+                                                             : get_string("from");
+      const std::string to_id = get_string("to").empty() ? table->units[1].id
+                                                         : get_string("to");
+      const Unit* from = FindUnit(*table, from_id);
+      const Unit* to = FindUnit(*table, to_id);
+      if (!from) from = &table->units[0];
+      if (!to) to = &table->units[1];
+      int index = 0;
+      const Unit* current = from_button ? from : to;
+      for (int i = 0; i < table->count; ++i) {
+        if (&table->units[i] == current) index = i;
+      }
+      index = (index + 1) % table->count;
+      // 选择与另一侧相同的单位时再前进一格，保证两侧始终不同。
+      const Unit* other = from_button ? to : from;
+      if (&table->units[index] == other) index = (index + 1) % table->count;
+      set_string(from_button ? "from" : "to", table->units[index].id);
+      widget->settings_json = json::PrintUnformatted(root);
+      return true;
+    }
+    if (action == "conv.swap") {
+      const std::string current_category = get_string("category").empty()
+                                                ? "length"
+                                                : get_string("category");
+      const UnitTable* table = TableFor(current_category);
+      const Unit* from = FindUnit(*table, get_string("from").empty() ? table->units[0].id
+                                                                     : get_string("from"));
+      const Unit* to = FindUnit(*table, get_string("to").empty() ? table->units[1].id
+                                                                 : get_string("to"));
+      if (!from) from = &table->units[0];
+      if (!to) to = &table->units[1];
+      const double value = get_number("value", 1.0);
+      const double converted = ConvertUnit(value, *from, *to);
+      set_string("from", to->id);
+      set_string("to", from->id);
+      // 交换后把原输出值作为新输入，保持物理量不变。
+      set_number("value", converted);
+      widget->settings_json = json::PrintUnformatted(root);
+      return true;
+    }
+    if (!category.empty()) {
+      set_string("category", category);
+      set_string("from", "");
+      set_string("to", "");
       widget->settings_json = json::PrintUnformatted(root);
       return true;
     }

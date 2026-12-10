@@ -287,26 +287,13 @@ bool Canvas::DrawBitmap(ID2D1Bitmap* bitmap, const RectF& rect, const std::strin
 }
 
 void Canvas::DrawGlyph(wchar_t glyph, const RectF& rect, float size, const Color& color) {
-  if (!target_ || !dwrite_ || color.a <= 0.0f) return;
-  Microsoft::WRL::ComPtr<IDWriteTextFormat> format;
-  if (FAILED(dwrite_->CreateTextFormat(L"Segoe MDL2 Assets", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
-                                       DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size,
-                                       L"en-us", &format))) {
-    return;
-  }
-  format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-  format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-  const wchar_t text[2] = {glyph, L'\0'};
-  Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
-  if (FAILED(dwrite_->CreateTextLayout(text, 1, format.Get(), rect.Width(), rect.Height(),
-                                       &layout))) {
-    return;
-  }
+  if (!target_ || color.a <= 0.0f) return;
+  const float side = std::min({rect.Width(), rect.Height(), size});
+  const float x = rect.left + (rect.Width() - side) / 2;
+  const float y = rect.top + (rect.Height() - side) / 2;
   auto brush = Brush(color);
-  if (brush) {
-    target_->DrawTextLayout(D2D1::Point2F(rect.left, rect.top), layout.Get(), brush.Get(),
-                            D2D1_DRAW_TEXT_OPTIONS_CLIP);
-  }
+  svg_icons_.Draw(target_, SvgIconForLegacyGlyph(glyph),
+                  D2D1::RectF(x, y, x + side, y + side), brush.Get());
 }
 
 void Canvas::DrawCheck(const RectF& rect, const Color& color, float width) {

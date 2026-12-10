@@ -217,6 +217,7 @@ TEST_CASE(AppStartsRendersStaticWidgetOnceAndExits) {
   std::vector<std::wstring> arguments = AppArguments(work / L"config", work / L"data", diagnostics);
   arguments.push_back(L"--exit-after");
   arguments.push_back(L"4000");
+  arguments.push_back(L"--no-live-wallpaper");
   Child child;
   std::string error;
   CHECK(Spawn(BinDir() / L"desktop_widget.exe", arguments, &child, &error));
@@ -399,11 +400,11 @@ TEST_CASE(AppBindsDesktopLayerWhenAvailable) {
   HWND parent = GetAncestor(window, GA_PARENT);
   if (!parent) {
     CloseChild(&child);
-    throw Failure("desktop layer fell back to overlay (no WorkerW parent)");
+    throw Failure("desktop layer has no Explorer desktop host");
   }
   wchar_t class_name[128] = {};
   GetClassNameW(parent, class_name, 127);
-  CHECK(_wcsicmp(class_name, L"WorkerW") == 0 || _wcsicmp(class_name, L"Progman") == 0);
+  CHECK(_wcsicmp(class_name, L"SHELLDLL_DefView") == 0);
   CHECK_EQ(WaitChild(&child, 15000, &error), 0);
 }
 
@@ -429,7 +430,7 @@ TEST_CASE(AppNewDefaultWidgetsAndManagementCenterStart) {
   std::string error;
   CHECK(Spawn(BinDir() / L"desktop_widget.exe", arguments, &child, &error));
   CHECK_EQ(WaitChild(&child, 20000, &error), 0);
-  CHECK_EQ(DiagnosticsWindowCount(diagnostics), 5);
+  CHECK_EQ(DiagnosticsWindowCount(diagnostics), 7);
   const std::string log = ReadLog(work / L"data");
   CHECK(log.find("management.open") != std::string::npos);
   CHECK(log.find("content.welcome_note.created") != std::string::npos);

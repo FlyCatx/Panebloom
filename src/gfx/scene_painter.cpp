@@ -52,7 +52,13 @@ ScenePainter::ScenePainter(RenderDevice& device, ID2D1RenderTarget* target,
       target_(target),
       asset_root_(std::move(asset_root)),
       dpi_(dpi),
-      geometry_cache_(device.d2d_factory()) {}
+      geometry_cache_(nullptr) {
+  if (target_) {
+    Microsoft::WRL::ComPtr<ID2D1Factory> factory;
+    target_->GetFactory(&factory);
+    geometry_cache_ = ui::GeometryCache(factory.Get());
+  }
+}
 
 ScenePainter::~ScenePainter() = default;
 
@@ -251,33 +257,10 @@ bool ScenePainter::DrawWithBackground(const scene::Scene& scene_value,
 bool ScenePainter::DrawWithMaskedBackground(const scene::Scene& scene_value,
                                             const scene::Scene& background, float width,
                                             float height, float radius, std::string* error) {
-  if (!target_) {
-    if (error) *error = "painter has no target";
-    return false;
-  }
-  target_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-  target_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-  target_->SetTransform(D2D1::IdentityMatrix());
-  const D2D1_COLOR_F clear = ToD2D(scene_value.clear);
-  target_->Clear(&clear);
-  if (width <= 0.0f || height <= 0.0f) return true;
-  const float clamped_radius = std::clamp(radius, 0.0f, std::min(width, height) * 0.5f);
-  auto geometry = geometry_cache_.Get(width, height, clamped_radius);
-  if (!geometry) {
-    if (error) *error = "cannot create background mask geometry";
-    return false;
-  }
-  if (!mask_layer_ && FAILED(target_->CreateLayer(&mask_layer_))) {
-    if (error) *error = "cannot create background mask layer";
-    return false;
-  }
-  const D2D1_LAYER_PARAMETERS parameters = D2D1::LayerParameters(
-      D2D1::InfiniteRect(), geometry.Get(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-  target_->PushLayer(parameters, mask_layer_.Get());
-  const bool background_ok = DrawCommands(background, error);
-  target_->PopLayer();
-  if (!background_ok) return false;
-  return DrawCommands(scene_value, error);
+  return DrawWithMaskedBackground(
+      [&](ID2D1RenderTarget*, std::string* draw_error) {
+        return DrawCommands(background, draw_error);
+      }, scene_value, width, height, radius, error);
 }
 
 bool ScenePainter::DrawWithMaskedBackground(const BackgroundDraw& background,
@@ -291,8 +274,8 @@ bool ScenePainter::DrawWithMaskedBackground(const BackgroundDraw& background,
   target_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
   target_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
   target_->SetTransform(D2D1::IdentityMatrix());
-  const D2D1_COLOR_F clear = ToD2D(scene_value.clear);
-  target_->Clear(&clear);
+  // 交换链外角必须保持预乘透明。清屏色、背景和前景只在同一遮罩内合成。
+  target_->Clear(D2D1::ColorF(0, 0.0f));
   if (width <= 0.0f || height <= 0.0f) return true;
   const float clamped_radius = std::clamp(radius, 0.0f, std::min(width, height) * 0.5f);
   auto geometry = geometry_cache_.Get(width, height, clamped_radius);
@@ -307,14 +290,15 @@ bool ScenePainter::DrawWithMaskedBackground(const BackgroundDraw& background,
   const D2D1_LAYER_PARAMETERS parameters = D2D1::LayerParameters(
       D2D1::InfiniteRect(), geometry.Get(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
   target_->PushLayer(parameters, mask_layer_.Get());
-  std::string background_error;
-  const bool background_ok = background ? background(target_, &background_error) : false;
-  target_->PopLayer();
-  if (!background_ok) {
-    if (error && !background_error.empty()) *error = background_error;
-    return false;
+  if (scene_value.clear.a > 0) {
+    const D2D1_COLOR_F clear = ToD2D(scene_value.clear);
+    target_->Clear(&clear);
   }
-  return DrawCommands(scene_value, error);
+  const bool background_ok = !background || background(target_, error);
+  target_->SetTransform(D2D1::IdentityMatrix());
+  const bool drawn = background_ok && DrawCommands(scene_value, error);
+  target_->PopLayer();
+  return drawn;
 }
 
 bool ScenePainter::DrawCommands(const scene::Scene& scene_value, std::string* error) {
@@ -345,10 +329,17 @@ bool ScenePainter::DrawCommands(const scene::Scene& scene_value, std::string* er
           if (error) *error = "cannot create bezier rounded-rect geometry";
           return false;
         }
+        D2D1::Matrix3x2F transform;
+        target_->GetTransform(&transform);
         target_->SetTransform(D2D1::Matrix3x2F::Translation(
-            static_cast<float>(command.x), static_cast<float>(command.y)));
+            static_cast<float>(command.x), static_cast<float>(command.y)) * transform);
         target_->FillGeometry(geometry.Get(), brush.Get());
-        target_->SetTransform(D2D1::Matrix3x2F::Identity());
+        target_->SetTransform(transform);
+        break;
+      }
+      case scene::Op::kSvgIcon: {
+        auto brush = Brush(command.color);
+        svg_icons_.Draw(target_, command.image, ToRect(command), brush.Get());
         break;
       }
       case scene::Op::kText: {

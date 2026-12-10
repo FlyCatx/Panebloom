@@ -314,8 +314,7 @@ BuildResult BuildMinesweeper(const UiContext& context) {
   if (!ParseRoot(*context.widget, &document, &error)) return result;
   Mines state = ReadMines(document.root());
   const double padding = 8.0;
-  const double header = AddHeader(context, &result, i18n::T(i18n::S::kTypeMinesweeper),
-                                  state.flag_mode ? "⚑" : "");
+  const double header = AddHeader(context, &result, i18n::T(i18n::S::kTypeMinesweeper), "");
   const double cell_size =
       std::min((context.width - 2 * padding) / state.width,
                (context.height - header - 12) / state.height);
@@ -328,32 +327,22 @@ BuildResult BuildMinesweeper(const UiContext& context) {
       const double cy = header + y * cell_size;
       const bool revealed = state.revealed[index] != 0;
       const bool flagged = state.flags[index] != 0;
-      scene::Color color = RGBA(0xFFFFFF18);
-      std::string glyph;
-      if (revealed) {
-        color = RGBA(0x00000030);
-        if (state.mines[index]) {
-          glyph = "✹";
-        } else {
-          const int adjacent = NeighborMines(state, x, y);
-          if (adjacent > 0) glyph = std::to_string(adjacent);
+      AddRect(&result.scene, cx + 0.5, cy + 0.5, cell_size - 1, cell_size - 1,
+              RGBA(revealed ? 0x00000030 : 0xFFFFFF18));
+      const bool mine = revealed && state.mines[index];
+      if (mine || (!revealed && flagged)) {
+        AddSvgIcon(&result.scene, cx + cell_size * 0.2, cy + cell_size * 0.2,
+                   cell_size * 0.6, cell_size * 0.6, mine ? "mine" : "flag",
+                   mine ? RGBA(0xEF4444FF) : ThemeText(context));
+      } else if (revealed) {
+        const int adjacent = NeighborMines(state, x, y);
+        constexpr uint32_t kColors[] = {0x3B82F6FF, 0x22C55EFF, 0xEF4444FF, 0x8B5CF6FF,
+                                        0xEAB308FF, 0x06B6D4FF, 0xF97316FF, 0xEC4899FF};
+        if (adjacent > 0) {
+          AddText(&result.scene, cx, cy + cell_size * 0.18, cell_size, cell_size * 0.7,
+                  std::to_string(adjacent), cell_size * 0.5, 700, RGBA(kColors[adjacent - 1]),
+                  "center");
         }
-      } else if (flagged) {
-        glyph = "⚑";
-      }
-      AddRect(&result.scene, cx + 0.5, cy + 0.5, cell_size - 1, cell_size - 1, color);
-      if (!glyph.empty()) {
-        scene::Color glyph_color = ThemeText(context);
-        if (revealed && !state.mines[index]) {
-          const int adjacent = NeighborMines(state, x, y);
-          static const uint32_t kColors[] = {0x3B82F6FF, 0x22C55EFF, 0xEF4444FF,
-                                             0x8B5CF6FF, 0xEAB308FF, 0x06B6D4FF,
-                                             0xF97316FF, 0xEC4899FF};
-          if (adjacent >= 1 && adjacent <= 8) glyph_color = RGBA(kColors[adjacent - 1]);
-        }
-        if (state.mines[index] && revealed) glyph_color = RGBA(0xEF4444FF);
-        AddText(&result.scene, cx, cy + cell_size * 0.18, cell_size, cell_size * 0.7, glyph,
-                cell_size * 0.5, 700, glyph_color, "center");
       }
       AddHit(&result, cx, cy, cell_size, cell_size,
              "mine.cell:" + std::to_string(x) + "," + std::to_string(y), "mine");
@@ -370,8 +359,10 @@ BuildResult BuildMinesweeper(const UiContext& context) {
   AddHit(&result, context.width - 88, padding, 36, 20, "mine.mode", "flag");
   AddHit(&result, context.width - 46, padding, 42, 20, "mine.new",
          i18n::T(i18n::S::kGameRestart));
-  AddText(&result.scene, context.width - 88, padding + 3, 84, 14, "⚑ ⟳", 10, 400,
-          ThemeMuted(context), "center");
+  AddSvgIcon(&result.scene, context.width - 77, padding + 3, 14, 14, "flag",
+             state.flag_mode ? ThemeAccent(context) : ThemeMuted(context));
+  AddSvgIcon(&result.scene, context.width - 32, padding + 3, 14, 14, "refresh",
+             ThemeMuted(context));
   return result;
 }
 

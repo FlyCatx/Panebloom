@@ -1,7 +1,9 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <vector>
 
 #include "calendar/calendar_model.h"
 #include "config/config.h"
@@ -10,6 +12,14 @@
 #include "data/data.h"
 #include "data/weather.h"
 #include "scene/scene.h"
+
+namespace dw::ui {
+struct WidgetCardTokens;
+}
+
+namespace dw::widget {
+struct HitRegion;
+}
 
 namespace dw::app {
 
@@ -36,23 +46,33 @@ struct SceneContext {
   CalendarView calendar;
   // 壁纸模糊作为组件背景时使用半透明深蓝黑底色和浅色文字。
   bool wallpaper_backdrop = false;
+  // 组件配色跟随 UI 的 system/dark/light 偏好；浅色模式使用浅蓝玻璃底和深色字。
+  bool widget_light_mode = false;
+  const ui::WidgetCardTokens* card_tokens = nullptr;
   // AI 会话只读视图（ai::ChatView）；为空时组件显示未配置状态。
   const void* ai_view = nullptr;
   const void* image_cache = nullptr;
   const void* audio_snapshot = nullptr;
   const void* brightness_snapshot = nullptr;
+  std::optional<bool> desktop_icons_visible;
   const void* folder_snapshot = nullptr;
   const void* media_snapshot = nullptr;
   const void* clipboard_snapshot = nullptr;
+  // 玻璃材质的真实执行结果；仅 kGlass 组件读取。
+  bool glass_material_ok = false;
+  std::string glass_material_error;
 };
 
 // Builds the host-side scene for one widget. Runs only on the UI thread when the
 // window is dirty; reads immutable in-memory content and never touches files,
 // PDH or IPC.
-scene::Scene BuildWidgetScene(const SceneContext& context);
+scene::Scene BuildWidgetScene(const SceneContext& context,
+                              std::vector<widget::HitRegion>* hits = nullptr);
 
 // Milliseconds until this widget needs another frame. 0 means no timed update.
 int64_t NextWidgetDeadlineMs(const config::Widget& widget, int64_t now_unix_ms);
+
+bool UsesDirectWidgetControls(config::WidgetType type);
 
 // Resolves a pointer click in DIP coordinates to a stable action string. The
 // caller applies the action through the shared content/config services.

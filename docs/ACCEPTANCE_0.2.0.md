@@ -10,7 +10,7 @@
 - 起始版本：`0.1.0`；本版：`0.2.0`。
 - 工具链：Visual Studio 18 / MSVC 19.51、CMake 4.3.1、Windows SDK 10.0.26100、
   运行环境 Windows 10 19045、双显示器 144 DPI（DISPLAY1 / DISPLAY6）。
-- 构建目录：`产物根目录/build/dev-release`。
+- 构建目录：`Desktop-widget-local/build/dev-release`。
 
 ## 2. 本版实际完成
 
@@ -124,7 +124,7 @@ NOT_IMPLEMENTED=未实现；NOT_RUN=未执行验证；BLOCKED=环境不具备。
 
 ## 6. 未完成与阻塞（不得当作 PASS）
 
-1. **AI 连接验证**：流式请求与 `/models` 探针已完成验证。测试凭据未写入仓库或配置，并已从 Windows 凭据管理器删除；错误响应、截断 SSE、迟到事件与无凭据状态由本地测试覆盖。
+1. **AI 连接验证**：已验证流式请求和 `/models`，本地测试覆盖限流、服务错误、截断 SSE 和迟到事件。
 2. **仍缺的系统/工具链**：亮度仅支持 WMI 可写的内置屏，外接屏回退设置页；翻译
    复用 AI 会话，已随聊天链路验证。文件夹枚举、剪贴板监听、SMTC 会话读取、
    音量/静音、主动取色、媒体封面/进度跳转、容器子项与四类列表编辑均已接入。
@@ -152,7 +152,7 @@ NOT_IMPLEMENTED=未实现；NOT_RUN=未执行验证；BLOCKED=环境不具备。
 ## 8. 发行位置
 
 - 源码：本仓库 `0.2.0` 提交。
-- 发行包：`产物根目录/dist/`（由
+- 发行包：`Desktop-widget-local/dist/`（由
   `scripts/package.ps1 -Version 0.2.0 -OutputRoot <dist>` 生成，包含 staging、
   ZIP、SHA256 与 metadata）。
 - 用户数据、密钥、缓存、旧构建不进入发行包。

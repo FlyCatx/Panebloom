@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "revision": 3,
+  "notes": [],
+  "lists": [
+    {"id":"demo-list","name":"今日待办","created_at":0,"updated_at":0,"revision":1}
+  ],
+  "tasks": [
+    {"id":"demo-task-1","list_id":"demo-list","title":"查看今日天气","done":false,"sort":0,"due_date":"","created_at":0,"updated_at":0,"revision":2},
+    {"id":"demo-task-2","list_id":"demo-list","title":"整理工作台","done":false,"sort":1,"due_date":"","created_at":0,"updated_at":0,"revision":3}
+  ],
+  "trash": []
+}

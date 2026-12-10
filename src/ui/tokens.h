@@ -45,6 +45,18 @@ struct Sizes {
   float radius = 8.0f;
 };
 
+// 功能：桌面卡片的留白、文字层级、封面和主要操作尺寸，单位为 DIP。
+struct WidgetCardTokens {
+  float inset = 12;
+  float compact_inset = 6;
+  float gap = 6;
+  float primary_text = 44;
+  float title_text = 16;
+  float detail_text = 11;
+  float control = 30;
+  float cover_radius = 8;
+};
+
 struct Palette {
   Color window;
   Color sidebar;
@@ -91,6 +103,7 @@ struct Tokens {
   Radii radii;
   Sizes sizes;
   Typography typography;
+  WidgetCardTokens widget_card;
   Palette dark;
   Palette light;
   TrafficColors traffic;

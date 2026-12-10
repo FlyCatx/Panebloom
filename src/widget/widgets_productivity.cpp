@@ -119,9 +119,10 @@ BuildResult BuildHabit(const UiContext& context) {
   const int streak = StreakFor(dates, today);
   const double padding = 12.0;
   if (context.columns == 1 && context.rows == 1) {
-    AddText(&result.scene, 0, context.height * 0.16, context.width, context.height * 0.42,
-            checked ? "✓" : "○", context.height * 0.34, 600,
-            checked ? ThemeAccent(context) : ThemeMuted(context), "center");
+    const double icon_size = std::min(context.width, context.height) * 0.34;
+    AddSvgIcon(&result.scene, (context.width - icon_size) / 2, context.height * 0.2,
+               icon_size, icon_size, checked ? "check" : "circle",
+               checked ? ThemeAccent(context) : ThemeMuted(context));
     AddText(&result.scene, 0, context.height * 0.64, context.width, context.height * 0.22,
             std::to_string(streak) + "d", context.height * 0.13, 600, ThemeText(context),
             "center");
@@ -136,8 +137,9 @@ BuildResult BuildHabit(const UiContext& context) {
   const double y = header + 6;
   AddRoundRect(&result.scene, x, y, size, size, size * 0.24,
                checked ? ThemeAccent(context) : RGBA(0xFFFFFF16));
-  AddText(&result.scene, x, y + size * 0.16, size, size * 0.6, checked ? "✓" : "○",
-          size * 0.44, 600, checked ? RGBA(0xFFFFFFFF) : ThemeMuted(context), "center");
+  AddSvgIcon(&result.scene, x + size * 0.25, y + size * 0.25, size * 0.5, size * 0.5,
+             checked ? "check" : "circle",
+             checked ? RGBA(0xFFFFFFFF) : ThemeMuted(context));
   AddHit(&result, x, y, size, size, "habit.toggle:0", name);
   AddText(&result.scene, padding, context.height - 30, context.width - 2 * padding, 20,
           i18n::T(i18n::S::kHabitToday), 10.5, 400, ThemeMuted(context), "center");

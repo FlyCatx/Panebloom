@@ -3,6 +3,7 @@
 #include "config/config.h"
 #include "support/test_harness.h"
 #include "widget/widget_settings.h"
+#include "window/widget_window.h"
 
 using namespace dw;
 using namespace test;
@@ -47,6 +48,51 @@ TEST_CASE(ComponentSettingsValidateBoundsAndRoundTrip) {
   CHECK(widget::Fields(config::WidgetType::kText).empty());
 }
 
+TEST_CASE(ShowcaseSettingsResetUsesTypeSpecificDefaults) {
+  config::Widget clock;
+  clock.type = config::WidgetType::kClock;
+  clock.clock_face = "analog";
+  clock.clock_hide_numbers = true;
+  clock.width = 222;
+  CHECK(widget::ResetSettings(&clock));
+  CHECK_EQ(clock.clock_face, std::string("auto"));
+  CHECK(!clock.clock_hide_numbers);
+  CHECK_EQ(clock.width, 222.0);
+
+  config::Widget data;
+  data.type = config::WidgetType::kData;
+  data.data_layout = "detailed";
+  data.rows = {"net.rx"};
+  CHECK(widget::ResetSettings(&data));
+  CHECK_EQ(data.data_layout, std::string("compact"));
+  CHECK_EQ(data.rows.size(), static_cast<size_t>(2));
+  if (!data.rows.empty()) CHECK_EQ(data.rows.front(), std::string("cpu.usage"));
+
+  config::Widget glass;
+  glass.type = config::WidgetType::kGlass;
+  glass.settings_json = "{}";
+  const auto& fields = widget::Fields(glass.type);
+  CHECK_EQ(widget::FieldValue(glass, fields.front()), std::string("glass"));
+  CHECK(widget::SetFieldValue(&glass, fields.front(), "plain", nullptr));
+  CHECK(widget::ResetSettings(&glass));
+  CHECK_EQ(widget::FieldValue(glass, fields.front()), std::string("glass"));
+  CHECK_EQ(widget::FieldValue(glass, fields[1]), std::string("18"));
+}
+
+TEST_CASE(LiquidAndPlainGlassUseTheConfiguredGaussianRadius) {
+  config::Widget glass;
+  glass.type = config::WidgetType::kGlass;
+  glass.settings_json = "{\"mode\":\"plain\",\"blur\":25,\"tint\":0.4}";
+  const auto plain = window::WidgetWindow::GlassSettings(glass);
+  glass.settings_json = "{\"mode\":\"glass\",\"blur\":25,\"tint\":0.4}";
+  const auto liquid = window::WidgetWindow::GlassSettings(glass);
+  CHECK_NEAR(plain.blur, 25.0f, 0.001);
+  CHECK_NEAR(liquid.blur, plain.blur, 0.001);
+  CHECK(liquid.tint < plain.tint);
+  CHECK_EQ(plain.refraction, 0.0f);
+  CHECK(liquid.refraction > 0);
+}
+
 TEST_CASE(ComponentSettingsWriteValidJsonObject) {
   config::Widget widget;
   widget.type = config::WidgetType::kFolder;
@@ -62,6 +108,14 @@ TEST_CASE(ComponentSettingsWriteValidJsonObject) {
 }
 
 TEST_CASE(ComponentListSpecsCoverEditableLists) {
+  const widget::ListSpec* search = widget::List(config::WidgetType::kSearch);
+  CHECK(search != nullptr);
+  if (search) {
+    CHECK_EQ(std::string(search->array_key), std::string("items"));
+    CHECK_EQ(search->fields.size(), static_cast<size_t>(2));
+    CHECK_EQ(std::string(search->fields[0].key), std::string("label"));
+    CHECK_EQ(std::string(search->fields[1].key), std::string("target"));
+  }
   const widget::ListSpec* links = widget::List(config::WidgetType::kLinks);
   CHECK(links != nullptr);
   if (links) {

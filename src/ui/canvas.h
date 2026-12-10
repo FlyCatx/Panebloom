@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "ui/geometry.h"
+#include "ui/svg_icons.h"
 #include "ui/tokens.h"
 #include "ui/types.h"
 
@@ -70,7 +71,7 @@ class Canvas {
   bool DrawBitmap(ID2D1Bitmap* bitmap, const RectF& rect, const std::string& fit,
                   float opacity);
 
-  // 功能：绘制系统图标字体中的单个字形，供导航和状态使用。
+  // 功能：将既有图标标识映射为内置 SVG 路径，供导航和状态使用。
   void DrawGlyph(wchar_t glyph, const RectF& rect, float size, const Color& color);
 
   // 功能：绘制勾选、箭头、加减号和窗口按钮符号，全部为几何路径。
@@ -95,6 +96,7 @@ class Canvas {
   IDWriteFactory* dwrite_ = nullptr;
   const Tokens& tokens_;
   GeometryCache geometry_cache_;
+  SvgIconCache svg_icons_;
   std::map<uint32_t, Microsoft::WRL::ComPtr<ID2D1SolidColorBrush>> brushes_;
   std::unordered_map<std::string, Microsoft::WRL::ComPtr<IDWriteTextLayout>> layouts_;
   // 功能：每个活动深度独占图层；失败的圆角压栈用空裁剪保持配对且不泄漏内容。

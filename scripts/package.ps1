@@ -80,7 +80,7 @@ if (-not $SkipTests) {
 Invoke-External -FilePath $cmake -Arguments @(
     '--install', $buildDir, '--config', 'Release', '--prefix', $stage
 ) -LogPath (Join-Path $releaseDir 'install.log')
-foreach ($required in @('desktop_widget.exe', 'plugin_worker.exe', 'config\widget.json',
+foreach ($required in @('desktop_widget.exe', 'plugin_worker.exe', 'GlassMaterial.dll', 'config\widget.json',
                         'config\theme.json', 'schemas\widget.schema.json',
                         'plugins\sample_rect\sample_rect.dll', 'README.md', 'LICENSE')) {
     if (-not (Test-Path -LiteralPath (Join-Path $stage $required))) {
@@ -204,7 +204,12 @@ Get-ChildItem -LiteralPath $stage -Recurse -File | Sort-Object FullName | ForEac
 $hashLines | Set-Content -LiteralPath (Join-Path $releaseDir 'SHA256SUMS.txt') -Encoding ASCII
 
 $sourcePathLeaks = @()
-Get-ChildItem -LiteralPath $stage -Recurse -File -Include *.json, *.md, *.txt, *.ps1, *.py |
+# Only text files are checked. Windows PowerShell 5.1 ignores -Include when it is
+# combined with -LiteralPath, so scanning every file reported the CodeView PDB
+# path inside GlassMaterial.dll as if it were a source leak.
+$textExtensions = @('.json', '.md', '.txt', '.ps1', '.py')
+Get-ChildItem -LiteralPath $stage -Recurse -File |
+    Where-Object { $textExtensions -contains $_.Extension.ToLowerInvariant() } |
     ForEach-Object {
         $text = Get-Content -LiteralPath $_.FullName -Raw -ErrorAction SilentlyContinue
         if ($text -and $text.Contains($RepoRoot)) {
@@ -275,8 +280,13 @@ process: ``plugin_worker.exe`` does.
 - Desktop widgets draw a Gaussian-blurred copy of the system wallpaper with a
   translucent deep blue-black scrim; the management center and editor shell stay
   solid. No Mica, acrylic, private DWM API or live desktop capture is used.
-- Countdown, Pomodoro and quick-launch widgets are included. Property edits use
-  per-widget drafts with cancel/apply/save.
+- Liquid glass refracts the wallpaper, applies a separable Gaussian blur, then
+  adds highlights along the Bézier outline at the card's physical resolution.
+  Dragging uses the shared Gaussian backdrop. Full glass returns at the final
+  position. Both glass modes use the chosen Gaussian radius. The NativeAOT
+  library is included in the package.
+- Countdown, Pomodoro, weather and media offer size-specific controls. Use
+  the bundled demo launcher to open them in a separate data directory.
 - Plugin isolation is a process/Job fault boundary, not a security sandbox.
 
 ## Known limitations

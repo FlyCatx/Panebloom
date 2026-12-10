@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -41,6 +42,7 @@ namespace dw::app {
 
 class ChatWindow;
 class ColorPickerWindow;
+class AiChatInput;
 
 struct AppOptions {
   std::filesystem::path config_dir;
@@ -53,6 +55,8 @@ struct AppOptions {
   LogLevel log_level = LogLevel::kInfo;
   bool config_explicit = false;
   bool no_tray = false;
+  // 动态壁纸采样默认启用；--no-live-wallpaper 用于对照静态壁纸路径。
+  bool live_wallpaper = true;
   bool ignore_runtime_state = false;
   bool simulate_device_rebuild = false;
   bool try_sandbox = false;
@@ -63,6 +67,9 @@ struct AppOptions {
   bool fail_content_writes = false;
   std::filesystem::path capture_ui_dir;
   std::filesystem::path capture_widgets_dir;
+  // 只回读组件场景（不含桌面合成），用于在窗口被遮挡时核对紧凑排版。
+  std::filesystem::path capture_widget_scenes_dir;
+  std::filesystem::path capture_live_wallpaper_dir;
   std::filesystem::path capture_inline_note_dir;
   std::filesystem::path test_editor_dir;
   std::filesystem::path capture_menu_dir;
@@ -96,6 +103,8 @@ class App : public ManagementHost {
   content::Store& Content() override { return content_; }
   config::UserSettings& Settings() override { return settings_; }
   bool ApplyWidget(const config::Widget& widget, std::string* error) override;
+  scene::Scene BuildWidgetPreview(const config::Widget& draft) override;
+  void UpdateWidgetPreviewSize(config::Widget* draft) const override;
   bool AddWidget(config::WidgetType type, std::string* error) override;
   // 0.2.0 网格布局入口：所有添加/移动/换尺寸都经过占位校验与配置事务。
   bool AddWidgetOnScreen(config::WidgetType type, const std::string& screen_id,
@@ -211,11 +220,19 @@ class App : public ManagementHost {
   // 功能：0.2.0 组件的宿主侧动作（打开路径/复制/媒体/取色/玻璃参数等）。
   // 返回 false 表示动作失败或未实现；error 为空表示静默忽略。
   bool HandleWidgetHostAction(window::WidgetWindow* window, const std::string& action,
-                              std::string* error);
+                              std::string* error,
+                              const config::Widget* child_context = nullptr,
+                              const std::string& parent_id = std::string());
   bool OpenTarget(const std::string& target, std::string* error);
   bool SetClipboardText(const std::string& text);
   bool HandleAiAction(window::WidgetWindow* window, const std::string& action,
                       std::string* error);
+  // 功能：同步桌面 AI 大卡片的原位输入宿主。仅 4x2/4x4 且组件可见时显示；
+  // 其他尺寸/编辑模式/未配置状态隐藏。窗口销毁前调用 Detach。
+  void SyncAiChatInput(window::WidgetWindow* window, const config::Widget& widget);
+  void DetachAiChatInput(const std::string& widget_id);
+  bool SendAiChatFromWidget(const std::string& widget_id, const std::string& text,
+                            std::string* error);
   bool HandleSystemAction(window::WidgetWindow* window, const std::string& action,
                           std::string* error);
   // 功能：把音频/媒体/文件夹/剪贴板快照填入组件上下文；只在需要时查询服务。
@@ -227,10 +244,10 @@ class App : public ManagementHost {
                       const std::string& widget_id = std::string());
   bool PromptCreateList(HWND owner, std::string* list_id);
   void ShowTrayMenu(POINT point);
-  void ShowWidgetContextMenu(HWND owner, const std::string& widget_id, POINT point);
+  void ShowWidgetContextMenu(HWND owner, std::string widget_id, POINT point);
   void OpenManagerForWidget(const std::string& widget_id);
   // 功能：打开/关闭待办详情面板；面板由 PanelService 按 owner+key 单例管理。
-  void ToggleTodoPanel(const std::string& widget_id);
+  void ToggleTodoPanel(const std::string& widget_id, const config::Widget* child = nullptr);
   // 功能：打开/关闭天气详情面板，面板读取同一 WeatherProvider 快照。
   void ToggleWeatherPanel(const std::string& widget_id);
   void RequestWeatherFor(const config::Widget& widget, bool force);
@@ -245,6 +262,10 @@ class App : public ManagementHost {
   void CopyDiagnosticsToClipboard();
   void UpdateTrayTooltip();
   void RefreshScenes(bool include_clock = false);
+  // 功能：推进静态与动态壁纸来源并安排下一次抓取；返回是否有新的可绘制内容。
+  bool RefreshWallpaperState();
+  // 功能：从最终包内以诊断模式抓取一帧动态壁纸，写出 PNG 与说明后退出。
+  bool CaptureLiveWallpaperEvidence(const std::filesystem::path& directory);
   // 功能：按窗口可见性/锁屏状态获取或释放系统数据订阅。
   void SyncDataSubscription(const std::string& id);
   void SyncAllDataSubscriptions();
@@ -269,12 +290,15 @@ class App : public ManagementHost {
   bool ConfirmDiscardOrSaveDrafts();
   bool RegisterEditHotkey(const std::string& text, std::string* error);
   void ApplyLocaleToUi();
-  scene::Scene BuildSceneForWidget(const std::string& id);
+  bool WidgetUsesLightTheme() const;
+  scene::Scene BuildSceneForWidget(const std::string& id,
+                                   std::vector<widget::HitRegion>* hits);
+  scene::Scene BuildSceneForConfig(const config::Widget& widget,
+                                   std::vector<widget::HitRegion>* hits = nullptr);
   CalendarView& CalendarViewFor(const std::string& id);
   std::string NewWidgetId(config::WidgetType type) const;
   config::Widget MakeNewWidget(config::WidgetType type) const;
   // 功能：拖动预览只计算候选格与吸附矩形，不写配置；valid=false 时 UI 提示冲突。
-  RECT OnWidgetDragPreview(window::WidgetWindow* window, const RECT& proposed, bool* valid);
   void OnWidgetNudge(window::WidgetWindow* window, int dx, int dy);
   bool CommitPlacementFromRect(window::WidgetWindow* window, const RECT& rect,
                                std::string* error);
@@ -310,6 +334,7 @@ class App : public ManagementHost {
 
   std::filesystem::path packaged_config_dir_;
   config::AppConfig config_;
+  const ui::WidgetCardTokens* widget_card_tokens_ = nullptr;
   config::UserSettings settings_;
   config::RuntimeState runtime_state_;
   content::Store content_;
@@ -325,6 +350,7 @@ class App : public ManagementHost {
   gfx::RenderDevice render_device_;
   gfx::WallpaperBackdrop wallpaper_;
   desktop::DesktopLayer desktop_layer_;
+  std::optional<bool> desktop_icons_visible_;
   std::unique_ptr<plugin::Supervisor> supervisor_;
   std::unique_ptr<data::Service> data_service_;
   std::unique_ptr<data::WeatherProvider> weather_provider_;
@@ -337,6 +363,8 @@ class App : public ManagementHost {
   std::unique_ptr<ai::Service> ai_service_;
   ai::ChatView ai_view_;
   std::map<std::string, std::unique_ptr<ChatWindow>> chat_windows_;
+  // 桌面 AI 大卡片的原生输入宿主；按 widget id 唯一，窗口销毁时先解除。
+  std::map<std::string, std::unique_ptr<AiChatInput>> ai_chat_inputs_;
   std::unique_ptr<system::AudioService> audio_service_;
   std::unique_ptr<system::BrightnessService> brightness_service_;
   std::unique_ptr<system::FolderService> folder_service_;

@@ -3,6 +3,9 @@
 // 线程：构建在 UI 线程；不使用文件、网络或设备资源。
 
 #include "widget/widget_ui.h"
+#include "ui/tokens.h"
+
+#include "app/widget_metrics.h"
 
 #include <algorithm>
 #include <chrono>
@@ -74,44 +77,50 @@ std::string DurationText(int64_t milliseconds) {
 double AngleFor(double value, double units) { return value / units * 2.0 * kPi - kPi / 2.0; }
 
 // ---- 日期 ----
+// 功能：用同一时间快照显示日期。横卡把星期、月份放在日期旁，方卡按垂直顺序阅读。
 BuildResult BuildDate(const UiContext& context) {
   BuildResult result;
   AddPanel(context, &result);
   const std::tm local = LocalNow(context.now_ms);
-  const double padding = std::max(8.0, context.width * 0.06);
+  const auto& style = CardTokens(context);
+  const double inset = CardInset(context);
+  const double width = context.width - 2 * inset;
+  const double height = context.height - 2 * inset;
+  if (width <= 0 || height < 20) return result;
   const int weekday = (local.tm_wday + 6) % 7;
-  if (context.columns == 1 && context.rows == 1) {
-    AddText(&result.scene, 0, context.height * 0.18, context.width, context.height * 0.5,
-            std::to_string(local.tm_mday), context.height * 0.42, 600, ThemeText(context),
-            "center");
-    AddText(&result.scene, 0, context.height * 0.62, context.width, context.height * 0.28,
-            i18n::WeekdayShort(weekday), context.height * 0.13, 400, ThemeMuted(context),
-            "center");
-  } else if (context.rows == 1) {
-    AddText(&result.scene, padding, 0, context.width * 0.36, context.height,
-            std::to_string(local.tm_mday), context.height * 0.44, 600, ThemeText(context),
-            "left");
-    AddText(&result.scene, context.width * 0.36, context.height * 0.2,
-            context.width - context.width * 0.36 - padding, context.height * 0.3,
-            i18n::WeekdayLong(weekday), context.height * 0.17, 600, ThemeText(context));
-    AddText(&result.scene, context.width * 0.36, context.height * 0.52,
-            context.width - context.width * 0.36 - padding, context.height * 0.26,
-            i18n::MonthTitle(local.tm_year + 1900, local.tm_mon + 1), context.height * 0.14,
-            400, ThemeMuted(context));
+  const std::string day = std::to_string(local.tm_mday);
+  const std::string month = i18n::MonthTitle(local.tm_year + 1900, local.tm_mon + 1);
+  const std::string week = i18n::WeekdayLong(weekday);
+  const auto shape = app::widget_layout::CompactShapeFor(context.width, context.height);
+  if (shape == app::widget_layout::CompactShape::kWide && width >= 80) {
+    const double day_width = std::min(width * 0.40, height * 1.1);
+    const double info_x = inset + day_width + style.gap;
+    const double row = std::min(height / 2, static_cast<double>(style.title_text + 4));
+    const double top = inset + (height - 2 * row) / 2;
+    const double info_width = context.width - inset - info_x;
+    AddCardText(&result, context, inset, inset, day_width, height, day,
+                style.primary_text, 650, ThemeText(context), "center");
+    AddCardText(&result, context, info_x, top, info_width, row, week,
+                style.title_text, 600, ThemeText(context));
+    AddCardText(&result, context, info_x, top + row, info_width, row, month,
+                style.detail_text, 500, ThemeMuted(context));
   } else {
-    AddText(&result.scene, padding, padding, context.width - 2 * padding,
-            context.height * 0.24, i18n::MonthTitle(local.tm_year + 1900, local.tm_mon + 1),
-            context.height * 0.09, 400, ThemeMuted(context));
-    AddText(&result.scene, padding, context.height * 0.25, context.width - 2 * padding,
-            context.height * 0.42, std::to_string(local.tm_mday), context.height * 0.3, 600,
-            ThemeText(context), "center");
-    AddText(&result.scene, padding, context.height * 0.7, context.width - 2 * padding,
-            context.height * 0.16, i18n::WeekdayLong(weekday), context.height * 0.1, 600,
-            ThemeText(context), "center");
+    const bool show_month = height >= 80;
+    const double month_height = show_month ? style.detail_text + 4.0 : 0.0;
+    const double week_height = std::min(height * 0.34, static_cast<double>(style.title_text + 4));
+    const double day_height = height - month_height - week_height;
+    if (show_month) {
+      AddCardText(&result, context, inset, inset, width, month_height, month,
+                  style.detail_text, 500, ThemeMuted(context), "center");
+    }
+    AddCardText(&result, context, inset, inset + month_height, width, day_height, day,
+                style.primary_text, 650, ThemeText(context), "center");
+    AddCardText(&result, context, inset, inset + height - week_height, width, week_height,
+                width < 53 ? i18n::WeekdayShort(weekday) : week,
+                style.title_text, 550, ThemeMuted(context), "center");
   }
-  // 次日零点刷新。
-  result.next_update_ms =
-      std::max<int64_t>(60000, calendar::MillisecondsUntilNextLocalMidnight(context.now_ms));
+  result.next_update_ms = std::max<int64_t>(
+      1000, calendar::MillisecondsUntilNextLocalMidnight(context.now_ms));
   return result;
 }
 
@@ -119,22 +128,32 @@ BuildResult BuildDate(const UiContext& context) {
 BuildResult BuildAnalogClock(const UiContext& context) {
   BuildResult result;
   AddPanel(context, &result);
+  const Settings settings(*context.widget);
+  const bool show_numbers = !settings.GetBool("hide_numbers", false);
+  const bool show_second = !settings.GetBool("hide_second_hand", false);
   const std::tm local = LocalNow(context.now_ms);
   const double cx = context.width / 2.0;
   const double cy = context.height / 2.0;
-  const double radius = std::max(10.0, std::min(context.width, context.height) / 2.0 -
-                                            std::min(context.width, context.height) * 0.06);
+  const double radius = std::min(context.width, context.height) * 0.41;
   const double scale = std::min(1.0, radius / 90.0);
   const scene::Color face = RGBA(0xFFFFFF12);
   AddCircle(&result.scene, cx, cy, radius, face);
   if (context.columns >= 2 && context.rows >= 2) {
     for (int i = 0; i < 12; ++i) {
-      const double angle = i * kPi / 6.0;
+      const double angle = AngleFor(i, 12.0);
       const double outer = radius * 0.94;
-      const double inner = radius * (i % 3 == 0 ? 0.8 : 0.86);
+      const double inner = radius * (i % 3 == 0 ? 0.83 : 0.88);
       AddLine(&result.scene, cx + std::cos(angle) * inner, cy + std::sin(angle) * inner,
               cx + std::cos(angle) * outer, cy + std::sin(angle) * outer,
-              (i % 3 == 0 ? 2.2 : 1.2) * scale, Mix(ThemeMuted(context), RGBA(0xFFFFFF00), 0.45));
+              (i % 3 == 0 ? 2.2 : 1.2) * scale, ThemeMuted(context));
+      if (show_numbers) {
+        const double box = radius * 0.32;
+        const double dx = std::cos(angle) * radius * 0.67;
+        const double dy = std::sin(angle) * radius * 0.67;
+        AddText(&result.scene, cx + dx - box / 2, cy + dy - box / 2, box, box,
+                std::to_string(i == 0 ? 12 : i), std::max(7.0, radius * 0.205), 600,
+                ThemeText(context), "center", false);
+      }
     }
   }
   const double hour = local.tm_hour % 12 + local.tm_min / 60.0;
@@ -146,7 +165,9 @@ BuildResult BuildAnalogClock(const UiContext& context) {
   };
   hand(AngleFor(hour, 12.0), radius * 0.5, 3.4 * scale, ThemeText(context));
   hand(AngleFor(minute, 60.0), radius * 0.7, 2.4 * scale, ThemeText(context));
-  hand(AngleFor(second, 60.0), radius * 0.78, 1.2 * scale, ThemeAccent(context));
+  if (show_second) {
+    hand(AngleFor(second, 60.0), radius * 0.78, 1.2 * scale, ThemeAccent(context));
+  }
   AddCircle(&result.scene, cx, cy, std::max(2.0, 3.0 * scale), ThemeAccent(context));
   if (context.columns >= 4 && context.rows >= 4) {
     AddText(&result.scene, cx - 40, cy + radius * 0.35, 80, 20,

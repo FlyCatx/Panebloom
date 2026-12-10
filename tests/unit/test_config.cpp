@@ -15,11 +15,14 @@ TEST_CASE(ConfigLoadsRepositoryExample) {
   const config::LoadResult result =
       config::Load(SourceDir() / "config", SourceDir() / "schemas", &config);
   CHECK(result.ok);
-  CHECK_EQ(config.widgets.size(), static_cast<size_t>(5));
+  CHECK_EQ(config.widgets.size(), static_cast<size_t>(7));
   CHECK_EQ(config.theme.id, std::string("dark"));
   CHECK_EQ(config.FindWidget("clock") != nullptr, true);
   CHECK(config.FindWidget("clock")->type == config::WidgetType::kClock);
   CHECK(config.FindWidget("clock")->clock_show_date);
+  CHECK_EQ(config.FindWidget("clock")->clock_face, std::string("ticks"));
+  CHECK(config.FindWidget("liquid-glass") != nullptr);
+  CHECK(config.FindWidget("control-center") != nullptr);
   CHECK(config.FindWidget("note-welcome")->type == config::WidgetType::kNote);
   CHECK(config.FindWidget("todo-main")->type == config::WidgetType::kTodo);
   CHECK(config.FindWidget("calendar-main")->type == config::WidgetType::kCalendar);

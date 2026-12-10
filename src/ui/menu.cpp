@@ -40,6 +40,7 @@ constexpr int kSidePadding = 12;
 constexpr int kGap = 22;
 constexpr UINT_PTR kSubmenuOpenTimer = 91;
 constexpr UINT_PTR kSubmenuCloseTimer = 92;
+constexpr UINT_PTR kDesktopDismissTimer = 93;
 
 std::once_flag g_class_once;
 
@@ -92,6 +93,8 @@ struct PopupMenu::Impl {
   const Tokens* tokens = nullptr;
   Palette palette;
   bool dark = false;
+  bool desktop_context = false;
+  HWND previous_foreground = nullptr;
   int command = 0;
   bool closed = false;
   int pending_open_level = -1;
@@ -199,7 +202,7 @@ struct PopupMenu::Impl {
                   (has_submenu ? kArrowColumn : 0.0f);
     if (!has_check) width -= 6.0f;
     const int max_width = std::max(160, static_cast<int>(work.right - work.left) - 16);
-    return std::clamp(static_cast<int>(std::lround(width)), 180, std::min(max_width, 620));
+    return std::clamp(static_cast<int>(std::lround(width)), 160, std::min(max_width, 620));
   }
 
   void BuildRows(Level& level) {
@@ -265,7 +268,10 @@ struct PopupMenu::Impl {
     level->window_px = RECT{left_px, top_px, left_px + w, top_px + h};
     // 透明预乘 alpha 的分层窗口：圆角由 D2D 抗锯齿几何遮罩生成，
     // 不再使用二值 SetWindowRgn 剪断边缘。
-    level->hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+    const DWORD ex_style = WS_EX_LAYERED | WS_EX_TOOLWINDOW |
+                           (desktop_context ? WS_EX_TOPMOST : 0) |
+                           (parent_index >= 0 ? WS_EX_NOACTIVATE : 0);
+    level->hwnd = CreateWindowExW(ex_style,
                                   kMenuClass, L"", WS_POPUP, left_px, top_px, w, h, owner,
                                   nullptr, GetModuleHandleW(nullptr), nullptr);
     if (!level->hwnd) return nullptr;
@@ -296,7 +302,8 @@ struct PopupMenu::Impl {
     RECT surface_rect{0, 0, w, h};
     if (FAILED(level->target->BindDC(level->dc, &surface_rect))) return nullptr;
     ShowWindow(level->hwnd, SW_SHOWNOACTIVATE);
-    SetWindowPos(level->hwnd, HWND_TOPMOST, left_px, top_px, w, h,
+    SetWindowPos(level->hwnd, desktop_context ? HWND_TOPMOST : HWND_TOP,
+                 left_px, top_px, w, h,
                  SWP_NOACTIVATE | SWP_SHOWWINDOW);
     Paint(*level);
     levels.push_back(std::move(level));
@@ -611,7 +618,21 @@ struct PopupMenu::Impl {
         return 0;
       }
       case WM_TIMER:
-        OnTimer(static_cast<UINT_PTR>(wparam));
+        if (wparam == kDesktopDismissTimer) {
+          // 调用方是 Explorer 桌面的非激活子窗口，菜单可能拿不到前台权限；
+          // 这时鼠标仍可命中菜单，退出由短期定时器补齐。
+          const HWND foreground = GetForegroundWindow();
+          POINT cursor{};
+          const bool pressed = ((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON) |
+                                 GetAsyncKeyState(VK_MBUTTON)) & 0x8000) != 0;
+          if ((foreground != previous_foreground && foreground != hwnd) ||
+              (GetAsyncKeyState(VK_ESCAPE) & 0x8000) ||
+              (pressed && GetCursorPos(&cursor) && LevelIndexAt(cursor) < 0)) {
+            CloseAll();
+          }
+        } else {
+          OnTimer(static_cast<UINT_PTR>(wparam));
+        }
         return 0;
       case WM_LBUTTONUP: {
         KillPendingTimers();
@@ -787,10 +808,13 @@ PopupMenu::~PopupMenu() {
   }
 }
 
-int PopupMenu::Show(HWND owner, POINT screen_point, std::vector<MenuItem> items, bool dark) {
+int PopupMenu::Show(HWND owner, POINT screen_point, std::vector<MenuItem> items, bool dark,
+                    bool desktop_context) {
   if (!impl_ || items.empty()) return 0;
   impl_->owner = owner;
   impl_->dark = dark;
+  impl_->desktop_context = desktop_context;
+  impl_->previous_foreground = GetForegroundWindow();
   impl_->tokens = &LoadTokensOnce(TokensPath(), nullptr);
   impl_->palette = dark ? impl_->tokens->dark : impl_->tokens->light;
   impl_->font_size = impl_->tokens->typography.body.size;
@@ -823,11 +847,17 @@ int PopupMenu::Show(HWND owner, POINT screen_point, std::vector<MenuItem> items,
   }
   const HWND root_hwnd = root->hwnd;
   SetForegroundWindow(root_hwnd);
-  SetFocus(root_hwnd);
-  SetCapture(root_hwnd);
+  if (!desktop_context || GetForegroundWindow() == root_hwnd) {
+    SetFocus(root_hwnd);
+    SetCapture(root_hwnd);
+  }
+  if (desktop_context) SetTimer(root_hwnd, kDesktopDismissTimer, 30, nullptr);
   if (owner) PostMessageW(owner, WM_NULL, 0, 0);
   MSG message{};
-  while (!impl_->closed && GetMessageW(&message, nullptr, 0, 0) > 0) {
+  while (!impl_->closed) {
+    const BOOL received = GetMessageW(&message, nullptr, 0, 0);
+    if (received == 0) PostQuitMessage(static_cast<int>(message.wParam));
+    if (received <= 0) break;
     TranslateMessage(&message);
     DispatchMessageW(&message);
   }

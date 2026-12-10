@@ -1,4 +1,7 @@
 #include "widget/widget_ui.h"
+#include "ui/tokens.h"
+
+#include "app/widget_metrics.h"
 
 #include <algorithm>
 #include <cmath>
@@ -205,7 +208,7 @@ bool IsHostAction(const std::string& action) {
   static const char* kPrefixes[] = {
       "open:", "copy:", "media.", "control.", "clipboard.", "color.", "folder.",
       "search.open:", "search.open", "launch:", "translate.", "ai.", "glass.",
-      "slideshow.", "links.", "toggle.", "brightness.",
+      "slideshow.", "links.", "toggle.", "brightness.", "conv.edit.",
   };
   for (const char* prefix : kPrefixes) {
     if (action.rfind(prefix, 0) == 0) return true;
@@ -261,6 +264,43 @@ scene::Color Mix(const scene::Color& a, const scene::Color& b, double t) {
   result.b = static_cast<float>(a.b + (b.b - a.b) * clamped);
   result.a = static_cast<float>(a.a + (b.a - a.a) * clamped);
   return result;
+}
+
+const ui::WidgetCardTokens& CardTokens(const UiContext& context) {
+  static constexpr ui::WidgetCardTokens defaults;
+  return context.card_tokens ? *context.card_tokens : defaults;
+}
+
+double CardInset(const UiContext& context) {
+  const auto& style = CardTokens(context);
+  const double side = std::min(context.width, context.height);
+  return std::clamp(side * 0.10, static_cast<double>(style.compact_inset),
+                    static_cast<double>(style.inset));
+}
+
+void AddCardText(BuildResult* result, const UiContext& context, double x, double y,
+                 double width, double height, const std::string& text, double size,
+                 int weight, scene::Color color, const char* align) {
+  if (width <= 0.0 || height <= 0.0 || text.empty()) return;
+  const double maximum = std::max(8.0, std::min(size, height * 0.92));
+  const double font = app::widget_layout::FitFontSizeDip(text, width, maximum, 8.0);
+  const auto line = app::widget_layout::TruncateTextToWidth(text, width, font);
+  AddText(&result->scene, x, y, width, height, line, font, weight, color, align, false,
+          context.widget->font_family);
+}
+
+void AddSvgIcon(scene::Scene* scene_value, double x, double y, double width, double height,
+                std::string_view icon, scene::Color color) {
+  if (width <= 0 || height <= 0 || icon.empty()) return;
+  scene::Command command;
+  command.op = scene::Op::kSvgIcon;
+  command.x = x;
+  command.y = y;
+  command.width = width;
+  command.height = height;
+  command.image = icon;
+  command.color = color;
+  scene_value->commands.push_back(std::move(command));
 }
 
 void AddText(scene::Scene* scene_value, double x, double y, double width, double height,
@@ -330,8 +370,9 @@ void AddLine(scene::Scene* scene_value, double x1, double y1, double x2, double 
   command.op = scene::Op::kLine;
   command.x = x1;
   command.y = y1;
-  command.width = x2 - x1;
-  command.height = y2 - y1;
+  // 场景协议与渲染器共同使用 center_x/center_y 表示线段终点。
+  command.center_x = x2;
+  command.center_y = y2;
   command.line_width = std::max(0.5, width);
   command.color = color;
   scene_value->commands.push_back(std::move(command));
@@ -356,7 +397,7 @@ void AddPanel(const UiContext& context, BuildResult* result) {
   if (!widget.panel) return;
   double radius = widget.panel_radius >= 0 ? widget.panel_radius
                                            : (context.theme ? context.theme->corner_radius : 10.0);
-  scene::Color color;
+  scene::Color color{0.0f, 0.0f, 0.0f, 0.0f};
   if (!widget.background_color.empty()) {
     config::Color parsed;
     if (config::ParseColorHex(widget.background_color, &parsed)) {
@@ -393,7 +434,7 @@ void AddGlyph(const UiContext& context, BuildResult* result, const std::string& 
   AddCircle(&result->scene, cx, cy, radius, Mix(ThemeAccent(context), RGBA(0x00000000), 0.72));
   AddText(&result->scene, cx - radius, cy - radius * 0.62, radius * 2, radius * 1.2, glyph,
           radius * 0.72, 600, ThemeText(context), "center");
-  AddHit(result, 0, 0, context.width, context.height, "ai.open", label);
+  AddHit(result, 0, 0, context.width, context.height, "ai.click", label);
 }
 
 }  // namespace dw::widget

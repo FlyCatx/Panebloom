@@ -31,7 +31,7 @@ std::vector<WidgetDefinition> BuildDefinitions() {
 
   // 旧版基础组件：保留兼容读取；支持的尺寸覆盖常用档位。
   add(WidgetType::kClock, "clock", i18n::S::kTypeClock, Category::kTime,
-      {{1, 1}, {2, 1}, {2, 2}, {4, 2}}, {2, 2});
+      {{1, 1}, {1, 2}, {2, 1}, {2, 2}, {4, 2}}, {2, 2});
   add(WidgetType::kAnalogClock, "analog-clock", i18n::S::kTypeAnalogClock, Category::kTime,
       {{1, 1}, {2, 2}, {4, 4}}, {2, 2});
   add(WidgetType::kDate, "date", i18n::S::kTypeDate, Category::kTime,
@@ -110,7 +110,7 @@ std::vector<WidgetDefinition> BuildDefinitions() {
   add(WidgetType::kGroup, "group", i18n::S::kTypeGroup, Category::kContainers,
       {{4, 2}, {4, 4}}, {4, 2});
   add(WidgetType::kGlass, "glass", i18n::S::kTypeGlass, Category::kVisual,
-      {{2, 2}}, {2, 2});
+      {{1, 1}, {1, 2}, {2, 1}, {2, 2}}, {2, 2});
 
   add(WidgetType::kRect, "rect", i18n::S::kTypeRect, Category::kLegacy,
       {{1, 1}, {2, 1}, {2, 2}, {4, 2}, {4, 4}}, {2, 2}, true);
