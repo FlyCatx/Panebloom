@@ -44,6 +44,15 @@ bool ReadBool(const cJSON* object, const char* key, bool* value) {
   return true;
 }
 
+bool ReadNumberInRange(const cJSON* object, const char* key, double minimum, double maximum,
+                       double* value) {
+  const cJSON* item = Opt(object, key);
+  if (!item || !cJSON_IsNumber(item) || !std::isfinite(item->valuedouble)) return false;
+  if (item->valuedouble < minimum || item->valuedouble > maximum) return false;
+  *value = item->valuedouble;
+  return true;
+}
+
 bool ReadRevision(const cJSON* object, uint64_t* value) {
   const cJSON* item = Opt(object, "revision");
   if (!item || !cJSON_IsNumber(item) || !std::isfinite(item->valuedouble) ||
@@ -76,7 +85,29 @@ std::string Serialize(const UserSettings& settings) {
   out += settings.welcome_note_created ? "true" : "false";
   out += ",\n  \"default_layout_seeded\": ";
   out += settings.default_layout_seeded ? "true" : "false";
-  out += "\n}\n";
+  out += ",\n  \"glass\": {\n    \"mode\": \"";
+  out += JsonEscape(settings.glass.mode);
+  out += "\",\n    \"blur\": ";
+  out += std::to_string(settings.glass.blur);
+  out += ",\n    \"background_opacity\": ";
+  out += std::to_string(settings.glass.background_opacity);
+  out += ",\n    \"tint\": ";
+  out += std::to_string(settings.glass.tint);
+  out += ",\n    \"refraction\": ";
+  out += std::to_string(settings.glass.refraction);
+  out += ",\n    \"ior\": ";
+  out += std::to_string(settings.glass.ior);
+  out += ",\n    \"dispersion\": ";
+  out += std::to_string(settings.glass.dispersion);
+  out += ",\n    \"fresnel\": ";
+  out += std::to_string(settings.glass.fresnel);
+  out += ",\n    \"glare\": ";
+  out += std::to_string(settings.glass.glare);
+  out += ",\n    \"light_angle\": ";
+  out += std::to_string(settings.glass.light_angle);
+  out += ",\n    \"exposure\": ";
+  out += std::to_string(settings.glass.exposure);
+  out += "\n  }\n}\n";
   return out;
 }
 
@@ -172,6 +203,35 @@ bool UserSettings::Load(const std::filesystem::path& data_dir, std::string* erro
       load_warning = "settings.json has an unknown ui_material; using system";
       ui_material = "system";
     }
+  }
+  const cJSON* glass_json = Opt(root, "glass");
+  if (cJSON_IsObject(glass_json)) {
+    if (ReadString(glass_json, "mode", &text)) {
+      if (text == "glass" || text == "plain") {
+        this->glass.mode = text;
+      } else {
+        load_warning = "settings.json has an unknown glass.mode; using glass";
+        this->glass.mode = "glass";
+      }
+    }
+    const auto read_glass = [&](const char* key, double minimum, double maximum,
+                                double* target) {
+      const cJSON* item = Opt(glass_json, key);
+      if (!item) return;
+      if (!ReadNumberInRange(glass_json, key, minimum, maximum, target)) {
+        load_warning = std::string("settings.json has an invalid glass.") + key;
+      }
+    };
+    read_glass("blur", 0.0, 48.0, &this->glass.blur);
+    read_glass("background_opacity", 0.0, 1.0, &this->glass.background_opacity);
+    read_glass("tint", 0.0, 0.9, &this->glass.tint);
+    read_glass("refraction", 0.0, 48.0, &this->glass.refraction);
+    read_glass("ior", 1.0, 2.0, &this->glass.ior);
+    read_glass("dispersion", 0.0, 8.0, &this->glass.dispersion);
+    read_glass("fresnel", 0.0, 1.0, &this->glass.fresnel);
+    read_glass("glare", 0.0, 1.0, &this->glass.glare);
+    read_glass("light_angle", 0.0, 360.0, &this->glass.light_angle);
+    read_glass("exposure", -1.0, 1.0, &this->glass.exposure);
   }
   return true;
 }

@@ -236,6 +236,59 @@ std::string WidgetWindow::SceneActionAt(double x, double y) const {
   return {};
 }
 
+int WidgetWindow::AccessibleChildCount() const {
+  return static_cast<int>(scene_hits_.size());
+}
+
+bool WidgetWindow::AccessibleChild(int index, ui::AccessibleNode* node) const {
+  if (!node || index < 0 || index >= AccessibleChildCount()) return false;
+  const auto& hit = scene_hits_[static_cast<size_t>(index)];
+  node->action_id = node->child_id = index + 1;
+  node->name = Utf8ToUtf16(hit.label);
+  node->role = hit.checked.has_value() ? L"checkbox" : L"button";
+  node->checked = hit.checked.value_or(false);
+  node->rect = {static_cast<float>(hit.x), static_cast<float>(hit.y),
+                static_cast<float>(hit.x + hit.width), static_cast<float>(hit.y + hit.height)};
+  node->focused = GetFocus() == hwnd_ && focused_action_ == hit.action;
+  node->disabled = edit_mode_;
+  return true;
+}
+
+bool WidgetWindow::AccessibleHitTest(float x, float y, int* action_id) const {
+  for (int index = AccessibleChildCount() - 1; index >= 0; --index) {
+    const auto& hit = scene_hits_[static_cast<size_t>(index)];
+    if (x >= hit.x && x < hit.x + hit.width && y >= hit.y && y < hit.y + hit.height) {
+      *action_id = index + 1;
+      return true;
+    }
+  }
+  return false;
+}
+
+void WidgetWindow::AccessibleInvoke(int action_id) {
+  if (edit_mode_ || !callbacks_.on_action || action_id < 1 ||
+      action_id > AccessibleChildCount()) return;
+  const std::string action = scene_hits_[static_cast<size_t>(action_id - 1)].action;
+  callbacks_.on_action(this, action);
+}
+
+void WidgetWindow::AccessibleFocus(int action_id) {
+  if (action_id < 1 || action_id > AccessibleChildCount()) return;
+  focused_action_ = scene_hits_[static_cast<size_t>(action_id - 1)].action;
+  SetFocus(hwnd_);
+  NotifyWinEvent(EVENT_OBJECT_FOCUS, hwnd_, OBJID_CLIENT, action_id);
+  RequestRender(0);
+}
+
+std::wstring WidgetWindow::AccessibleWindowName() const {
+  return Utf8ToUtf16(app::DefaultWidgetName(widget_));
+}
+
+void WidgetWindow::FocusControls() {
+  if (!scene_hits_.empty()) AccessibleFocus(1);
+}
+
+
 void WidgetWindow::ApplyWidget(const config::Widget& widget, const config::Theme& theme) {
   if (!hwnd_) return;
   const bool material_changed = widget_.type != widget.type ||
@@ -311,8 +364,9 @@ void WidgetWindow::RenderNow() {
   try {
     scene::Scene built;
     std::vector<widget::HitRegion> hits;
+    int64_t next_update_ms = 0;
     if (scene_provider_) {
-      built = scene_provider_(&hits);
+      built = scene_provider_(&hits, &next_update_ms);
     } else {
       app::SceneContext context;
       context.widget = &widget_;
@@ -321,7 +375,24 @@ void WidgetWindow::RenderNow() {
       context.plugin_scene = plugin_scene_.get();
       context.plugin_status = plugin_status_;
       context.now_unix_ms = NowUnixMs();
-      built = app::BuildWidgetScene(context);
+      built = app::BuildWidgetScene(context, &hits, &next_update_ms);
+    }
+    if (!edit_mode_ && GetFocus() == hwnd_ && !focused_action_.empty()) {
+      const auto focused = std::find_if(hits.begin(), hits.end(), [this](const auto& hit) {
+        return hit.action == focused_action_;
+      });
+      if (focused != hits.end()) {
+        const scene::Color color = light_mode_ ? widget::RGBA(0x073B74FF)
+                                               : widget::RGBA(0xD2E8FFFF);
+        const double x = focused->x + 1;
+        const double y = focused->y + 1;
+        const double right = focused->x + focused->width - 1;
+        const double bottom = focused->y + focused->height - 1;
+        widget::AddLine(&built, x, y, right, y, 2, color);
+        widget::AddLine(&built, x, bottom, right, bottom, 2, color);
+        widget::AddLine(&built, x, y, x, bottom, 2, color);
+        widget::AddLine(&built, right, y, right, bottom, 2, color);
+      }
     }
     if (edit_mode_) {
       const scene::Color accent{theme_.accent.r, theme_.accent.g, theme_.accent.b, 1.0f};
@@ -376,14 +447,16 @@ void WidgetWindow::RenderNow() {
                                        params, &material_error);
     }
     const bool glass_drawn = glass != nullptr;
-    const bool used_csharp = glass_drawn;
     if (widget_.panel) {
       ok = surface_->DrawWithMaskedBackground(
           [&](ID2D1RenderTarget* target, std::string* draw_error) {
             if (!has_background) return true;
             if (glass) {
+              // 原生玻璃输出形状 Alpha；背景透明度作为最终混合不透明度。
+              const float glass_opacity =
+                  std::clamp(glass_params_.background_opacity, 0.0f, 1.0f);
               target->DrawBitmap(glass.Get(), D2D1::RectF(0, 0, static_cast<float>(width_dip),
-                                  static_cast<float>(height_dip)), 1.0f,
+                                  static_cast<float>(height_dip)), glass_opacity,
                                   D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
             } else {
               wallpaper_->Draw(target, screen_rect, static_cast<float>(dpi_), draw_error);
@@ -404,7 +477,9 @@ void WidgetWindow::RenderNow() {
         glass_logged_ = true;
         LogInfo("glass.material",
                 {{"widget", widget_.id},
-                 {"csharp", used_csharp ? "true" : "false"},
+                 {"backend", wallpaper_ ? wallpaper_->glass_backend() : "none"},
+                 {"source", wallpaper_ ? (wallpaper_->live_active() ? "live" : "static")
+                                       : "none"},
                  {"ok", glass_material_ok_ ? "true" : "false"},
                  {"error", glass_material_error_}});
       }
@@ -444,7 +519,7 @@ void WidgetWindow::RenderNow() {
       render_failures_ = 0;
       const int64_t delay = scene_refresh_ms_ > 0
                                 ? scene_refresh_ms_
-                                : app::NextWidgetDeadlineMs(widget_, NowUnixMs());
+                                : next_update_ms;
       if (delay > 0) ScheduleTimer(delay);
     }
   } catch (...) {
@@ -472,45 +547,84 @@ void WidgetWindow::SetEditMode(bool edit_mode) {
 }
 
 // 功能：在应用组件参数时解析一次材质设置；绘制只读取已验证的数值。
-gfx::WallpaperBackdrop::GlassParams WidgetWindow::GlassSettings(const config::Widget& widget) {
+// 说明：非玻璃组件使用全局默认值；玻璃预览组件保留自己的 mode 开关，并在缺失
+// 字段时回退到全局值。两者不会互相覆盖。
+gfx::WallpaperBackdrop::GlassParams WidgetWindow::GlassSettings(
+    const config::Widget& widget, const config::GlassPreferences* global) {
+  const config::GlassPreferences defaults;
+  const config::GlassPreferences& base = global ? *global : defaults;
   gfx::WallpaperBackdrop::GlassParams params;
-  if (widget.type != config::WidgetType::kGlass) {
-    params.blur = 18.0f;
-    params.refraction = 15.0f;
-    params.dispersion = 1.15f;
-    return params;
+  params.blur = static_cast<float>(base.blur);
+  params.refraction = static_cast<float>(base.refraction);
+  params.dispersion = static_cast<float>(base.dispersion);
+  params.tint = static_cast<float>(base.tint);
+  params.highlight = static_cast<float>(base.glare);
+  params.glare = static_cast<float>(base.glare);
+  params.ior = static_cast<float>(base.ior);
+  params.fresnel = static_cast<float>(base.fresnel);
+  params.light_angle = static_cast<float>(base.light_angle);
+  params.exposure = static_cast<float>(base.exposure);
+  params.background_opacity = static_cast<float>(base.background_opacity);
+  params.plain = base.mode == "plain";
+
+  if (widget.background_opacity >= 0) {
+    params.background_opacity = static_cast<float>(widget.background_opacity);
   }
-  const widget::Settings settings(widget);
-  params.blur = static_cast<float>(settings.GetNumber("blur", 18, 0, 48));
-  params.tint = static_cast<float>(settings.GetNumber("tint", 0.18, 0, 0.9));
-  if (settings.GetString("mode", "glass", 12) == "plain") {
+
+  if (widget.type == config::WidgetType::kGlass) {
+    const widget::Settings settings(widget);
+    // 液态玻璃预览组件的 mode 是独立开关；不读取全局 mode。
+    params.plain = settings.GetString("mode", "glass", 12) == "plain";
+    params.blur = static_cast<float>(settings.GetNumber("blur", base.blur, 0, 48));
+    params.tint = static_cast<float>(settings.GetNumber("tint", base.tint, 0, 0.9));
+    params.refraction =
+        static_cast<float>(settings.GetNumber("refraction", base.refraction, 0, 48));
+    params.dispersion =
+        static_cast<float>(settings.GetNumber("dispersion", base.dispersion, 0, 8));
+    params.highlight =
+        static_cast<float>(settings.GetNumber("highlight", base.glare, 0, 1));
+    params.glare = params.highlight;
+    params.ior = static_cast<float>(settings.GetNumber("ior", base.ior, 1.0, 2.0));
+    params.fresnel = static_cast<float>(settings.GetNumber("fresnel", base.fresnel, 0, 1));
+    params.exposure =
+        static_cast<float>(settings.GetNumber("exposure", base.exposure, -1, 1));
+    params.light_angle =
+        static_cast<float>(settings.GetNumber("light_angle", base.light_angle, 0, 360));
+    if (widget.background_opacity < 0) {
+      params.background_opacity = static_cast<float>(base.background_opacity);
+    }
+  }
+
+  if (params.plain) {
     params.refraction = 0;
     params.dispersion = 0;
     params.highlight = 0;
+    params.glare = 0;
+    params.fresnel = 0;
   } else {
     params.tint *= 0.65f;
-    params.refraction = static_cast<float>(settings.GetNumber("refraction", 10, 0, 40));
-    params.dispersion = static_cast<float>(settings.GetNumber("dispersion", 1.5, 0, 8));
-    params.highlight = static_cast<float>(settings.GetNumber("highlight", 0.55, 0, 1));
-    params.light_angle = static_cast<float>(settings.GetNumber("light_angle", 45, 0, 360));
   }
   return params;
 }
 
-void WidgetWindow::UpdateGlassSettings() {
-  glass_params_ = GlassSettings(widget_);
-  plain_glass_ = widget_.type == config::WidgetType::kGlass &&
-      widget::Settings(widget_).GetString("mode", "glass", 12) == "plain";
+void WidgetWindow::SetGlobalGlass(const config::GlassPreferences& preferences) {
+  global_glass_ = preferences;
+  UpdateGlassSettings();
+  RequestRender(0);
 }
 
-// 功能：从实际客户区生成与绘制相同的贝塞尔轮廓。窗口区域留出抗锯齿像素，
-// Windows 因而能把完全透明的角交给 Explorer 的图标线程。
+void WidgetWindow::UpdateGlassSettings() {
+  glass_params_ = GlassSettings(widget_, &global_glass_);
+  plain_glass_ = glass_params_.plain;
+}
+
+// 功能：从实际客户区生成与绘制相同的贝塞尔轮廓，供 WM_NCHITTEST 使用。
+// 圆角抗锯齿像素必须留在窗口内，因此不再用逐行 HRGN 做视觉裁切；窗口保持完整
+// 矩形，圆角外由 WM_NCHITTEST 返回 HTTRANSPARENT，让桌面图标/下层窗口接收输入。
 void WidgetWindow::UpdateWindowShape() {
   window_shape_.Reset();
-  if (!widget_.panel) {
-    SetWindowRgn(hwnd_, nullptr, TRUE);
-    return;
-  }
+  SetWindowRgn(hwnd_, nullptr, TRUE);
+  if (!widget_.panel) return;
   RECT client{};
   if (!GetClientRect(hwnd_, &client) || IsRectEmpty(&client)) return;
   const float scale = static_cast<float>(DpiScale());
@@ -518,32 +632,6 @@ void WidgetWindow::UpdateWindowShape() {
   if (FAILED(ui::CreateBezierRoundedRect(
           device_->d2d_factory(), D2D1::RectF(0, 0, client.right / scale, client.bottom / scale),
           radius, &window_shape_))) return;
-
-  const LONG corner_rows = std::min(static_cast<LONG>(std::ceil(radius * scale)), client.bottom / 2);
-  HRGN region = CreateRectRgn(0, corner_rows, client.right, client.bottom - corner_rows);
-  HRGN strip = CreateRectRgn(0, 0, 0, 0);
-  if (region && strip) {
-    LONG inset = std::min(corner_rows, (client.right - 1) / 2);
-    for (LONG row = 0; row < corner_rows; ++row) {
-      while (inset > 0) {
-        BOOL inside = FALSE;
-        window_shape_->FillContainsPoint(D2D1::Point2F(inset / scale, (row + 1) / scale),
-                                         nullptr, 0.05f, &inside);
-        if (!inside) break;
-        --inset;
-      }
-      // HRGN 只负责窗口范围，额外保留相邻像素供 D2D 保留覆盖率。
-      const LONG visual_inset = std::max<LONG>(0, inset - 1);
-      SetRectRgn(strip, visual_inset, row, client.right - visual_inset, row + 1);
-      CombineRgn(region, region, strip, RGN_OR);
-      const LONG bottom = client.bottom - row;
-      SetRectRgn(strip, visual_inset, bottom - 1, client.right - visual_inset, bottom);
-      CombineRgn(region, region, strip, RGN_OR);
-    }
-    if (SetWindowRgn(hwnd_, region, TRUE)) region = nullptr;
-  }
-  if (strip) DeleteObject(strip);
-  if (region) DeleteObject(region);
 }
 
 RECT WidgetWindow::DragRect(POINT cursor) const {
@@ -583,6 +671,7 @@ void WidgetWindow::ReleaseDrag(POINT cursor) {
   POINT point = cursor;
   ScreenToClient(hwnd_, &point);
   const bool was_dragging = dragging_;
+  const std::string pressed = pressed_action_;
   const bool moved = was_dragging && (dragging_started_ ||
       std::abs(cursor.x - drag_start_cursor_.x) >= GetSystemMetrics(SM_CXDRAG) ||
       std::abs(cursor.y - drag_start_cursor_.y) >= GetSystemMetrics(SM_CYDRAG));
@@ -592,10 +681,12 @@ void WidgetWindow::ReleaseDrag(POINT cursor) {
   if (moved && callbacks_.on_moved) {
     callbacks_.on_moved(this, final_rect);
   } else if (was_dragging && !moved && !edit_mode_ && callbacks_.on_hit_test &&
-             (app::UsesDirectWidgetControls(widget_.type) ||
+             (!scene_hits_.empty() || app::UsesDirectWidgetControls(widget_.type) ||
               (widget_.span_columns <= 2 && widget_.span_rows <= 2 &&
                widget_.type != config::WidgetType::kRect))) {
-    callbacks_.on_hit_test(this, point.x / DpiScale(), point.y / DpiScale());
+    if (pressed == SceneActionAt(point.x / DpiScale(), point.y / DpiScale())) {
+      callbacks_.on_hit_test(this, point.x / DpiScale(), point.y / DpiScale());
+    }
   }
 }
 
@@ -605,6 +696,7 @@ void WidgetWindow::EndDrag(bool restore) {
   drag_render_pending_ = false;
   drag_rendered_at_ = 0;
   dragging_ = false;
+  pressed_action_.clear();
   desktop_mouse_drag_ = false;
   drag_foreground_ = nullptr;
   touch_id_ = 0;
@@ -725,7 +817,7 @@ LRESULT WidgetWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPAR
                   {"x", std::to_string(hit_point.x)},
                   {"y", std::to_string(hit_point.y)}});
         const bool defer_click = widget_.draggable &&
-            (compact_card || app::UsesDirectWidgetControls(widget_.type));
+            (compact_card || !scene_hits_.empty());
         if (!defer_click && callbacks_.on_hit_test &&
             callbacks_.on_hit_test(this, hit_point.x / DpiScale(), hit_point.y / DpiScale())) {
           return 0;
@@ -734,6 +826,7 @@ LRESULT WidgetWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPAR
         SetFocus(hwnd);
       }
       if (widget_.draggable) {
+        pressed_action_ = SceneActionAt(hit_point.x / DpiScale(), hit_point.y / DpiScale());
         dragging_ = true;
         dragging_started_ = false;
         drag_start_cursor_ = hit_point;
@@ -835,6 +928,24 @@ LRESULT WidgetWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPAR
     }
     case WM_WINDOWPOSCHANGED:
       return DefWindowProcW(hwnd, message, wparam, lparam);
+    case WM_GETOBJECT: {
+      if (static_cast<LONG>(lparam) != OBJID_CLIENT) break;
+      Microsoft::WRL::ComPtr<IAccessible> accessible;
+      if (SUCCEEDED(ui::CreateAccessible(this, &accessible))) {
+        return LresultFromObject(IID_IAccessible, wparam, accessible.Get());
+      }
+      break;
+    }
+    case WM_SETFOCUS:
+    case WM_KILLFOCUS:
+      RequestRender(0);
+      return 0;
+    case WM_MOUSEWHEEL:
+      if (widget_.type == config::WidgetType::kStack && !edit_mode_ && callbacks_.on_action) {
+        callbacks_.on_action(this, GET_WHEEL_DELTA_WPARAM(wparam) > 0 ? "stack.prev" : "stack.next");
+        return 0;
+      }
+      break;
     case WM_KEYDOWN:
       if (dragging_ && wparam == VK_ESCAPE) {
         EndDrag(true);
@@ -856,10 +967,34 @@ LRESULT WidgetWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPAR
         }
         return 0;
       }
+      if (wparam == VK_TAB && !scene_hits_.empty()) {
+        const auto current = std::find_if(scene_hits_.begin(), scene_hits_.end(),
+            [this](const auto& hit) { return hit.action == focused_action_; });
+        const int count = AccessibleChildCount();
+        const bool backward = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        const int index = current == scene_hits_.end() ? (backward ? count - 1 : 0)
+            : (static_cast<int>(current - scene_hits_.begin()) + (backward ? -1 : 1) + count) % count;
+        AccessibleFocus(index + 1);
+      } else if (wparam == VK_RETURN || wparam == VK_SPACE) {
+        const auto current = std::find_if(scene_hits_.begin(), scene_hits_.end(),
+            [this](const auto& hit) { return hit.action == focused_action_; });
+        if (current != scene_hits_.end()) {
+          AccessibleInvoke(static_cast<int>(current - scene_hits_.begin()) + 1);
+        }
+      } else if (widget_.type == config::WidgetType::kStack && callbacks_.on_action) {
+        if (wparam == VK_LEFT) callbacks_.on_action(this, "stack.prev");
+        if (wparam == VK_RIGHT) callbacks_.on_action(this, "stack.next");
+      } else if (widget_.type == config::WidgetType::kGame2048 && callbacks_.on_action) {
+        if (wparam == VK_LEFT) callbacks_.on_action(this, "g2048.left");
+        if (wparam == VK_RIGHT) callbacks_.on_action(this, "g2048.right");
+        if (wparam == VK_UP) callbacks_.on_action(this, "g2048.up");
+        if (wparam == VK_DOWN) callbacks_.on_action(this, "g2048.down");
+      }
       return 0;
     default:
-      return DefWindowProcW(hwnd, message, wparam, lparam);
+      break;
   }
+  return DefWindowProcW(hwnd, message, wparam, lparam);
 }
 
 RECT WidgetWindow::window_rect() const {
@@ -900,7 +1035,7 @@ bool WidgetWindow::CaptureSceneBgra(std::vector<uint8_t>* pixels, UINT* width, U
   }
   scene::Scene built;
   if (scene_provider_) {
-    built = scene_provider_(nullptr);
+    built = scene_provider_(nullptr, nullptr);
   } else {
     app::SceneContext context;
     context.widget = &widget_;

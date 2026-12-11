@@ -597,7 +597,8 @@ bool EditorShell::CreatePreview(std::string* error) {
   if (!preview->Create(render_device_, widget, scene_theme_, rect, dpi, callbacks, error)) {
     return false;
   }
-  preview->SetSceneProvider([this](std::vector<widget::HitRegion>*) {
+  preview->SetSceneProvider([this](std::vector<widget::HitRegion>*, int64_t* refresh) {
+    if (refresh) *refresh = editor::NeedsClockRefresh(document_) ? 1000 : 0;
     scene::Scene scene;
     editor::BuildTemplateScene(document_, nullptr, NowUnixMs(), scene_theme_, &scene);
     return scene;

@@ -104,11 +104,14 @@ class App : public ManagementHost {
   config::UserSettings& Settings() override { return settings_; }
   bool ApplyWidget(const config::Widget& widget, std::string* error) override;
   scene::Scene BuildWidgetPreview(const config::Widget& draft) override;
+  scene::Scene BuildGlassPreview(const config::Widget& style, int width, int height) override;
   void UpdateWidgetPreviewSize(config::Widget* draft) const override;
   bool AddWidget(config::WidgetType type, std::string* error) override;
   // 0.2.0 网格布局入口：所有添加/移动/换尺寸都经过占位校验与配置事务。
   bool AddWidgetOnScreen(config::WidgetType type, const std::string& screen_id,
-                         std::string* error) override;
+                         const layout::Span& span, std::string* error) override;
+  LibraryPreview BuildLibraryPreview(config::WidgetType type, const std::string& screen_id,
+                                     const layout::Span& span) const override;
   bool SetWidgetPlacement(const std::string& id, const std::string& screen_id,
                           const std::string& region_id,
                           const layout::Placement& placement, std::string* error) override;
@@ -234,7 +237,7 @@ class App : public ManagementHost {
   bool SendAiChatFromWidget(const std::string& widget_id, const std::string& text,
                             std::string* error);
   bool HandleSystemAction(window::WidgetWindow* window, const std::string& action,
-                          std::string* error);
+                          std::string* error, const config::Widget* child = nullptr);
   // 功能：把音频/媒体/文件夹/剪贴板快照填入组件上下文；只在需要时查询服务。
   void RefreshSystemServices();
   bool PickFolder(HWND owner, std::string* selected);
@@ -247,9 +250,10 @@ class App : public ManagementHost {
   void ShowWidgetContextMenu(HWND owner, std::string widget_id, POINT point);
   void OpenManagerForWidget(const std::string& widget_id);
   // 功能：打开/关闭待办详情面板；面板由 PanelService 按 owner+key 单例管理。
-  void ToggleTodoPanel(const std::string& widget_id, const config::Widget* child = nullptr);
+  void ToggleTodoPanel(const std::string& widget_id, const config::Widget* child = nullptr,
+                       const std::string& date = {});
   // 功能：打开/关闭天气详情面板，面板读取同一 WeatherProvider 快照。
-  void ToggleWeatherPanel(const std::string& widget_id);
+  void ToggleWeatherPanel(const std::string& widget_id, const std::string& child_route = {});
   void RequestWeatherFor(const config::Widget& widget, bool force);
   void RepositionPanelsForWidget(const std::string& widget_id, const RECT& rect);
   void ToggleEditMode();
@@ -278,7 +282,6 @@ class App : public ManagementHost {
   bool LaunchShortcut(const std::string& widget_id, const std::string& item_id,
                       std::string* error);
   void ShowNotification(const std::wstring& title, const std::wstring& body);
-  int64_t PomodoroDurationMs(const config::Widget& widget, const std::string& phase) const;
   void RefreshCalendarViewsForNewDay();
   void OpenManagerWindow(int page);
   // 功能：在指定便签组件内部开始编辑；缺失内容走回收站/重新关联流程。
@@ -291,10 +294,14 @@ class App : public ManagementHost {
   bool RegisterEditHotkey(const std::string& text, std::string* error);
   void ApplyLocaleToUi();
   bool WidgetUsesLightTheme() const;
+  config::Theme WidgetSceneTheme() const;
+  bool widget_high_contrast_ = false;
   scene::Scene BuildSceneForWidget(const std::string& id,
-                                   std::vector<widget::HitRegion>* hits);
+                                   std::vector<widget::HitRegion>* hits = nullptr,
+                                   int64_t* next_update_ms = nullptr);
   scene::Scene BuildSceneForConfig(const config::Widget& widget,
-                                   std::vector<widget::HitRegion>* hits = nullptr);
+                                   std::vector<widget::HitRegion>* hits = nullptr,
+                                   int64_t* next_update_ms = nullptr);
   CalendarView& CalendarViewFor(const std::string& id);
   std::string NewWidgetId(config::WidgetType type) const;
   config::Widget MakeNewWidget(config::WidgetType type) const;

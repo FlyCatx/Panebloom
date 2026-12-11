@@ -46,10 +46,13 @@ std::vector<Field> Build(config::WidgetType type) {
       return {{"mode", i18n::S::kGlassMode, FieldType::kChoice, 0, 0, 16, kGlassModes, 2, "glass"},
               {"blur", i18n::S::kGlassBlur, FieldType::kNumber, 0, 48, 8, nullptr, 0, "18"},
               {"tint", i18n::S::kGlassTint, FieldType::kNumber, 0, 0.9, 8, nullptr, 0, "0.18"},
-              {"refraction", i18n::S::kGlassRefraction, FieldType::kNumber, 0, 40, 8, nullptr, 0, "10"},
-              {"dispersion", i18n::S::kGlassDispersion, FieldType::kNumber, 0, 8, 8, nullptr, 0, "1.5"},
-              {"highlight", i18n::S::kGlassHighlight, FieldType::kNumber, 0, 1, 8, nullptr, 0, "0.55"},
-              {"light_angle", i18n::S::kGlassDirection, FieldType::kNumber, 0, 360, 8, nullptr, 0, "45"}};
+              {"refraction", i18n::S::kGlassRefraction, FieldType::kNumber, 0, 48, 8, nullptr, 0, "20"},
+              {"ior", i18n::S::kGlassIor, FieldType::kNumber, 1.0, 2.0, 8, nullptr, 0, "1.7"},
+              {"dispersion", i18n::S::kGlassDispersion, FieldType::kNumber, 0, 8, 8, nullptr, 0, "1.0"},
+              {"fresnel", i18n::S::kGlassFresnel, FieldType::kNumber, 0, 1, 8, nullptr, 0, "0.5"},
+              {"highlight", i18n::S::kGlassHighlight, FieldType::kNumber, 0, 1, 8, nullptr, 0, "0.5"},
+              {"exposure", i18n::S::kGlassExposure, FieldType::kNumber, -1, 1, 8, nullptr, 0, "0"},
+              {"light_angle", i18n::S::kGlassDirection, FieldType::kNumber, 0, 360, 8, nullptr, 0, "30"}};
     case config::WidgetType::kFolder:
       return {{"path", i18n::S::kFieldPath, FieldType::kText, 0, 0, 1024, nullptr, 0}};
     case config::WidgetType::kSlideshow:

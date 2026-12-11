@@ -11,6 +11,22 @@
 
 namespace dw::config {
 
+// 全局液态玻璃默认值。它只作为未单独设置材质的组件默认值；液态玻璃预览组件
+// 自己的 mode 开关仍由组件 settings 决定，两者互不覆盖。
+struct GlassPreferences {
+  std::string mode = "glass";  // glass | plain
+  double blur = 18.0;
+  double background_opacity = 0.72;  // 0..1；界面以“透明度 = 1 - opacity”显示
+  double tint = 0.18;
+  double refraction = 20.0;
+  double ior = 1.7;
+  double dispersion = 1.0;
+  double fresnel = 0.5;
+  double glare = 0.5;
+  double light_angle = 30.0;
+  double exposure = 0.0;
+};
+
 // User preferences that are independent from widget layout and user content.
 // Stored in <data-dir>/settings.json with an atomic commit and revision.
 struct UserSettings {
@@ -23,6 +39,7 @@ struct UserSettings {
   // 界面主题与强调色只影响管理/编辑器窗口，不改变用户组件内容。
   std::string ui_theme = "system";  // system | dark | light
   std::string ui_accent;            // 空表示跟随 token/系统；否则 #RRGGBB
+  GlassPreferences glass;
   // 旧版字段只兼容读取，不再写回，也不影响渲染。
   std::string ui_material = "system";
   bool welcome_note_created = false;

@@ -306,16 +306,12 @@ TEST_CASE(DesktopWidgetStaysBehindForegroundWindow) {
            static_cast<LRESULT>(HTCLIENT));
   CHECK_EQ(SendMessageW(widget, WM_NCHITTEST, 0, MAKELPARAM(rect.left + 1, rect.top + 1)),
            static_cast<LRESULT>(HTTRANSPARENT));
+  // 视觉圆角由 D2D 覆盖率遮罩完成；窗口本身不再用二值 HRGN 裁掉抗锯齿像素。
   HRGN shape = CreateRectRgn(0, 0, 0, 0);
   CHECK(shape != nullptr);
   const int shape_type = GetWindowRgn(widget, shape);
-  const bool corner_has_input = PtInRegion(shape, 1, 1) != FALSE;
-  const bool center_has_input =
-      PtInRegion(shape, inside_x - rect.left, inside_y - rect.top) != FALSE;
   DeleteObject(shape);
-  CHECK_EQ(shape_type, COMPLEXREGION);
-  CHECK(!corner_has_input);
-  CHECK(center_has_input);
+  CHECK_EQ(shape_type, ERROR);
   std::this_thread::sleep_for(std::chrono::milliseconds(600));
 
   Click(outside_x, outside_y);

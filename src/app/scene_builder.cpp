@@ -235,9 +235,6 @@ std::string AlignNameForClock(config::TextAlign align) {
   return "center";
 }
 
-std::string TodayString() {
-  return calendar::FormatDate(calendar::TodayLocal());
-}
 
 std::string DueLabel(const Task& task, const std::string& today) {
   if (task.done) return T(S::kTodoDone);
@@ -283,7 +280,8 @@ NoteLayout MakeNoteLayout(const Frame& frame) {
   return layout;
 }
 
-void BuildNote(scene::Scene* output, const SceneContext& context, const Frame& frame) {
+void BuildNote(scene::Scene* output, const SceneContext& context, const Frame& frame,
+               std::vector<widget::HitRegion>* hits) {
   const config::Widget& widget = *context.widget;
   const Store& store = *context.content;
   const Note* note = store.FindNote(widget.note_id);
@@ -291,6 +289,27 @@ void BuildNote(scene::Scene* output, const SceneContext& context, const Frame& f
   const std::string title = note && !note->title.empty()
                                 ? note->title
                                 : DefaultWidgetName(widget);
+  if (frame.width < 110 || frame.height < 90) {
+    const auto primary = PrimaryText(widget, *context.theme);
+    const auto muted = MutedText(widget, *context.theme);
+    const double width = frame.width - frame.padding * 2;
+    AddText(output, frame.padding, frame.padding, width, 18, title, 12, 600,
+            "left", primary, frame.family, false);
+    AddText(output, frame.padding, frame.padding + 19, width,
+            frame.height - frame.padding * 2 - 19,
+            note && !note->body.empty() ? note->body : T(S::kPropNotePreviewEmpty),
+            10, 400, "left", muted, frame.family);
+    if (!widget.note_id.empty() && hits) {
+      hits->push_back({0, 0, frame.width, frame.height, "note.edit", title});
+    }
+    return;
+  }
+  if (!widget.note_id.empty() && hits) {
+    hits->push_back({layout.chip_x, layout.chip_y, layout.chip_w, layout.chip_h,
+                     "note.edit", T(S::kBtnEdit)});
+    hits->push_back({frame.padding, layout.body_top, frame.width - 2 * frame.padding,
+                     frame.height - layout.body_top - frame.padding, "note.edit", title});
+  }
   AddText(output, frame.padding, frame.padding,
           std::max(10.0, layout.chip_x - frame.padding - 8), layout.header_height, title,
           std::min(frame.base + 1, 18.0), 600, "left", PrimaryText(widget, *context.theme),
@@ -392,7 +411,7 @@ void BuildTodo(scene::Scene* output, const SceneContext& context, const Frame& f
     AddCardLine(output, frame, inset, rows_top, width, rows_bottom - rows_top,
                 T(list ? S::kTodoEmpty : S::kTodoNoLists), 12, 400, "left", muted);
   }
-  const std::string today = TodayString();
+  const std::string today = calendar::FormatDate(calendar::LocalDateFromUnixMs(context.now_unix_ms));
   size_t visible = 0;
   for (const Task* task : tasks) {
     const double y = rows_top + row_height * static_cast<double>(visible);
@@ -414,8 +433,10 @@ void BuildTodo(scene::Scene* output, const SceneContext& context, const Frame& f
     AddCardLine(output, frame, inset + box + 5, y,
                 width - box - 5 - due_width - sort_width, row_height, task->title,
                 std::min(frame.base, 14.0), 500, "left", task->done ? muted : primary);
-    AddCardHit(hits, inset, y, width - sort_width, row_height,
-               "todo.toggle:" + task->id, task->title);
+    if (hits && width > sort_width) {
+      hits->push_back({inset, y, width - sort_width, row_height,
+                       "todo.toggle:" + task->id, task->title, task->done});
+    }
     const double right = inset + width - sort_width;
     if (!due.empty()) {
       AddCardLine(output, frame, right - due_width, y, due_width - 4, row_height, due,
@@ -467,37 +488,44 @@ struct CalendarLayout {
   double today_x = 0;
   double today_w = 46;
   double nav_w = 24;
+  bool show_details = false;
   std::vector<const Task*> detail_tasks;
 };
 
 CalendarLayout MakeCalendarLayout(const SceneContext& context, const Frame& frame) {
   CalendarLayout layout;
   const Store& store = *context.content;
-  const Date today = calendar::TodayLocal();
+  const Date today = calendar::LocalDateFromUnixMs(context.now_unix_ms);
   const Date selected = context.calendar.selected.valid() ? context.calendar.selected : today;
+  layout.show_details = frame.height >= 190;
+  layout.header = layout.show_details ? 28 : 22;
+  layout.week_header = layout.show_details ? 20 : 14;
+  layout.nav_w = frame.width < 170 ? 16 : 24;
+  layout.today_w = frame.width < 170 ? 28 : 46;
   const double available = frame.height - frame.padding * 2 - layout.header -
-                           layout.week_header - layout.add_h - 18;
+      layout.week_header - (layout.show_details ? layout.add_h + 54 : 0);
   layout.cell_w = (frame.width - frame.padding * 2) / 7.0;
-  layout.cell_h = std::clamp(available / 6.0, 18.0, 34.0);
+  layout.cell_h = std::clamp(available / 6.0, 1.0, 32.0);
   layout.grid_top = frame.padding + layout.header + layout.week_header;
   layout.grid_left = frame.padding;
   layout.detail_top = layout.grid_top + layout.cell_h * 6.0 + 2;
   layout.add_x = frame.width - frame.padding - layout.add_w;
   layout.add_y = frame.height - frame.padding - layout.add_h;
   layout.prev_x = frame.padding;
-  layout.next_x = frame.padding + layout.nav_w + 2;
+  layout.next_x = layout.prev_x + layout.nav_w + 2;
   layout.today_x = frame.width - frame.padding - layout.today_w;
   const std::string date = calendar::FormatDate(selected);
   layout.detail_tasks = store.OpenTasksForDate(date);
   return layout;
 }
 
-void BuildCalendar(scene::Scene* output, const SceneContext& context, const Frame& frame) {
+void BuildCalendar(scene::Scene* output, const SceneContext& context, const Frame& frame,
+                   std::vector<widget::HitRegion>* hits) {
   const config::Widget& widget = *context.widget;
   const Store& store = *context.content;
   calendar::WeekStart week_start =
       context.settings ? context.settings->week_start : calendar::WeekStart::kMonday;
-  const Date today = calendar::TodayLocal();
+  const Date today = calendar::LocalDateFromUnixMs(context.now_unix_ms);
   Date selected = context.calendar.selected.valid() ? context.calendar.selected : today;
   const int year = context.calendar.year > 0 ? context.calendar.year : today.year;
   const int month = context.calendar.month >= 1 ? context.calendar.month : today.month;
@@ -506,19 +534,19 @@ void BuildCalendar(scene::Scene* output, const SceneContext& context, const Fram
       calendar::BuildMonthGrid(year, month, week_start, today, selected,
                                store.OpenCountsByDate());
 
-  // Header: previous / month title / next / today.
-  AddText(output, layout.prev_x, frame.padding, layout.nav_w, layout.header, "<", 16, 500,
+  AddText(output, layout.prev_x, frame.padding, layout.nav_w, layout.header, "<", 14, 500,
           "center", MutedText(widget, *context.theme), frame.family, false);
-  AddText(output, layout.next_x, frame.padding, layout.nav_w, layout.header, ">", 16, 500,
+  AddText(output, layout.next_x, frame.padding, layout.nav_w, layout.header, ">", 14, 500,
           "center", MutedText(widget, *context.theme), frame.family, false);
-  AddText(output, layout.next_x + layout.nav_w, frame.padding,
-          std::max(10.0, layout.today_x - (layout.next_x + layout.nav_w) - 4), layout.header,
-          i18n::MonthTitle(year, month), std::min(frame.base + 2, 17.0), 600, "center",
-          PrimaryText(widget, *context.theme), frame.family, false);
-  AddRoundRect(output, layout.today_x, frame.padding + 4, layout.today_w,
-               layout.header - 8, 6, ToScene(context.theme->accent, 0.16));
-  AddText(output, layout.today_x, frame.padding + 4, layout.today_w, layout.header - 8,
-          T(S::kCalToday), 10, 600, "center", Accent(*context.theme), frame.family, false);
+  const double title_x = layout.next_x + layout.nav_w + 2;
+  const auto title = frame.width < 170 ? Format("%d/%02d", year, month)
+                                      : i18n::MonthTitle(year, month);
+  AddCardLine(output, frame, title_x, frame.padding, layout.today_x - title_x - 2,
+              layout.header, title, 14, 600, "center", PrimaryText(widget, *context.theme));
+  AddCardButton(output, hits, context, frame, layout.today_x, frame.padding,
+                layout.today_w, layout.header, S::kCalToday, "cal.today");
+  AddCardHit(hits, layout.prev_x, frame.padding, layout.nav_w, layout.header, "cal.prev", "<");
+  AddCardHit(hits, layout.next_x, frame.padding, layout.nav_w, layout.header, "cal.next", ">");
 
   // Weekday header.
   for (int i = 0; i < 7; ++i) {
@@ -546,19 +574,22 @@ void BuildCalendar(scene::Scene* output, const SceneContext& context, const Fram
       AddRoundRect(output, x + 2, y + 1, layout.cell_w - 4, layout.cell_h - 2, 5,
                    ToScene(context.theme->accent, 0.16));
     }
-    const double number_height = std::max(12.0, layout.cell_h - 8.0);
+    const double number_height = std::max(1.0, layout.cell_h - 1.0);
+    const double number_size = std::clamp(layout.cell_h * 0.8, 7.0, 14.0);
     AddText(output, x, y + 1, layout.cell_w, number_height,
-            std::to_string(cell.date.day), std::clamp(frame.base - 1, 10.0, 14.0),
+            std::to_string(cell.date.day), number_size,
             cell.is_selected || cell.is_today ? 700 : 400, "center",
             cell.is_selected ? scene::Color{0.06f, 0.08f, 0.11f, 1.0f} : number_color,
             frame.family, false);
-    if (cell.open_tasks > 0) {
-      AddText(output, x, y + layout.cell_h - 12, layout.cell_w - 4, 12,
-              std::to_string(cell.open_tasks), 9, 600, "right", Accent(*context.theme),
-              frame.family, false);
+    if (cell.open_tasks > 0 && layout.cell_h >= 8) {
+      AddRoundRect(output, x + layout.cell_w - 5, y + layout.cell_h - 4, 3, 3,
+                   1.5, Accent(*context.theme));
     }
+    const std::string date = calendar::FormatDate(cell.date);
+    AddCardHit(hits, x, y, layout.cell_w, layout.cell_h, "cal.select:" + date, date);
   }
 
+  if (!layout.show_details) return;
   // Selected-date summary and details.
   const std::string selected_date = calendar::FormatDate(selected);
   const int open_count = store.OpenCountForDate(selected_date);
@@ -577,18 +608,18 @@ void BuildCalendar(scene::Scene* output, const SceneContext& context, const Fram
     AddText(output, frame.padding + box + 5, y,
             std::max(10.0, layout.add_x - frame.padding - box - 10), detail_row, task->title,
             10, 400, "left", PrimaryText(widget, *context.theme), frame.family, false);
+    AddCardHit(hits, frame.padding, y, frame.width - 2 * frame.padding, detail_row,
+               "todo.toggle:" + task->id, task->title);
     y += detail_row;
   }
-  if (layout.detail_tasks.empty()) {
+  if (layout.detail_tasks.empty() && layout.detail_top + 36 <= layout.add_y) {
     AddText(output, frame.padding, layout.detail_top + 18,
             layout.add_x - frame.padding - 6, 18,
             store.lists().empty() ? T(S::kCalNoLists) : T(S::kCalNoTasks), 10, 400, "left",
             MutedText(widget, *context.theme), frame.family, false);
   }
-  AddRoundRect(output, layout.add_x, layout.add_y, layout.add_w, layout.add_h, 5,
-               ToScene(context.theme->accent, 0.18));
-  AddText(output, layout.add_x, layout.add_y, layout.add_w, layout.add_h,
-          T(S::kCalAddTask), 10, 600, "center", Accent(*context.theme), frame.family, false);
+  AddCardButton(output, hits, context, frame, layout.add_x, layout.add_y,
+                layout.add_w, layout.add_h, S::kCalAddTask, "cal.add");
 }
 
 // ---------------------------------------------------------------------------
@@ -626,8 +657,8 @@ CardActions MakeCardActions(const Frame& frame, bool allow_secondary) {
 
 void AddCompactActionCard(scene::Scene* output, const SceneContext& context, const Frame& frame,
                           const std::string& value, const std::string& detail, S primary,
-                          std::optional<S> secondary = std::nullopt) {
-  const auto layout = MakeCardActions(frame, secondary.has_value());
+                          std::vector<widget::HitRegion>* hits, const char* action) {
+  const auto layout = MakeCardActions(frame, false);
   const double width = frame.width - 2 * layout.inset;
   const double body = layout.top - layout.inset - 2;
   const double detail_height = detail.empty() ? 0 : std::clamp(body * 0.30, 10.0, 18.0);
@@ -639,17 +670,8 @@ void AddCompactActionCard(scene::Scene* output, const SceneContext& context, con
   AddText(output, layout.inset, layout.top - detail_height - 2, width, detail_height,
           detail, 9, 500, "center", MutedText(*context.widget, *context.theme),
           frame.family, false);
-  auto action = [&](int index, S name) {
-    const double x = layout.Left(index);
-    AddRoundRect(output, x, layout.top, layout.width, layout.height, 6,
-                 ToScene(context.theme->accent, 0.16));
-    const std::string title = T(name);
-    AddText(output, x + 1, layout.top, layout.width - 2, layout.height, title,
-            widget_layout::FitFontSizeDip(title, layout.width - 2, 11, 7), 600, "center",
-            Accent(*context.theme), frame.family, false);
-  };
-  action(0, primary);
-  if (layout.secondary && secondary) action(1, *secondary);
+  AddCardButton(output, hits, context, frame, layout.Left(0), layout.top,
+                layout.width, layout.height, primary, action);
 }
 
 // 功能：紧凑倒计时只保留最重要的单位，避免 "47d 22:…" 被裁掉。
@@ -704,13 +726,14 @@ std::string CountdownTitle(const config::Widget& widget) {
   return T(S::kTypeCountdown);
 }
 
-void BuildCountdown(scene::Scene* output, const SceneContext& context, const Frame& frame) {
+void BuildCountdown(scene::Scene* output, const SceneContext& context, const Frame& frame,
+                    std::vector<widget::HitRegion>* hits) {
   const config::Widget& widget = *context.widget;
   if (IsCompactActionCard(widget)) {
     const std::string value = widget.countdown_target_unix_ms > 0
         ? CompactDurationText(widget.countdown_target_unix_ms - context.now_unix_ms)
         : T(S::kCountdownIdle);
-    AddCompactActionCard(output, context, frame, value, {}, S::kCountdownReset);
+    AddCompactActionCard(output, context, frame, value, {}, S::kCountdownReset, hits, "countdown.reset");
     return;
   }
   const CountdownLayout layout = MakeCountdownLayout(frame);
@@ -801,14 +824,16 @@ int64_t PomodoroRemainingMs(const config::Widget& widget, int64_t now) {
   return PomodoroPhaseDurationMs(widget, widget.pomodoro_phase);
 }
 
-void BuildPomodoro(scene::Scene* output, const SceneContext& context, const Frame& frame) {
+void BuildPomodoro(scene::Scene* output, const SceneContext& context, const Frame& frame,
+                   std::vector<widget::HitRegion>* hits) {
   const config::Widget& widget = *context.widget;
   i18n::S phase_id = S::kPomodoroFocus;
   PomodoroPhaseName(widget.pomodoro_phase, &phase_id);
   const int64_t remaining = PomodoroRemainingMs(widget, context.now_unix_ms);
   if (IsCompactActionCard(widget)) {
     AddCompactActionCard(output, context, frame, CompactTimerText(remaining), T(phase_id),
-                         widget.pomodoro_running ? S::kPomodoroPause : S::kPomodoroStart);
+                         widget.pomodoro_running ? S::kPomodoroPause : S::kPomodoroStart,
+                         hits, "pomodoro.toggle");
     return;
   }
   const PomodoroLayout layout = MakePomodoroLayout(frame);
@@ -830,14 +855,11 @@ void BuildPomodoro(scene::Scene* output, const SceneContext& context, const Fram
           frame.family, false);
   const S labels[] = {widget.pomodoro_running ? S::kPomodoroPause : S::kPomodoroStart,
                       S::kPomodoroSkip, S::kPomodoroReset};
+  const char* actions[] = {"pomodoro.toggle", "pomodoro.skip", "pomodoro.reset"};
   for (int i = 0; i < 3; ++i) {
     const double left = frame.padding + i * (layout.button_width + layout.button_gap);
-    AddRoundRect(output, left, layout.button_top, layout.button_width, layout.button_height, 6,
-                 ToScene(context.theme->accent, i == 0 ? 0.22 : 0.10));
-    AddText(output, left, layout.button_top, layout.button_width, layout.button_height,
-            T(labels[i]), std::min(frame.base - 2, 11.0), 600, "center",
-            i == 0 ? Accent(*context.theme) : MutedText(widget, *context.theme), frame.family,
-            false);
+    AddCardButton(output, hits, context, frame, left, layout.button_top, layout.button_width,
+                  layout.button_height, labels[i], actions[i]);
   }
 }
 
@@ -870,8 +892,26 @@ std::string_view LaunchIcon(std::string_view icon) {
   return "launch";
 }
 
-void BuildQuickLaunch(scene::Scene* output, const SceneContext& context, const Frame& frame) {
+void BuildQuickLaunch(scene::Scene* output, const SceneContext& context, const Frame& frame,
+                      std::vector<widget::HitRegion>* hits) {
   const config::Widget& widget = *context.widget;
+  if (frame.width < 110 || frame.height < 96) {
+    const double width = frame.width - 2 * frame.padding;
+    if (widget.launches.empty()) {
+      AddCardLine(output, frame, frame.padding, frame.padding, width,
+                  frame.height - 2 * frame.padding, T(S::kLaunchEmpty),
+                  11, 500, "center", MutedText(widget, *context.theme));
+      return;
+    }
+    const auto& item = widget.launches.front();
+    const double icon = std::clamp(frame.height * 0.31, 12.0, 26.0);
+    widget::AddSvgIcon(output, (frame.width - icon) / 2, frame.padding, icon, icon,
+                       LaunchIcon(item.icon), Accent(*context.theme));
+    AddCardLine(output, frame, frame.padding, frame.padding + icon + 2, width, 18,
+                item.name, 11, 600, "center", PrimaryText(widget, *context.theme));
+    AddCardHit(hits, 0, 0, frame.width, frame.height, "launch:" + item.id, item.name);
+    return;
+  }
   const LaunchLayout layout = MakeLaunchLayout(frame, widget.launches.size());
   AddText(output, frame.padding, frame.padding, frame.width - frame.padding * 2, layout.header,
           T(S::kTypeQuickLaunch), std::min(frame.base + 1, 17.0), 600, "left",
@@ -893,6 +933,9 @@ void BuildQuickLaunch(scene::Scene* output, const SceneContext& context, const F
     const double left = frame.padding + column * (cell_width + layout.cell_gap);
     const double top =
         frame.padding + layout.header + 4 + row * (layout.cell_height + layout.cell_gap);
+    const auto& item = widget.launches[static_cast<size_t>(index)];
+    AddCardHit(hits, left, top, cell_width, layout.cell_height,
+               "launch:" + item.id, item.name);
     AddRoundRect(output, left, top, cell_width, layout.cell_height, 7,
                  ToScene(context.theme->accent, 0.10));
     const double icon_size = std::min(18.0, layout.cell_height - 12);
@@ -1143,7 +1186,7 @@ struct CompactCardContent {
 // 功能：旧版内容组件和已注册功能组件在 ≤2x2 跨度时使用图标卡片；图片、文本、
 // 液态玻璃预览和插件仍由原有场景路径绘制，避免把用户内容或材质预览换成图标。
 bool IsCompactCardType(const config::Widget& widget) {
-  if (UsesDirectWidgetControls(widget.type)) return false;
+  if (UsesDirectWidgetControls(widget.type) || widget::Handles(widget.type)) return false;
   if (widget.span_columns > 2 || widget.span_rows > 2) return false;
   switch (widget.type) {
     case config::WidgetType::kRect:
@@ -1530,15 +1573,20 @@ void BuildCompactCard(scene::Scene* output, const SceneContext& context, const F
 }
 
 scene::Scene BuildWidgetScene(const SceneContext& context,
-                              std::vector<widget::HitRegion>* hits) {
+                              std::vector<widget::HitRegion>* hits, int64_t* next_update_ms) {
   if (hits) hits->clear();
+  if (next_update_ms) {
+    *next_update_ms = context.widget ? NextWidgetDeadlineMs(*context.widget, context.now_unix_ms) : 0;
+  }
   scene::Scene output;
   output.clear = scene::Color{0, 0, 0, 0};
   if (!context.widget || !context.theme) return output;
   config::Theme backdrop_theme;
   SceneContext local = context;
   backdrop_theme = *context.theme;
-  if (context.widget_light_mode) {
+  if (context.high_contrast) {
+    local.wallpaper_backdrop = false;
+  } else if (context.widget_light_mode) {
     backdrop_theme.surface = config::Color{0.89f, 0.93f, 0.98f, 0.62f};
     backdrop_theme.text = config::Color{0.055f, 0.16f, 0.29f, 1.0f};
     backdrop_theme.accent = config::Color{0.02f, 0.28f, 0.55f, 1.0f};
@@ -1551,7 +1599,7 @@ scene::Scene BuildWidgetScene(const SceneContext& context,
   }
   local.theme = &backdrop_theme;
   const config::Widget& widget = *context.widget;
-  if (context.wallpaper_backdrop) {
+  if (local.wallpaper_backdrop) {
     if (widget.type == config::WidgetType::kGlass) {
       const bool gaussian = widget::Settings(widget).GetString("mode", "glass", 12) == "plain";
       backdrop_theme.surface.a = gaussian ? 0.40f : 0.30f;
@@ -1600,7 +1648,8 @@ scene::Scene BuildWidgetScene(const SceneContext& context,
     ui.height = widget.height;
     ui.columns = std::max(1, widget.span_columns);
     ui.rows = std::max(1, widget.span_rows);
-    ui.wallpaper_backdrop = context.wallpaper_backdrop;
+    ui.wallpaper_backdrop = local.wallpaper_backdrop;
+    ui.build_child = context.build_child;
     ui.widget_light_mode = context.widget_light_mode;
     ui.card_tokens = context.card_tokens;
     ui.ai_snapshot = context.ai_view;
@@ -1616,6 +1665,7 @@ scene::Scene BuildWidgetScene(const SceneContext& context,
     widget::BuildResult built = widget::Build(ui);
     built.scene.clear = scene::Color{0, 0, 0, 0};
     if (hits) *hits = std::move(built.hits);
+    if (next_update_ms) *next_update_ms = built.next_update_ms;
     return built.scene;
   }
   const Frame frame = MakeFrame(widget, theme);
@@ -1721,22 +1771,22 @@ scene::Scene BuildWidgetScene(const SceneContext& context,
       break;
     }
     case config::WidgetType::kNote:
-      BuildNote(&output, local, frame);
+      if (local.content) BuildNote(&output, local, frame, hits);
       break;
     case config::WidgetType::kTodo:
       BuildTodo(&output, local, frame, hits);
       break;
     case config::WidgetType::kCalendar:
-      BuildCalendar(&output, local, frame);
+      if (local.content) BuildCalendar(&output, local, frame, hits);
       break;
     case config::WidgetType::kCountdown:
-      BuildCountdown(&output, local, frame);
+      BuildCountdown(&output, local, frame, hits);
       break;
     case config::WidgetType::kPomodoro:
-      BuildPomodoro(&output, local, frame);
+      BuildPomodoro(&output, local, frame, hits);
       break;
     case config::WidgetType::kQuickLaunch:
-      BuildQuickLaunch(&output, local, frame);
+      BuildQuickLaunch(&output, local, frame, hits);
       break;
     case config::WidgetType::kWeather:
       BuildWeather(&output, local, frame, hits);
@@ -1801,7 +1851,9 @@ int64_t NextWidgetDeadlineMs(const config::Widget& widget, int64_t now_unix_ms) 
 bool UsesDirectWidgetControls(config::WidgetType type) {
   return type == config::WidgetType::kCountdown || type == config::WidgetType::kPomodoro ||
          type == config::WidgetType::kWeather || type == config::WidgetType::kMedia ||
-         type == config::WidgetType::kTodo || type == config::WidgetType::kGroup;
+         type == config::WidgetType::kTodo || type == config::WidgetType::kCalendar ||
+         type == config::WidgetType::kGroup || type == config::WidgetType::kStack ||
+         type == config::WidgetType::kNote || type == config::WidgetType::kQuickLaunch;
 }
 
 bool HitTestWidget(const config::Widget& widget, const config::Theme& theme,
@@ -1809,7 +1861,6 @@ bool HitTestWidget(const config::Widget& widget, const config::Theme& theme,
                    const CalendarView& view, double x, double y, std::string* action) {
   if (!action) return false;
   action->clear();
-  const Frame frame = MakeFrame(widget, theme);
   SceneContext context;
   context.widget = &widget;
   context.theme = &theme;
@@ -1819,129 +1870,25 @@ bool HitTestWidget(const config::Widget& widget, const config::Theme& theme,
   context.calendar = view;
 
   switch (widget.type) {
-    case config::WidgetType::kNote: {
-      const NoteLayout layout = MakeNoteLayout(frame);
-      const bool chip = x >= layout.chip_x && x <= layout.chip_x + layout.chip_w &&
-                        y >= layout.chip_y && y <= layout.chip_y + layout.chip_h;
-      if (chip) {
-        *action = "note.edit";
-        return true;
-      }
-      if (y >= frame.padding + layout.header_height && y <= frame.height - frame.padding) {
-        *action = "note.edit";
-        return true;
-      }
-      return false;
-    }
+    case config::WidgetType::kNote:
+    case config::WidgetType::kQuickLaunch:
     case config::WidgetType::kTodo:
-    case config::WidgetType::kWeather: {
+    case config::WidgetType::kWeather:
+    case config::WidgetType::kCountdown:
+    case config::WidgetType::kCalendar:
+    case config::WidgetType::kPomodoro: {
       std::vector<widget::HitRegion> hits;
       BuildWidgetScene(context, &hits);
-      for (const auto& hit : hits) {
-        if (x >= hit.x && x < hit.x + hit.width && y >= hit.y && y < hit.y + hit.height) {
-          *action = hit.action;
+      for (auto it = hits.rbegin(); it != hits.rend(); ++it) {
+        if (x >= it->x && x < it->x + it->width && y >= it->y && y < it->y + it->height) {
+          *action = it->action;
           return true;
-        }
-      }
-      return false;
-    }
-    case config::WidgetType::kCountdown: {
-      if (!IsCompactActionCard(widget) || !MakeCardActions(frame, false).Hit(x, y, 0)) return false;
-      *action = "countdown.reset";
-      return true;
-    }
-    case config::WidgetType::kCalendar: {
-      const CalendarLayout layout = MakeCalendarLayout(context, frame);
-      if (x >= layout.prev_x && x <= layout.prev_x + layout.nav_w && y >= frame.padding &&
-          y <= frame.padding + layout.header) {
-        *action = "cal.prev";
-        return true;
-      }
-      if (x >= layout.next_x && x <= layout.next_x + layout.nav_w && y >= frame.padding &&
-          y <= frame.padding + layout.header) {
-        *action = "cal.next";
-        return true;
-      }
-      if (x >= layout.today_x && x <= layout.today_x + layout.today_w &&
-          y >= frame.padding && y <= frame.padding + layout.header) {
-        *action = "cal.today";
-        return true;
-      }
-      if (x >= layout.add_x && x <= layout.add_x + layout.add_w && y >= layout.add_y &&
-          y <= layout.add_y + layout.add_h) {
-        *action = "cal.add";
-        return true;
-      }
-      if (y >= layout.grid_top && y < layout.grid_top + layout.cell_h * 6 && x >= layout.grid_left &&
-          x < layout.grid_left + layout.cell_w * 7) {
-        const int column = static_cast<int>((x - layout.grid_left) / layout.cell_w);
-        const int row = static_cast<int>((y - layout.grid_top) / layout.cell_h);
-        const int index = row * 7 + column;
-        if (column >= 0 && column < 7 && row >= 0 && row < 6) {
-          const Date today = calendar::TodayLocal();
-          const int year = view.year > 0 ? view.year : today.year;
-          const int month = view.month >= 1 ? view.month : today.month;
-          const calendar::MonthGrid grid =
-              calendar::BuildMonthGrid(year, month, settings.week_start, today,
-                                       view.selected.valid() ? view.selected : today,
-                                       content.OpenCountsByDate());
-          *action = "cal.select:" + calendar::FormatDate(grid.cells[static_cast<size_t>(index)].date);
-          return true;
-        }
-      }
-      // Detail task rows.
-      double task_y = layout.detail_top + 18;
-      for (const Task* task : layout.detail_tasks) {
-        if (task_y + 18 > layout.add_y - 2) break;
-        if (y >= task_y && y < task_y + 18) {
-          *action = "todo.toggle:" + task->id;
-          return true;
-        }
-        task_y += 18;
-      }
-      return false;
-    }
-    case config::WidgetType::kPomodoro: {
-      if (IsCompactActionCard(widget)) {
-        if (!MakeCardActions(frame, false).Hit(x, y, 0)) return false;
-        *action = "pomodoro.toggle";
-        return true;
-      }
-      const PomodoroLayout layout = MakePomodoroLayout(frame);
-      if (y >= layout.button_top && y <= layout.button_top + layout.button_height) {
-        for (int i = 0; i < 3; ++i) {
-          const double left = frame.padding + i * (layout.button_width + layout.button_gap);
-          if (x >= left && x <= left + layout.button_width) {
-            *action = i == 0 ? "pomodoro.toggle"
-                             : (i == 1 ? "pomodoro.skip" : "pomodoro.reset");
-            return true;
-          }
         }
       }
       return false;
     }
     case config::WidgetType::kTemplate:
       return false;
-    case config::WidgetType::kQuickLaunch: {
-      const LaunchLayout layout = MakeLaunchLayout(frame, widget.launches.size());
-      if (widget.launches.empty()) return false;
-      const double available = frame.width - frame.padding * 2;
-      const double cell_width =
-          (available - layout.cell_gap * (layout.columns - 1)) / layout.columns;
-      for (int index = 0; index < layout.visible; ++index) {
-        const int column = index % layout.columns;
-        const int row = index / layout.columns;
-        const double left = frame.padding + column * (cell_width + layout.cell_gap);
-        const double top =
-            frame.padding + layout.header + 4 + row * (layout.cell_height + layout.cell_gap);
-        if (x >= left && x <= left + cell_width && y >= top &&
-            y <= top + layout.cell_height) {
-          *action = "launch:" + widget.launches[static_cast<size_t>(index)].id;
-          return true;
-        }
-      }
-      return false;
-    }
     default:
       return false;
   }

@@ -1,7 +1,7 @@
 /*
  * 功能：把自绘窗口的虚拟控件暴露为 MSAA IAccessible 对象。
  * 主要函数：CreateAccessible、AccessibleObject::get_accName、accHitTest、accDoDefaultAction。
- * 生命周期：对象引用计数由 COM 客户端持有；Host 和窗口必须长于对象。
+ * 生命周期：对象引用计数由 COM 客户端持有；宿主析构后返回 CO_E_OBJNOTCONNECTED。
  */
 #include "ui/accessibility.h"
 
@@ -43,7 +43,8 @@ bool ChildIndex(const VARIANT& child, int count, int* index) {
 
 class AccessibleObject final : public IAccessible {
  public:
-  AccessibleObject(AccessibleHost* host, HWND hwnd) : host_(host), hwnd_(hwnd) {}
+  AccessibleObject(AccessibleHost* host, HWND hwnd)
+      : host_(host), hwnd_(hwnd), lifetime_(host->AccessibleLifetime()) {}
 
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) override {
     if (!object) return E_POINTER;
@@ -84,6 +85,7 @@ class AccessibleObject final : public IAccessible {
     return S_FALSE;
   }
   HRESULT STDMETHODCALLTYPE get_accChildCount(long* count) override {
+    if (lifetime_.expired()) return CO_E_OBJNOTCONNECTED;
     if (!count) return E_POINTER;
     *count = std::max(0, host_->AccessibleChildCount());
     return S_OK;
@@ -94,6 +96,7 @@ class AccessibleObject final : public IAccessible {
     return S_FALSE;
   }
   HRESULT STDMETHODCALLTYPE get_accName(VARIANT child, BSTR* name) override {
+    if (lifetime_.expired()) return CO_E_OBJNOTCONNECTED;
     if (!name) return E_POINTER;
     *name = nullptr;
     int index = -1;
@@ -104,6 +107,7 @@ class AccessibleObject final : public IAccessible {
     return *name ? S_OK : E_OUTOFMEMORY;
   }
   HRESULT STDMETHODCALLTYPE get_accValue(VARIANT child, BSTR* value) override {
+    if (lifetime_.expired()) return CO_E_OBJNOTCONNECTED;
     if (!value) return E_POINTER;
     *value = nullptr;
     int index = -1;
@@ -116,6 +120,7 @@ class AccessibleObject final : public IAccessible {
     return *value ? S_OK : E_OUTOFMEMORY;
   }
   HRESULT STDMETHODCALLTYPE get_accDescription(VARIANT child, BSTR* description) override {
+    if (lifetime_.expired()) return CO_E_OBJNOTCONNECTED;
     if (!description) return E_POINTER;
     *description = nullptr;
     int index = -1;
@@ -128,6 +133,7 @@ class AccessibleObject final : public IAccessible {
     return *description ? S_OK : E_OUTOFMEMORY;
   }
   HRESULT STDMETHODCALLTYPE get_accRole(VARIANT child, VARIANT* role) override {
+    if (lifetime_.expired()) return CO_E_OBJNOTCONNECTED;
     if (!role) return E_POINTER;
     VariantInit(role);
     int index = -1;
@@ -137,6 +143,7 @@ class AccessibleObject final : public IAccessible {
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE get_accState(VARIANT child, VARIANT* state) override {
+    if (lifetime_.expired()) return CO_E_OBJNOTCONNECTED;
     if (!state) return E_POINTER;
     VariantInit(state);
     int index = -1;
@@ -150,6 +157,7 @@ class AccessibleObject final : public IAccessible {
       if (node.focused) flags |= STATE_SYSTEM_FOCUSED;
       if (node.disabled) flags |= STATE_SYSTEM_UNAVAILABLE;
       if (node.selected) flags |= STATE_SYSTEM_SELECTED;
+      if (node.checked) flags |= STATE_SYSTEM_CHECKED;
       if (node.rect.Width() <= 0.0f || node.rect.Height() <= 0.0f) flags |= STATE_SYSTEM_INVISIBLE;
     }
     state->vt = VT_I4;
@@ -172,6 +180,7 @@ class AccessibleObject final : public IAccessible {
     return S_FALSE;
   }
   HRESULT STDMETHODCALLTYPE get_accFocus(VARIANT* child) override {
+    if (lifetime_.expired()) return CO_E_OBJNOTCONNECTED;
     if (!child) return E_POINTER;
     VariantInit(child);
     const int count = host_->AccessibleChildCount();
@@ -188,6 +197,7 @@ class AccessibleObject final : public IAccessible {
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE get_accSelection(VARIANT* child) override {
+    if (lifetime_.expired()) return CO_E_OBJNOTCONNECTED;
     if (!child) return E_POINTER;
     VariantInit(child);
     const int count = host_->AccessibleChildCount();
@@ -203,6 +213,7 @@ class AccessibleObject final : public IAccessible {
     return S_FALSE;
   }
   HRESULT STDMETHODCALLTYPE get_accDefaultAction(VARIANT child, BSTR* action) override {
+    if (lifetime_.expired()) return CO_E_OBJNOTCONNECTED;
     if (!action) return E_POINTER;
     *action = nullptr;
     int index = -1;
@@ -215,6 +226,7 @@ class AccessibleObject final : public IAccessible {
     return *action ? S_OK : E_OUTOFMEMORY;
   }
   HRESULT STDMETHODCALLTYPE accSelect(long flags, VARIANT child) override {
+    if (lifetime_.expired()) return CO_E_OBJNOTCONNECTED;
     int index = -1;
     if (!ChildIndex(child, host_->AccessibleChildCount(), &index) || index < 0) {
       return E_INVALIDARG;
@@ -226,6 +238,7 @@ class AccessibleObject final : public IAccessible {
   }
   HRESULT STDMETHODCALLTYPE accLocation(long* left, long* top, long* width, long* height,
                                         VARIANT child) override {
+    if (lifetime_.expired()) return CO_E_OBJNOTCONNECTED;
     if (!left || !top || !width || !height) return E_POINTER;
     int index = -1;
     if (!ChildIndex(child, host_->AccessibleChildCount(), &index) || index < 0) {
@@ -252,6 +265,7 @@ class AccessibleObject final : public IAccessible {
   }
   HRESULT STDMETHODCALLTYPE accNavigate(long direction, VARIANT start,
                                         VARIANT* destination) override {
+    if (lifetime_.expired()) return CO_E_OBJNOTCONNECTED;
     if (!destination) return E_POINTER;
     VariantInit(destination);
     int index = -1;
@@ -268,6 +282,7 @@ class AccessibleObject final : public IAccessible {
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE accHitTest(long screen_x, long screen_y, VARIANT* child) override {
+    if (lifetime_.expired()) return CO_E_OBJNOTCONNECTED;
     if (!child) return E_POINTER;
     VariantInit(child);
     POINT point{screen_x, screen_y};
@@ -291,6 +306,7 @@ class AccessibleObject final : public IAccessible {
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE accDoDefaultAction(VARIANT child) override {
+    if (lifetime_.expired()) return CO_E_OBJNOTCONNECTED;
     int index = -1;
     if (!ChildIndex(child, host_->AccessibleChildCount(), &index) || index < 0) {
       return E_INVALIDARG;
@@ -310,6 +326,7 @@ class AccessibleObject final : public IAccessible {
 
   AccessibleHost* host_ = nullptr;
   HWND hwnd_ = nullptr;
+  std::weak_ptr<const int> lifetime_;
   std::atomic<ULONG> references_{1};
 };
 

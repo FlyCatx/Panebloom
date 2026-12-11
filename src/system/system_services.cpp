@@ -832,6 +832,7 @@ void MediaService::PollOnce() {
         const auto timeline = session.GetTimelineProperties();
         snapshot->position_ms =
             std::chrono::duration_cast<std::chrono::milliseconds>(timeline.Position()).count();
+        if (impl_->manager->GetCurrentSession() != session) return;
         snapshot->duration_ms =
             std::chrono::duration_cast<std::chrono::milliseconds>(timeline.EndTime() -
                                                                   timeline.StartTime())

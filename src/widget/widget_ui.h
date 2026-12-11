@@ -7,6 +7,7 @@
 // 线程：只在 UI 线程构建；逐帧绘制不调用本文件的构建入口。
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <memory>
 #include <string>
@@ -25,6 +26,8 @@ struct WidgetCardTokens;
 }
 
 namespace dw::widget {
+
+struct BuildResult;
 
 struct UiContext {
   const config::Widget* widget = nullptr;
@@ -52,6 +55,8 @@ struct UiContext {
   const void* image_cache = nullptr;
   // 容器嵌套深度；0 为桌面实例。容器内部禁止再次嵌套容器。
   int nesting = 0;
+  // 功能：容器按子组件类型读取宿主快照；独立渲染可省略。
+  std::function<BuildResult(const config::Widget&)> build_child;
   // 玻璃材质真实执行结果（来自窗口最后一次绘制），不由 mode 猜测。
   bool glass_material_ok = false;
   std::string glass_material_error;
@@ -64,6 +69,7 @@ struct HitRegion {
   double height = 0.0;
   std::string action;
   std::string label;
+  std::optional<bool> checked;
 };
 
 struct BuildResult {
@@ -102,6 +108,12 @@ bool ApplyStateAction(config::Widget* widget, const std::string& action, std::st
 
 // 功能：组件动作是否需要由宿主执行系统操作（打开路径/复制/媒体控制等）。
 bool IsHostAction(const std::string& action);
+
+// 功能：桌面和容器共用番茄钟状态转换；调用方持久化。
+int64_t PomodoroDurationMs(const config::Widget& widget, const std::string& phase);
+bool ChangePomodoro(config::Widget& widget, const std::string& action, int64_t now,
+                    std::string* error);
+bool AdvancePomodoro(config::Widget& widget, int64_t now);
 
 // 功能：显示名称（本地化），用于命中区域与无障碍标签。
 std::string Label(const config::Widget& widget);
@@ -163,6 +175,9 @@ bool ApplySystemAction(config::Widget* widget, const std::string& action, std::s
 bool ApplyToolAction(config::Widget* widget, const std::string& action, std::string* error);
 bool ApplyGameAction(config::Widget* widget, const std::string& action, std::string* error);
 // 功能：堆叠/组合容器的子项动作路由。子项设置保存在父组件 settings_json 中。
+// 功能：推进容器内计时状态，包括隐藏页；仅当配置变化时返回 true。
+bool AdvanceContainerTimers(config::Widget& widget, int64_t now);
+std::vector<config::Widget> VisibleContainerChildren(const config::Widget& widget, int64_t now);
 bool ApplyContainerAction(config::Widget* widget, const std::string& action,
                           std::string* error);
 // 功能：把 "stack.child:<index>:<action>" / "group.child:<index>:<id>:<action>"

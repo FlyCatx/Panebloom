@@ -157,7 +157,7 @@ BuildResult BuildAnalogClock(const UiContext& context) {
     }
   }
   const double hour = local.tm_hour % 12 + local.tm_min / 60.0;
-  const double minute = local.tm_min + local.tm_sec / 60.0;
+  const double minute = local.tm_min + (show_second ? local.tm_sec / 60.0 : 0);
   const double second = local.tm_sec;
   const auto hand = [&](double angle, double length, double width, const scene::Color& color) {
     AddLine(&result.scene, cx, cy, cx + std::cos(angle) * length, cy + std::sin(angle) * length,
@@ -174,7 +174,8 @@ BuildResult BuildAnalogClock(const UiContext& context) {
             ClockShort(local, false), 12 * std::max(1.0, scale * 1.2), 400,
             ThemeMuted(context), "center");
   }
-  result.next_update_ms = 250;
+  const int64_t period = show_second ? 1000 : 60000;
+  result.next_update_ms = period - context.now_ms % period;
   return result;
 }
 
@@ -315,6 +316,81 @@ BuildResult BuildTimeWidgets(const UiContext& context) {
     case config::WidgetType::kStopwatch: return BuildStopwatch(context);
     default: return BuildResult{};
   }
+}
+
+int64_t PomodoroDurationMs(const config::Widget& widget, const std::string& phase) {
+  const int minutes = phase == "short" ? widget.pomodoro_short_minutes
+                                       : (phase == "long" ? widget.pomodoro_long_minutes
+                                                          : widget.pomodoro_focus_minutes);
+  return std::max(1, minutes) * static_cast<int64_t>(60000);
+}
+
+// 功能：截止时间到达时只结束当前阶段，睡眠或隐藏后的调用也不会补算多轮。
+bool AdvancePomodoro(config::Widget& widget, int64_t now) {
+  if (widget.type != config::WidgetType::kPomodoro || !widget.pomodoro_running ||
+      widget.pomodoro_deadline_unix_ms <= 0 || now < widget.pomodoro_deadline_unix_ms) return false;
+  const std::string finished_phase = widget.pomodoro_phase;
+  if (finished_phase == "focus") {
+    widget.pomodoro_completed_rounds = std::min(1000000, widget.pomodoro_completed_rounds + 1);
+    const int interval = std::max(2, widget.pomodoro_rounds_before_long);
+    widget.pomodoro_phase =
+        (widget.pomodoro_completed_rounds % interval == 0) ? "long" : "short";
+  } else {
+    widget.pomodoro_phase = "focus";
+  }
+  const int64_t duration = PomodoroDurationMs(widget, widget.pomodoro_phase);
+  widget.pomodoro_remaining_ms = duration;
+  widget.pomodoro_running = widget.pomodoro_auto_start;
+  widget.pomodoro_deadline_unix_ms =
+      widget.pomodoro_running ? now + duration : 0;
+  widget.pomodoro_notified_phase = finished_phase + ":" +
+                                   std::to_string(widget.pomodoro_completed_rounds);
+  return true;
+}
+
+bool ChangePomodoro(config::Widget& widget, const std::string& action,
+                    int64_t now, std::string* error) {
+  if (action == "toggle") {
+    if (widget.pomodoro_running) {
+      const int64_t remaining = std::max<int64_t>(
+          0, widget.pomodoro_deadline_unix_ms - now);
+      widget.pomodoro_remaining_ms = remaining > 0 ? remaining
+                                                   : PomodoroDurationMs(widget, widget.pomodoro_phase);
+      widget.pomodoro_running = false;
+      widget.pomodoro_deadline_unix_ms = 0;
+    } else {
+      const int64_t remaining =
+          widget.pomodoro_remaining_ms > 0 ? widget.pomodoro_remaining_ms
+                                           : PomodoroDurationMs(widget, widget.pomodoro_phase);
+      widget.pomodoro_remaining_ms = remaining;
+      widget.pomodoro_deadline_unix_ms = now + remaining;
+      widget.pomodoro_running = true;
+    }
+  } else if (action == "skip") {
+    const int interval = std::max(2, widget.pomodoro_rounds_before_long);
+    if (widget.pomodoro_phase == "focus") {
+      widget.pomodoro_phase =
+          ((widget.pomodoro_completed_rounds + 1) % interval == 0) ? "long" : "short";
+    } else {
+      widget.pomodoro_phase = "focus";
+    }
+    const int64_t duration = PomodoroDurationMs(widget, widget.pomodoro_phase);
+    widget.pomodoro_remaining_ms = duration;
+    widget.pomodoro_running = widget.pomodoro_auto_start;
+    widget.pomodoro_deadline_unix_ms = widget.pomodoro_running ? now + duration : 0;
+    widget.pomodoro_notified_phase.clear();
+  } else if (action == "reset") {
+    widget.pomodoro_phase = "focus";
+    widget.pomodoro_completed_rounds = 0;
+    widget.pomodoro_running = false;
+    widget.pomodoro_deadline_unix_ms = 0;
+    widget.pomodoro_remaining_ms = PomodoroDurationMs(widget, "focus");
+    widget.pomodoro_notified_phase.clear();
+  } else {
+    if (error) *error = "unknown pomodoro action";
+    return false;
+  }
+  return true;
 }
 
 bool ApplyTimeAction(config::Widget* widget, const std::string& action, std::string* error) {

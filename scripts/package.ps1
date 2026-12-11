@@ -80,7 +80,7 @@ if (-not $SkipTests) {
 Invoke-External -FilePath $cmake -Arguments @(
     '--install', $buildDir, '--config', 'Release', '--prefix', $stage
 ) -LogPath (Join-Path $releaseDir 'install.log')
-foreach ($required in @('desktop_widget.exe', 'plugin_worker.exe', 'GlassMaterial.dll', 'config\widget.json',
+foreach ($required in @('desktop_widget.exe', 'plugin_worker.exe', 'config\widget.json',
                         'config\theme.json', 'schemas\widget.schema.json',
                         'plugins\sample_rect\sample_rect.dll', 'README.md', 'LICENSE')) {
     if (-not (Test-Path -LiteralPath (Join-Path $stage $required))) {
@@ -205,8 +205,8 @@ $hashLines | Set-Content -LiteralPath (Join-Path $releaseDir 'SHA256SUMS.txt') -
 
 $sourcePathLeaks = @()
 # Only text files are checked. Windows PowerShell 5.1 ignores -Include when it is
-# combined with -LiteralPath, so scanning every file reported the CodeView PDB
-# path inside GlassMaterial.dll as if it were a source leak.
+# combined with -LiteralPath, so scanning every file would report CodeView PDB
+# paths inside binary modules as if they were source leaks.
 $textExtensions = @('.json', '.md', '.txt', '.ps1', '.py')
 Get-ChildItem -LiteralPath $stage -Recurse -File |
     Where-Object { $textExtensions -contains $_.Extension.ToLowerInvariant() } |
@@ -280,11 +280,10 @@ process: ``plugin_worker.exe`` does.
 - Desktop widgets draw a Gaussian-blurred copy of the system wallpaper with a
   translucent deep blue-black scrim; the management center and editor shell stay
   solid. No Mica, acrylic, private DWM API or live desktop capture is used.
-- Liquid glass refracts the wallpaper, applies a separable Gaussian blur, then
-  adds highlights along the Bézier outline at the card's physical resolution.
-  Dragging uses the shared Gaussian backdrop. Full glass returns at the final
-  position. Both glass modes use the chosen Gaussian radius. The NativeAOT
-  library is included in the package.
+- Liquid glass uses the native GlassClone ps_5_0 shader embedded in the executable:
+  wallpaper crop -> Gaussian blur -> refraction/fresnel/glare. The global material
+  mode, blur strength and background transparency apply to component cards.
+  No .NET runtime or managed glass DLL is shipped.
 - Countdown, Pomodoro, weather and media offer size-specific controls. Use
   the bundled demo launcher to open them in a separate data directory.
 - Plugin isolation is a process/Job fault boundary, not a security sandbox.

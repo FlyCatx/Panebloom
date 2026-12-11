@@ -10,6 +10,7 @@
 
 #include "scene/scene.h"
 
+#include <d2d1_1.h>
 #include <d2d1_1helper.h>
 #include <d2d1effects.h>
 #include <wrl/client.h>
@@ -17,6 +18,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <mutex>
@@ -27,6 +29,7 @@
 #include "common/log.h"
 #include "common/path.h"
 #include "common/strings.h"
+#include "gfx/liquid_glass.h"
 #include "gfx/render_device.h"
 #include "gfx/wallpaper_host.h"
 #include "gfx/wallpaper_source.h"
@@ -59,47 +62,283 @@ GlassEdgeWeights ComputeGlassEdgeWeights(float angle_degrees) {
   return weights;
 }
 
+WallpaperLayout ComputeWallpaperLayout(const WallpaperMonitor& monitor,
+                                       const WallpaperImage& image,
+                                       const std::vector<WallpaperMonitor>& monitors) {
+  WallpaperLayout layout;
+  if (image.width == 0 || image.height == 0) return layout;
+  const float monitor_width = static_cast<float>(monitor.rect.right - monitor.rect.left);
+  const float monitor_height = static_cast<float>(monitor.rect.bottom - monitor.rect.top);
+  const float image_width = static_cast<float>(image.width);
+  const float image_height = static_cast<float>(image.height);
+  layout.width = image_width;
+  layout.height = image_height;
+  if (monitor.position == 2) {  // STRETCH
+    layout.width = monitor_width;
+    layout.height = monitor_height;
+  } else if (monitor.position == 3 || monitor.position == 4) {  // FIT / FILL
+    const float factor =
+        monitor.position == 3
+            ? std::min(monitor_width / image_width, monitor_height / image_height)
+            : std::max(monitor_width / image_width, monitor_height / image_height);
+    layout.width = image_width * factor;
+    layout.height = image_height * factor;
+  } else if (monitor.position == 5) {  // SPAN
+    RECT virtual_rect = monitor.rect;
+    for (const auto& candidate : monitors) {
+      virtual_rect.left = std::min(virtual_rect.left, candidate.rect.left);
+      virtual_rect.top = std::min(virtual_rect.top, candidate.rect.top);
+      virtual_rect.right = std::max(virtual_rect.right, candidate.rect.right);
+      virtual_rect.bottom = std::max(virtual_rect.bottom, candidate.rect.bottom);
+    }
+    const float virtual_width = static_cast<float>(virtual_rect.right - virtual_rect.left);
+    const float virtual_height = static_cast<float>(virtual_rect.bottom - virtual_rect.top);
+    const float factor = std::max(virtual_width / image_width, virtual_height / image_height);
+    layout.width = image_width * factor;
+    layout.height = image_height * factor;
+    layout.x = virtual_rect.left + (virtual_width - layout.width) * 0.5f - monitor.rect.left;
+    layout.y = virtual_rect.top + (virtual_height - layout.height) * 0.5f - monitor.rect.top;
+  }
+  if (monitor.position != 5) {
+    layout.x = (monitor_width - layout.width) * 0.5f;
+    layout.y = (monitor_height - layout.height) * 0.5f;
+  }
+  if (monitor.position == 1) {
+    layout.x = 0.0f;
+    layout.y = 0.0f;
+    layout.tile = true;
+  }
+  return layout;
+}
+
 namespace {
 
 using Microsoft::WRL::ComPtr;
 
 constexpr float kBlurSigma = 18.0f;
 constexpr float kBackdropScale = 1.0f;
-struct GlassFrame {
-  int32_t width, height, source_width, source_height, source_pitch;
-  float card_x, card_y, draw_x, draw_y, draw_width, draw_height;
-  float step_x, step_y;
-  float radius, refraction, dispersion, blur, tint, highlight, light_angle;
-  uint32_t background_bgra;
-  int32_t tile, light_mode;
-};
-static_assert(sizeof(GlassFrame) == 92);
-using GlassRenderer = int(__cdecl*)(const uint8_t*, uint64_t, uint8_t*, uint64_t,
-                                    const GlassFrame*);
 
-HMODULE GetGlassLibrary() {
-  static std::once_flag once;
-  static HMODULE module = nullptr;
-  std::call_once(once, [] {
-    std::array<wchar_t, 32768> path{};
-    const DWORD length = GetModuleFileNameW(nullptr, path.data(),
-                                             static_cast<DWORD>(path.size()));
-    if (length == 0 || length >= path.size()) return;
-    std::wstring library(path.data(), length);
-    const size_t separator = library.find_last_of(L"\\/");
-    if (separator == std::wstring::npos) return;
-    library.resize(separator + 1);
-    library += L"GlassMaterial.dll";
-    module = LoadLibraryExW(library.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
-                                                     LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-  });
-  return module;
+// 功能：把任意来源位图的矩形裁块经高斯模糊与 GlassClone 效果烘焙成一张卡片位图。
+// 参数：crop 使用来源像素坐标；output_* 是裁块像素尺寸；radius_px 是玻璃圆角半径；
+// blur_px 是设备像素下的高斯 sigma。plain 为真时只保留高斯模糊，不跑光学效果。
+// 返回：成功时返回 TARGET 位图；失败写 error。调用方持有返回位图。
+// 线程：拥有 context 的 UI 线程；内部保存并恢复目标，不访问壁纸或文件。
+// 功能：设置页预览的白色大底 + 黑色文字来源。使用 GDI DIB 生成确定性的
+// BGRA 图像，供 GlassClone 折射；不读壁纸、不写文件。
+// 参数：width/height 为预览像素尺寸；输出 bgra 为 width*height*4。
+bool BuildGlassPreviewSource(int width, int height, std::vector<uint8_t>* bgra,
+                             std::string* error) {
+  if (!bgra || width < 2 || height < 2) {
+    if (error) *error = "invalid glass preview source size";
+    return false;
+  }
+  BITMAPINFO info{};
+  info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+  info.bmiHeader.biWidth = width;
+  info.bmiHeader.biHeight = -height;
+  info.bmiHeader.biPlanes = 1;
+  info.bmiHeader.biBitCount = 32;
+  info.bmiHeader.biCompression = BI_RGB;
+  void* bits = nullptr;
+  HDC screen = GetDC(nullptr);
+  if (!screen) {
+    if (error) *error = "glass preview source dc failed";
+    return false;
+  }
+  HBITMAP bitmap = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+  HDC dc = bitmap ? CreateCompatibleDC(screen) : nullptr;
+  if (!bitmap || !bits || !dc) {
+    if (bitmap) DeleteObject(bitmap);
+    if (dc) DeleteDC(dc);
+    ReleaseDC(nullptr, screen);
+    if (error) *error = "glass preview source bitmap failed";
+    return false;
+  }
+  HGDIOBJ old_bitmap = SelectObject(dc, bitmap);
+  RECT full{0, 0, width, height};
+  HBRUSH white = CreateSolidBrush(RGB(255, 255, 255));
+  FillRect(dc, &full, white);
+  DeleteObject(white);
+  SetBkMode(dc, TRANSPARENT);
+  SetTextColor(dc, RGB(18, 18, 20));
+  const int title_height = std::max(14, height / 7);
+  HFONT title_font = CreateFontW(-title_height, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                 ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
+  HFONT body_font = CreateFontW(-std::max(10, height / 18), 0, 0, 0, FW_NORMAL, FALSE, FALSE,
+                                FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                                CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH,
+                                L"Microsoft YaHei UI");
+  HGDIOBJ old_font = SelectObject(dc, title_font);
+  RECT title{12, 10, width - 12, 10 + title_height + 4};
+  ::DrawTextW(dc, L"液态玻璃", -1, &title, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+  SelectObject(dc, body_font);
+  RECT body{12, title.bottom + 4, width - 12, height - 8};
+  const wchar_t* text =
+      L"白色打底，黑色文字铺满整张预览。\n"
+      L"较小的液态玻璃叠在正文之上。\n"
+      L"文字在玻璃边缘被折射和模糊。\n"
+      L"拖动模糊与透明度查看差异。\n"
+      L"白色打底，黑色文字铺满整张预览。";
+  ::DrawTextW(dc, text, -1, &body, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+  bgra->resize(static_cast<size_t>(width) * height * 4);
+  std::memcpy(bgra->data(), bits, bgra->size());
+  for (size_t index = 3; index < bgra->size(); index += 4) (*bgra)[index] = 255;
+  SelectObject(dc, old_font);
+  DeleteObject(title_font);
+  DeleteObject(body_font);
+  SelectObject(dc, old_bitmap);
+  DeleteDC(dc);
+  DeleteObject(bitmap);
+  ReleaseDC(nullptr, screen);
+  return true;
 }
 
-GlassRenderer GetGlassRenderer(const char* entry) {
-  const HMODULE module = GetGlassLibrary();
-  return module ? reinterpret_cast<GlassRenderer>(GetProcAddress(module, entry)) : nullptr;
+// 功能：按圆角矩形覆盖率把玻璃裁块合成到预览底图上；alpha 同时乘透明度。
+// 说明：glass 为预乘 BGRA；底图不透明。只用于设置页的小图，不进入组件绘制路径。
+// 功能：把设置页/组件的 GlassParams 映射为当前调试版 GlassClone 预设。
+// 说明：折射带以 500px 参考玻璃为基准，材质内部按卡片短边再缩放。
+LiquidGlassPreset ToLiquidPreset(const GlassParams& params) {
+  LiquidGlassPreset preset;
+  preset.blur = params.blur;
+  preset.refraction = 30.0f + params.refraction * 1.5f;
+  preset.refraction_factor = params.ior;
+  preset.dispersion = params.dispersion;
+  preset.fresnel = params.fresnel * 40.0f;
+  preset.glare = params.glare * 80.0f;
+  preset.glare_angle = params.light_angle;
+  preset.plain = params.plain;
+  return preset;
 }
+
+void CompositeGlassPreview(uint8_t* base, int base_width, const uint8_t* glass, int glass_width,
+                           int glass_height, int left, int top, float radius, float opacity) {
+  const float half_w = glass_width * 0.5f;
+  const float half_h = glass_height * 0.5f;
+  const float clamped_radius = std::clamp(radius, 0.0f, std::min(half_w, half_h));
+  for (int y = 0; y < glass_height; ++y) {
+    const float py = y + 0.5f - half_h;
+    for (int x = 0; x < glass_width; ++x) {
+      const float px = x + 0.5f - half_w;
+      const float qx = std::fabs(px) - (half_w - clamped_radius);
+      const float qy = std::fabs(py) - (half_h - clamped_radius);
+      const float outside = std::sqrt(std::max(qx, 0.0f) * std::max(qx, 0.0f) +
+                                      std::max(qy, 0.0f) * std::max(qy, 0.0f));
+      const float signed_distance = outside + std::min(std::max(qx, qy), 0.0f) -
+                                    clamped_radius;
+      const float coverage = std::clamp(0.5f - signed_distance, 0.0f, 1.0f);
+      if (coverage <= 0.0f) continue;
+      const size_t src = (static_cast<size_t>(y) * glass_width + x) * 4;
+      const size_t dst = (static_cast<size_t>(top + y) * base_width + left + x) * 4;
+      const float alpha = (glass[src + 3] / 255.0f) * coverage * opacity;
+      if (alpha <= 0.0f) continue;
+      for (int channel = 0; channel < 3; ++channel) {
+        base[dst + channel] = static_cast<uint8_t>(std::clamp(
+            base[dst + channel] * (1.0f - alpha) + glass[src + channel], 0.0f, 255.0f));
+      }
+      base[dst + 3] = 255;
+    }
+  }
+}
+
+}  // namespace
+
+bool WallpaperBackdrop::RenderGlassPreview(int width, int height, float radius,
+                                           const GlassParams& params, scene::HostImage* output,
+                                           std::string* error) const {
+  if (!output || width < 16 || height < 16 || width > 1024 || height > 1024) {
+    if (error) *error = "invalid glass preview size";
+    return false;
+  }
+  const uint64_t generation = device_ ? device_->generation() : 0;
+  const std::wstring key = std::to_wstring(width) + L"x" + std::to_wstring(height) + L"|" +
+                           std::to_wstring(static_cast<int>(std::lround(radius))) + L"|" +
+                           std::to_wstring(HashGlassParams(params)) + L"|" +
+                           std::to_wstring(generation) + L"|v2";
+  output->id = 1;
+  output->width = static_cast<uint32_t>(width);
+  output->height = static_cast<uint32_t>(height);
+  output->pitch = static_cast<uint32_t>(width * 4);
+  if (key == glass_preview_key_ &&
+      glass_preview_bgra_.size() == static_cast<size_t>(width) * height * 4) {
+    output->bgra = glass_preview_bgra_;
+    return true;
+  }
+
+  std::vector<uint8_t> base;
+  if (!BuildGlassPreviewSource(width, height, &base, error)) return false;
+  // 比白色大底小的玻璃：宽度约 72%，放在标题下方的正文区域，居中；圆角沿用
+  // 组件半径并限制在小图范围内。标题保持清晰，正文在玻璃内被折射。
+  const int glass_width = std::max(32, std::min(width - 24, width * 72 / 100));
+  const int glass_height = std::max(24, std::min(height - 40, height * 60 / 100));
+  const int left = (width - glass_width) / 2;
+  int top = std::max(34, (height - glass_height) / 2 + 10);
+  if (top + glass_height > height - 8) {
+    // 小尺寸下仍保证玻璃完整落在白色大底内。
+    const int adjusted = std::max(8, height - glass_height - 8);
+    top = adjusted;
+  }
+  const float glass_radius =
+      std::clamp(radius, 2.0f, static_cast<float>(std::min(glass_width, glass_height)) * 0.45f);
+  LiquidGlassSource glass_source;
+  glass_source.bgra = base.data();
+  glass_source.bytes = base.size();
+  glass_source.width = static_cast<UINT>(width);
+  glass_source.height = static_cast<UINT>(height);
+  glass_source.pitch = static_cast<UINT>(width * 4);
+  glass_source.draw_x = 0.0f;
+  glass_source.draw_y = 0.0f;
+  glass_source.draw_width = static_cast<float>(width);
+  glass_source.draw_height = static_cast<float>(height);
+  glass_source.tile = false;
+  glass_source.stamp = 1;
+  const RECT monitor_rect{0, 0, width, height};
+  const RECT glass_rect{left, top, left + glass_width, top + glass_height};
+  Microsoft::WRL::ComPtr<ID2D1Bitmap1> baked;
+  float baked_scale = 1.0f;
+  LiquidGlassPreset preview_preset = ToLiquidPreset(params);
+  // 白色底上无 tint 的克隆玻璃几乎只剩边缘；设置页预览加一层很淡的冷色，
+  // 让“较小的玻璃”在白色大底上可辨认。
+  preview_preset.tint_r = 140.0f;
+  preview_preset.tint_g = 155.0f;
+  preview_preset.tint_b = 180.0f;
+  preview_preset.tint_alpha = 0.16f;
+  if (!liquid_glass_.BakeToBitmap(monitor_rect, glass_rect, 96.0f,
+                                  static_cast<float>(glass_width),
+                                  static_cast<float>(glass_height), glass_radius,
+                                  glass_source, preview_preset, &baked,
+                                  &baked_scale, error)) {
+    return false;
+  }
+  if (!baked) {
+    if (error) *error = "glass preview bake failed";
+    return false;
+  }
+  (void)baked_scale;
+
+  // 回读玻璃裁块：材质用自己的设备上下文承接 TARGET 内容，再按预乘 alpha 合成。
+  std::vector<uint8_t> glass_pixels;
+  UINT baked_width = 0;
+  UINT baked_height = 0;
+  if (!liquid_glass_.ReadbackBitmap(baked.Get(), &glass_pixels, &baked_width, &baked_height,
+                                    error)) {
+    return false;
+  }
+  if (baked_width != static_cast<UINT>(glass_width) ||
+      baked_height != static_cast<UINT>(glass_height)) {
+    if (error) *error = "glass preview size mismatch";
+    return false;
+  }
+  CompositeGlassPreview(base.data(), width, glass_pixels.data(), glass_width, glass_height,
+                        left, top, glass_radius,
+                        std::clamp(params.background_opacity, 0.0f, 1.0f));
+  glass_preview_key_ = key;
+  glass_preview_bgra_ = base;
+  output->bgra = std::move(base);
+  return true;
+}
+
+namespace {
 
 D2D1_COLOR_F FromColorRef(COLORREF color) {
   D2D1_COLOR_F result{};
@@ -168,6 +407,10 @@ void WallpaperBackdrop::Initialize(RenderDevice* device) {
   status_ = "pending";
   textures_.clear();
   resident_bytes_ = 0;
+  std::string glass_error;
+  if (!liquid_glass_.Initialize(device_, &glass_error)) {
+    LogWarn("wallpaper.glass.init_failed", {{"error", glass_error}});
+  }
   worker_ = std::make_unique<WallpaperSourceWorker>();
   if (completion_) {
     worker_->SetCompletionCallback([this] {
@@ -188,9 +431,13 @@ void WallpaperBackdrop::Shutdown() {
     worker_.reset();
   }
   textures_.clear();
-  glass_scratch_.clear();
-  glass_frames_.clear();
-  glass_frame_bytes_ = 0;
+  liquid_glass_.Shutdown();
+  glass_native_used_ = false;
+  glass_csharp_used_ = false;
+  glass_supported_ = false;
+  glass_backend_ = "wallpaper";
+  glass_preview_key_.clear();
+  glass_preview_bgra_.clear();
   monitors_.clear();
   active_keys_.clear();
   source_ = WallpaperSource{};
@@ -219,12 +466,13 @@ void WallpaperBackdrop::OnDeviceChanged() {
   live_status_ = "static";
   live_last_capture_ms_ = 0;
   live_next_retry_ms_ = 0;
-  glass_context_.Reset();
-  glass_context_generation_ = 0;
+  liquid_glass_.OnDeviceChanged();
   glass_supported_ = false;
   glass_csharp_used_ = false;
-  glass_frames_.clear();
-  glass_frame_bytes_ = 0;
+  glass_native_used_ = false;
+  glass_backend_ = "wallpaper";
+  glass_preview_key_.clear();
+  glass_preview_bgra_.clear();
   textures_.clear();
   resident_bytes_ = 0;
   active_keys_.clear();
@@ -346,7 +594,8 @@ bool WallpaperBackdrop::Prepare() {
       if (image && !image->error.empty()) last_error_ = image->error;
       continue;
     }
-    const uint64_t bytes = EstimateBytes(monitor.rect);
+    // 普通背景位图 + 原生玻璃未模糊源，两块纹理共同计入预算。
+    const uint64_t bytes = EstimateBytes(monitor.rect) * 2ull;
     if (!EvictFor(bytes)) {
       budget_limited = true;
       continue;
@@ -469,6 +718,7 @@ bool WallpaperBackdrop::PrepareLiveBlur(const WallpaperMonitor& monitor, LiveFra
     return false;
   }
   frame->blurred = std::move(entry.bitmap);
+  frame->source = std::move(entry.source);
   return true;
 }
 
@@ -925,6 +1175,19 @@ bool WallpaperBackdrop::BuildTexture(const WallpaperMonitor& monitor,
     if (error) *error = "compose GetBitmap failed";
     return false;
   }
+  // 原生玻璃需要未模糊的合成源；与模糊位图分开持有，绘制时由 D2D 裁剪/高斯。
+  const D2D1_BITMAP_PROPERTIES1 source_properties = D2D1::BitmapProperties1(
+      D2D1_BITMAP_OPTIONS_NONE, format, 96.0f, 96.0f);
+  ComPtr<ID2D1Bitmap1> source;
+  hr = build->CreateBitmap(
+      D2D1::SizeU(static_cast<UINT32>(width_px), static_cast<UINT32>(height_px)), nullptr, 0,
+      source_properties, &source);
+  if (SUCCEEDED(hr) && source) {
+    if (FAILED(source->CopyFromBitmap(nullptr, composed.Get(), nullptr))) {
+      source.Reset();
+    }
+  }
+  entry->source = source;
   ComPtr<ID2D1Effect> blur;
   hr = build->CreateEffect(CLSID_D2D1GaussianBlur, &blur);
   if (FAILED(hr) || !blur) {
@@ -1018,179 +1281,69 @@ bool WallpaperBackdrop::Draw(ID2D1RenderTarget* target, const RECT& window_px, f
 Microsoft::WRL::ComPtr<ID2D1Bitmap1> WallpaperBackdrop::PrepareGlass(
     const RECT& window_px, float dpi, float radius_dip, const GlassParams& params,
     std::string* error, scene::HostImage* preview) const {
-  if (!preview) {
-    glass_supported_ = false;
-    glass_csharp_used_ = false;
+  // 编辑器/设置页的离屏预览：使用确定性白底黑字样本，不读壁纸。
+  if (preview) {
+    const int width = window_px.right - window_px.left;
+    const int height = window_px.bottom - window_px.top;
+    if (!RenderGlassPreview(width, height, radius_dip, params, preview, error)) {
+      preview->bgra.clear();
+    }
+    return nullptr;
   }
+  glass_supported_ = false;
+  glass_csharp_used_ = false;
+  glass_native_used_ = false;
+  glass_backend_ = "wallpaper";
   if (!device_ || !initialized_ || (!source_applied_ && live_frames_.empty())) {
     if (error) *error = "wallpaper glass inputs unavailable";
     return nullptr;
   }
-  const uint64_t device_generation = device_->generation();
-  if (glass_context_generation_ != device_generation) {
-    glass_context_.Reset();
-    glass_frames_.clear();
-    glass_frame_bytes_ = 0;
-    glass_context_generation_ = 0;
-  }
-  static const GlassRenderer render = GetGlassRenderer("dw_glass_render_v4");
-  if (render) {
-    for (const auto& monitor : monitors_) {
-      if (window_px.left < monitor.rect.left || window_px.top < monitor.rect.top ||
-          window_px.right > monitor.rect.right || window_px.bottom > monitor.rect.bottom) continue;
-      // 动态壁纸优先：来源帧是降采样后的监视器快照，按监视器像素映射采样；
-      // 没有动态帧时回退到系统静态壁纸及其显示方式。
-      const WallpaperImage* live_image = FindLiveImage(monitor);
-      const bool live = live_image && !live_image->bgra.empty();
-      const WallpaperImage* image = live ? live_image : FindImage(monitor);
-      if (!image || image->bgra.empty() || image->width == 0 || image->height == 0) continue;
-      const int width = window_px.right - window_px.left;
-      const int height = window_px.bottom - window_px.top;
-      if (width <= 0 || height <= 0 || width > 2048 || height > 2048) continue;
-      GlassFrame frame{};
-      // 只降低折射与高斯的分辨率，最终炫光和输出保持物理像素尺寸。
-      const float sigma_px = params.blur * dpi / 96.0f;
-      const float step = sigma_px >= 24.0f ? 4.0f :
-                         (sigma_px >= 6.0f && std::max(width, height) > 160 ? 2.0f : 1.0f);
-      frame.width = width;
-      frame.height = height;
-      frame.step_x = step;
-      frame.step_y = step;
-      frame.source_width = static_cast<int32_t>(image->width);
-      frame.source_height = static_cast<int32_t>(image->height);
-      frame.source_pitch = static_cast<int32_t>(image->pitch);
-      frame.card_x = static_cast<float>(window_px.left - monitor.rect.left);
-      frame.card_y = static_cast<float>(window_px.top - monitor.rect.top);
-      const float monitor_width = static_cast<float>(monitor.rect.right - monitor.rect.left);
-      const float monitor_height = static_cast<float>(monitor.rect.bottom - monitor.rect.top);
-      if (live) {
-        frame.draw_width = monitor_width;
-        frame.draw_height = monitor_height;
-        frame.tile = -1;
-        frame.draw_x = 0.0f;
-        frame.draw_y = 0.0f;
-      } else {
-        const float image_width = static_cast<float>(image->width);
-        const float image_height = static_cast<float>(image->height);
-        frame.draw_width = image_width;
-        frame.draw_height = image_height;
-        if (monitor.position == 2) {
-          frame.draw_width = monitor_width;
-          frame.draw_height = monitor_height;
-          frame.tile = -1;
-        } else if (monitor.position == 3 || monitor.position == 4) {
-          const float factor = monitor.position == 3
-              ? std::min(monitor_width / image_width, monitor_height / image_height)
-              : std::max(monitor_width / image_width, monitor_height / image_height);
-          frame.draw_width = image_width * factor;
-          frame.draw_height = image_height * factor;
-        } else if (monitor.position == 5) {
-          RECT virtual_rect = monitors_.front().rect;
-          for (const auto& candidate : monitors_) {
-            virtual_rect.left = std::min(virtual_rect.left, candidate.rect.left);
-            virtual_rect.top = std::min(virtual_rect.top, candidate.rect.top);
-            virtual_rect.right = std::max(virtual_rect.right, candidate.rect.right);
-            virtual_rect.bottom = std::max(virtual_rect.bottom, candidate.rect.bottom);
-          }
-          const float virtual_width = static_cast<float>(virtual_rect.right - virtual_rect.left);
-          const float virtual_height = static_cast<float>(virtual_rect.bottom - virtual_rect.top);
-          const float factor = std::max(virtual_width / image_width, virtual_height / image_height);
-          frame.draw_width = image_width * factor;
-          frame.draw_height = image_height * factor;
-          frame.draw_x = virtual_rect.left + (virtual_width - frame.draw_width) * 0.5f - monitor.rect.left;
-          frame.draw_y = virtual_rect.top + (virtual_height - frame.draw_height) * 0.5f - monitor.rect.top;
-        }
-        if (monitor.position != 5) {
-          frame.draw_x = (monitor_width - frame.draw_width) * 0.5f;
-          frame.draw_y = (monitor_height - frame.draw_height) * 0.5f;
-        }
-        if (monitor.position == 1) {
-          frame.draw_x = 0;
-          frame.draw_y = 0;
-          frame.tile = 1;
-        }
-      }
-      const float pixel_scale = dpi / 96.0f;
-      frame.radius = radius_dip * pixel_scale;
-      frame.refraction = params.refraction * pixel_scale;
-      frame.dispersion = params.dispersion * pixel_scale;
-      frame.blur = sigma_px;
-      frame.tint = params.tint;
-      frame.highlight = params.highlight;
-      frame.light_angle = params.light_angle;
-      frame.background_bgra = static_cast<uint32_t>(GetBValue(monitor.background)) |
-                              (static_cast<uint32_t>(GetGValue(monitor.background)) << 8) |
-                              (static_cast<uint32_t>(GetRValue(monitor.background)) << 16) |
-                              0xff000000u;
-      frame.light_mode = params.light_mode ? 1 : 0;
-      const std::wstring source_key = (live ? L"live|" : L"static|") + monitor.key + L"|" +
-          std::to_wstring(monitor.dpi) + L"|" + std::to_wstring(monitor_width) + L"x" +
-          std::to_wstring(monitor_height) + L"|" + std::to_wstring(frame.blur);
-      const std::wstring key = source_key +
-          L"|" + std::to_wstring(window_px.left) + L"," + std::to_wstring(window_px.top) +
-          L"," + std::to_wstring(width) + L"," + std::to_wstring(height) +
-          L"|" + std::to_wstring(static_cast<int>(frame.radius * 10)) +
-          L"," + std::to_wstring(static_cast<int>(params.refraction * 10)) +
-          L"," + std::to_wstring(static_cast<int>(params.dispersion * 10)) +
-          L"," + std::to_wstring(static_cast<int>(params.tint * 100)) +
-          L"," + std::to_wstring(static_cast<int>(params.highlight * 100)) +
-          L"," + std::to_wstring(static_cast<int>(params.light_angle)) +
-          L"," + std::to_wstring(frame.light_mode);
-      auto found = glass_frames_.find(key);
-      if (preview || found == glass_frames_.end() || found->second.source_stamp != image->stamp) {
-        const size_t incoming_bytes = static_cast<size_t>(frame.width) * frame.height * 4;
-        glass_scratch_.resize(incoming_bytes);
-        if (render(image->bgra.data(), image->bgra.size(), glass_scratch_.data(),
-                   glass_scratch_.size(), &frame) != 0) break;
-        if (preview) {
-          // 管理窗口目标独立，交付 CPU 像素供该目标自行上传。
-          preview->id = ++glass_use_;
-          preview->width = static_cast<uint32_t>(frame.width);
-          preview->height = static_cast<uint32_t>(frame.height);
-          preview->pitch = preview->width * 4;
-          preview->bgra = glass_scratch_;
-          return nullptr;
-        }
-        if (!glass_context_) {
-          if (FAILED(device_->d2d_device()->CreateDeviceContext(
-                  D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &glass_context_)) || !glass_context_) break;
-          glass_context_generation_ = device_generation;
-        }
-        const D2D1_BITMAP_PROPERTIES1 properties = D2D1::BitmapProperties1(
-            D2D1_BITMAP_OPTIONS_NONE,
-            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
-            static_cast<float>(monitor.dpi), static_cast<float>(monitor.dpi));
-        const UINT32 pitch = static_cast<UINT32>(frame.width * 4);
-        if (found != glass_frames_.end()) {
-          // 动态帧更新相同的 D2D 资源，不为每个新帧创建卡片纹理。
-          if (FAILED(found->second.bitmap->CopyFromMemory(nullptr, glass_scratch_.data(), pitch))) {
-            break;
-          }
-          found->second.source_stamp = image->stamp;
-        } else {
-          Microsoft::WRL::ComPtr<ID2D1Bitmap1> bitmap;
-          if (FAILED(glass_context_->CreateBitmap(D2D1::SizeU(frame.width, frame.height),
-                      glass_scratch_.data(), pitch, properties, &bitmap)) || !bitmap) break;
-          while (!glass_frames_.empty() &&
-                 (glass_frames_.size() >= 16 ||
-                  glass_frame_bytes_ + incoming_bytes > 32ull * 1024ull * 1024ull)) {
-            const auto oldest = std::min_element(glass_frames_.begin(), glass_frames_.end(),
-                [](const auto& a, const auto& b) { return a.second.last_used < b.second.last_used; });
-            const D2D1_SIZE_U old_size = oldest->second.bitmap->GetPixelSize();
-            glass_frame_bytes_ -= static_cast<uint64_t>(old_size.width) * old_size.height * 4;
-            glass_frames_.erase(oldest);
-          }
-          found = glass_frames_.emplace(key, GlassBitmap{bitmap, image->stamp, 0}).first;
-          glass_frame_bytes_ += incoming_bytes;
-        }
-      }
-      found->second.last_used = ++glass_use_;
+  // 唯一组件玻璃路径：当前调试版 GlassClone 材质（裁块 → 高斯 → GlassClone）。
+  const float card_width_dip =
+      static_cast<float>(window_px.right - window_px.left) * 96.0f / std::max(48.0f, dpi);
+  const float card_height_dip =
+      static_cast<float>(window_px.bottom - window_px.top) * 96.0f / std::max(48.0f, dpi);
+  for (const auto& monitor : monitors_) {
+    if (window_px.left < monitor.rect.left || window_px.top < monitor.rect.top ||
+        window_px.right > monitor.rect.right || window_px.bottom > monitor.rect.bottom) {
+      continue;
+    }
+    const WallpaperImage* live_image = FindLiveImage(monitor);
+    const bool live = live_image && !live_image->bgra.empty();
+    const WallpaperImage* image = live ? live_image : FindImage(monitor);
+    if (!image || image->bgra.empty() || image->width == 0 || image->height == 0) continue;
+    LiquidGlassSource source;
+    source.bgra = image->bgra.data();
+    source.bytes = image->bgra.size();
+    source.width = image->width;
+    source.height = image->height;
+    source.pitch = image->pitch;
+    if (live) {
+      source.draw_x = 0.0f;
+      source.draw_y = 0.0f;
+      source.draw_width = static_cast<float>(monitor.rect.right - monitor.rect.left);
+      source.draw_height = static_cast<float>(monitor.rect.bottom - monitor.rect.top);
+    } else {
+      const WallpaperLayout layout = ComputeWallpaperLayout(monitor, *image, monitors_);
+      source.draw_x = layout.x;
+      source.draw_y = layout.y;
+      source.draw_width = layout.width;
+      source.draw_height = layout.height;
+      source.tile = layout.tile;
+    }
+    source.stamp = image->stamp;
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1> bitmap;
+    float scale = 1.0f;
+    if (liquid_glass_.BakeToBitmap(monitor.rect, window_px, dpi, card_width_dip,
+                                   card_height_dip, radius_dip, source,
+                                   ToLiquidPreset(params), &bitmap, &scale, error)) {
       glass_supported_ = true;
-      glass_csharp_used_ = true;
-      return found->second.bitmap;
+      glass_native_used_ = true;
+      glass_csharp_used_ = false;
+      glass_backend_ = "d2d-effect";
+      return bitmap;
     }
   }
-  if (error) *error = "wallpaper glass preparation failed";
   return nullptr;
 }
 
@@ -1200,8 +1353,10 @@ bool WallpaperBackdrop::DrawGlass(ID2D1RenderTarget* target, const RECT& window_
   if (!target || !device_) return false;
   const auto prepared = PrepareGlass(window_px, dpi, radius_dip, params, error);
   if (prepared) {
+    // 原生路径直接烘焙玻璃；背景透明度作为最终混合不透明度。
     target->DrawBitmap(prepared.Get(), D2D1::RectF(0, 0, card_width_dip, card_height_dip),
-                        1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                       std::clamp(params.background_opacity, 0.0f, 1.0f),
+                       D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     return true;
   }
   return false;

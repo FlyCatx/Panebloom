@@ -1,10 +1,21 @@
-# 桌面组件 0.4.5
+# 桌面组件 0.7.0
 
 解压后运行 `desktop_widget.exe`。新配置默认提供时钟、系统状态、控制中心和液态玻璃，以及便签、待办和日历。时钟可在组件设置中切换为模拟表盘。已有配置可通过组件库添加这些组件。
 通过右键“组件设置”切换数字钟表盘、选定系统状态主指标，并选择控制中心显示的功能。
 组件布局与设置保存在主程序的数据目录。位置页以屏幕、网格行列和占格尺寸为准。
 
-0.4.5 针对不同占格尺寸调整时钟、系统状态和控制中心卡片，并提供示例组件配置 `examples/demo-widgets.json`。
+0.7.0 用GlassClone 材质替换所有组件和设置页的液态玻璃：旧的 C#
+NativeAOT `GlassMaterial.dll`、`glass_effect`/`glass_shape_map` 原生线路和旧形状贴图
+全部删除，只保留 `LiquidGlassMaterial`（裁块 → 高斯 → GlassClone ps_5_0）。
+外观页预览改为“白色大底 + 黑色文字铺满 + 较小的液态玻璃”，模糊强度和背景透明度
+实时可调；预览缩小，旧的黄色说明文字删除。组件卡片只读系统壁纸，不采集实时桌面。
+
+
+0.6.0 修正液态玻璃的渲染顺序：先在卡片附近裁剪并对壁纸做可分离高斯，再在
+模糊背景上做厚度/IOR 折射、色散、Fresnel 边缘和方向炫光，最后叠加染色与曝光。
+新增折射率、Fresnel、炫光、曝光参数，旧 `refraction/dispersion/highlight` 配置
+继续兼容；像素在 UI 线程合成并缓存，绘制回调只读结果位图。参考逆向源码和原生
+D2D 实验的边界见 `docs/GLASS_MATERIAL.md`。
 
 0.3.3 统一桌面窗口、网格与占位，并重新布局紧凑组件：1×1、1×2、2×1、2×2 的时钟、
 数据、便笺、待办、日历、倒计时、番茄钟、天气和快捷启动改为按可用空间排布的
@@ -160,9 +171,8 @@ diagnostics/           诊断 JSON
 ## 构建
 
 要求 Visual Studio 2026（Desktop C++、MSVC x64）、Windows SDK 10.0.26100、
-CMake 3.25+（VS 自带即可）、PowerShell 5.1+ 和 .NET 10 SDK（本项目使用
-10.0.402）。SDK 放在相邻的 `Desktop-widget-local/tooling/dotnet10`，也可由 `dotnet`
-命令提供。它只用于构建 C# NativeAOT 玻璃材质模块；发行包无需安装 .NET Runtime。
+CMake 3.25+（VS 自带即可）和 PowerShell 5.1+。不再需要 .NET SDK 或 .NET Runtime；
+液态玻璃着色器以 RCDATA 从 `third_party/liquidglass_clone` 嵌入可执行文件。
 脚本从自身位置推导仓库，支持空格和非 ASCII 路径。
 
 ```powershell
@@ -170,7 +180,7 @@ CMake 3.25+（VS 自带即可）、PowerShell 5.1+ 和 .NET 10 SDK（本项目�
 .\scripts\build.ps1 -Configuration Release
 .\scripts\test.ps1 -Configuration Debug
 .\scripts\test.ps1 -Configuration Release -SkipBuild
-.\scripts\package.ps1 -Version 0.4.5 -OutputRoot ..\Desktop-widget-local\dist
+.\scripts\package.ps1 -Version 0.7.0 -OutputRoot ..\Desktop-widget-local\dist
 ```
 
 构建产物在相邻的 `Desktop-widget-local`：

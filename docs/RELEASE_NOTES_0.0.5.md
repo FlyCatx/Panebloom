@@ -147,3 +147,4 @@
   PLANNED。
 - C# 服务未构建（本机只有 .NET 运行时，没有 SDK）；没有把未运行的示例标为
   IMPLEMENTED。
+- 本版本没有复制 DeskCanvas 源码、字体或截图，未改变 MIT 许可。

@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <cmath>
 #include <ctime>
@@ -14,6 +15,7 @@
 #include "support/test_harness.h"
 #include "system/system_snapshots.h"
 #include "widget/widget_ui.h"
+#include "widget/registry.h"
 
 using namespace dw;
 using namespace test;
@@ -58,6 +60,128 @@ TEST_CASE(TimeUtilParsesLocalDateTimeAndDuration) {
   CHECK_EQ(dw::FormatDurationHms(0), std::string("00:00:00"));
   CHECK_EQ(dw::FormatDurationHms(90061000), std::string("1d 01:01:01"));
   CHECK_EQ(dw::FormatDurationHms(-500), std::string("00:00:00"));
+}
+
+TEST_CASE(RegisteredWidgetSpansProduceBoundedScenesAndActions) {
+  config::Theme theme;
+  config::UserSettings settings;
+  content::Store content;
+  data::Snapshot sample;
+  sample.values[data::Key::kBatteryPercent] = {true, 81, "%", 0, "ok"};
+  sample.values[data::Key::kBatteryCharging] = {true, 1, "", 0, "ok"};
+  system::FolderSnapshot folder;
+  folder.generation = 2;
+  folder.path = "C:\\Fixture";
+  folder.entries = {{"Alpha.txt", "C:\\Fixture\\Alpha.txt", false, 90},
+                    {"Beta", "C:\\Fixture\\Beta", true, 0},
+                    {"Gamma", "C:\\Fixture\\Gamma", true, 0}};
+  size_t count = 0;
+  std::string defects;
+  for (const auto& definition : widget::All()) {
+    for (const auto& span : definition.spans) {
+      ++count;
+      config::Widget card;
+      card.id = definition.type_name;
+      card.type = definition.type;
+      card.type_name = definition.type_name;
+      card.span_columns = span.columns;
+      card.span_rows = span.rows;
+      card.width = 68 * span.columns - 8;
+      card.height = 68 * span.rows - 8;
+      card.panel = true;
+      app::SceneContext context;
+      context.widget = &card;
+      context.theme = &theme;
+      context.settings = &settings;
+      context.content = &content;
+      context.data_snapshot = &sample;
+      if (card.type == config::WidgetType::kFolder) {
+        card.settings_json = R"({"path":"C:\\Fixture"})";
+        context.folder_snapshot = &folder;
+      }
+      context.now_unix_ms = 1796947200000LL;
+      std::vector<widget::HitRegion> hits;
+      const auto rendered = app::BuildWidgetScene(context, &hits);
+      bool valid = !rendered.commands.empty();
+      for (const auto& command : rendered.commands) {
+        if (command.op != scene::Op::kText) continue;
+        valid &= command.x >= 0 && command.y >= 0 && command.width > 0 &&
+                 command.height > 0 && command.x + command.width <= card.width + 0.01 &&
+                 command.y + command.height <= card.height + 0.01;
+      }
+      for (const auto& hit : hits) {
+        valid &= !hit.action.empty() && !hit.label.empty() && hit.width > 0 &&
+                 hit.height > 0 && hit.x >= 0 && hit.y >= 0 &&
+                 hit.x + hit.width <= card.width + 0.01 &&
+                 hit.y + hit.height <= card.height + 0.01;
+      }
+      if (!valid) defects += card.id + " " + layout::SpanName(span) + "\n";
+    }
+  }
+  CHECK_EQ(count, static_cast<size_t>(171));
+  CHECK_EQ(defects, std::string());
+}
+
+TEST_CASE(StackPomodoroExposesAndPersistsOnlyTheActiveChildAction) {
+  config::Widget stack;
+  stack.id = "timers";
+  stack.type = config::WidgetType::kStack;
+  stack.width = 264;
+  stack.height = 128;
+  stack.span_columns = 4;
+  stack.span_rows = 2;
+  stack.settings_json = R"({"children":[
+    {"id":"focus","type":"pomodoro","columns":2,"rows":1,"settings":{"focus_minutes":10}},
+    {"id":"later","type":"pomodoro","columns":2,"rows":1,"settings":{"focus_minutes":20}}]})";
+  config::Theme theme;
+  content::Store content;
+  config::UserSettings settings;
+  app::SceneContext context;
+  context.widget = &stack;
+  context.theme = &theme;
+  context.content = &content;
+  context.settings = &settings;
+  context.now_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
+  std::vector<widget::HitRegion> hits;
+  app::BuildWidgetScene(context, &hits);
+  const auto actionable = [&hits](const char* name) {
+    return std::any_of(hits.begin(), hits.end(), [name](const widget::HitRegion& hit) {
+      return hit.action == name && !hit.label.empty();
+    });
+  };
+  CHECK(actionable("stack.child:0:focus:pomodoro.toggle"));
+  CHECK(!actionable("stack.child:1:later:pomodoro.toggle"));
+  CHECK(widget::ApplyStateAction(&stack, "stack.child:0:focus:pomodoro.toggle", nullptr));
+  config::Widget child;
+  std::string action;
+  CHECK(widget::ResolveContainerChild(stack, "stack.child:0:focus:pomodoro.toggle", &child, &action,
+                                      nullptr));
+  CHECK(child.pomodoro_running);
+  CHECK(child.pomodoro_deadline_unix_ms >= context.now_unix_ms + 600000);
+  CHECK(widget::ApplyStateAction(&stack, "stack.child:0:focus:pomodoro.toggle", nullptr));
+  CHECK(widget::ResolveContainerChild(stack, "stack.child:0:focus:pomodoro.toggle", &child, &action,
+                                      nullptr));
+  CHECK(!child.pomodoro_running && child.pomodoro_remaining_ms > 0);
+  CHECK(!widget::ApplyStateAction(&stack, "stack.child:0:later:pomodoro.toggle", nullptr));
+  CHECK(widget::ApplyStateAction(&stack, "stack.child:0:focus:pomodoro.toggle", nullptr));
+  CHECK(widget::AdvanceContainerTimers(stack, context.now_unix_ms + 601000));
+  CHECK(widget::ResolveContainerChild(stack, "stack.child:0:focus:pomodoro.toggle", &child, &action,
+                                      nullptr));
+  CHECK_EQ(child.pomodoro_phase, std::string("short"));
+  CHECK(!child.pomodoro_running);
+  CHECK(!widget::AdvanceContainerTimers(stack, context.now_unix_ms + 602000));
+}
+
+TEST_CASE(Game2048MovesRightInsteadOfReversingTheDirectionTwice) {
+  config::Widget game;
+  game.type = config::WidgetType::kGame2048;
+  game.settings_json = R"({"board":[2,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0]})";
+  CHECK(widget::ApplyStateAction(&game, "g2048.right", nullptr));
+  json::Document document;
+  CHECK(json::Document::Parse(game.settings_json, json::Limits{}, &document, nullptr));
+  const auto* board = cJSON_GetObjectItemCaseSensitive(document.root(), "board");
+  CHECK_EQ(cJSON_GetArrayItem(board, 3)->valueint, 4);
 }
 
 TEST_CASE(ConverterUnitButtonsSwapAndPreservePhysicalQuantity) {
@@ -143,7 +267,7 @@ TEST_CASE(ContainerChildrenKeepStableIdsSpansAndRotationDeadline) {
   config::Widget child;
   std::string child_action;
   std::string error;
-  CHECK(widget::ResolveContainerChild(stack, "stack.child:0:dice.roll", &child,
+  CHECK(widget::ResolveContainerChild(stack, "stack.child:0:child-clock:dice.roll", &child,
                                       &child_action, &error));
   CHECK_EQ(child.id, std::string("child-clock"));
   CHECK_EQ(child.span_columns, 2);

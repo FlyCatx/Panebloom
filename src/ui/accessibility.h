@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <oleacc.h>
 
+#include <memory>
 #include <string>
 
 #include "ui/types.h"
@@ -21,10 +22,11 @@ struct AccessibleNode {
   bool focused = false;
   bool disabled = false;
   bool selected = false;
+  bool checked = false;
 };
 
 // 功能：窗口向 MSAA 提供虚拟子节点和默认动作。
-// 生命周期：Host 必须长于返回的 IAccessible；宿主在窗口销毁前释放引用。
+// 生命周期：IAccessible 可由系统持有至窗口关闭之后；宿主析构使旧引用失效。
 class AccessibleHost {
  public:
   virtual ~AccessibleHost() = default;
@@ -35,6 +37,10 @@ class AccessibleHost {
   virtual void AccessibleFocus(int action_id) = 0;
   virtual std::wstring AccessibleWindowName() const = 0;
   virtual HWND AccessibleHwnd() const = 0;
+  std::weak_ptr<const int> AccessibleLifetime() const { return lifetime_; }
+
+ private:
+  std::shared_ptr<const int> lifetime_ = std::make_shared<const int>(0);
 };
 
 // 功能：创建引用计数为 1 的 IAccessible；调用方用 Release 释放。

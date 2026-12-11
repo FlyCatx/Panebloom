@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -19,6 +20,7 @@ struct WidgetCardTokens;
 
 namespace dw::widget {
 struct HitRegion;
+struct BuildResult;
 }
 
 namespace dw::app {
@@ -48,6 +50,8 @@ struct SceneContext {
   bool wallpaper_backdrop = false;
   // 组件配色跟随 UI 的 system/dark/light 偏好；浅色模式使用浅蓝玻璃底和深色字。
   bool widget_light_mode = false;
+  bool high_contrast = false;
+  std::function<widget::BuildResult(const config::Widget&)> build_child;
   const ui::WidgetCardTokens* card_tokens = nullptr;
   // AI 会话只读视图（ai::ChatView）；为空时组件显示未配置状态。
   const void* ai_view = nullptr;
@@ -67,7 +71,8 @@ struct SceneContext {
 // window is dirty; reads immutable in-memory content and never touches files,
 // PDH or IPC.
 scene::Scene BuildWidgetScene(const SceneContext& context,
-                              std::vector<widget::HitRegion>* hits = nullptr);
+                              std::vector<widget::HitRegion>* hits = nullptr,
+                              int64_t* next_update_ms = nullptr);
 
 // Milliseconds until this widget needs another frame. 0 means no timed update.
 int64_t NextWidgetDeadlineMs(const config::Widget& widget, int64_t now_unix_ms);

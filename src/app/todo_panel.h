@@ -20,7 +20,7 @@ class TodoPanel final : public runtime::PanelInstance {
  public:
   TodoPanel(content::Store* store, std::string list_id,
             ui::ThemePreference theme, std::string accent,
-            std::function<void()> on_content_changed);
+            std::function<void()> on_content_changed, std::string date = {});
   ~TodoPanel() override;
 
   bool Open(const runtime::PanelSpec& spec, std::function<void()> on_closed,
@@ -51,6 +51,7 @@ class TodoPanel final : public runtime::PanelInstance {
 
   content::Store* store_ = nullptr;
   std::string list_id_;
+  std::string date_;
   ui::ThemePreference theme_;
   std::string accent_;
   std::string status_;

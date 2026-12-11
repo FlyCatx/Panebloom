@@ -6,10 +6,9 @@ $ErrorActionPreference = 'Stop'
 $script:RepoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $script:DefaultArtifactsRoot = Join-Path (Split-Path $script:RepoRoot -Parent) 'Desktop-widget-local'
 
-# The .NET NativeAOT Windows link step calls vswhere.exe to locate MSVC. A normal
-# PowerShell session usually lacks the Visual Studio Installer directory, so a
-# clean build fails there. Add it to PATH for this script process only; the
-# system environment and a Developer PowerShell prompt are not required.
+# The Visual Studio Installer directory is needed when the build locates the
+# MSVC toolchain through vswhere. Add it to PATH for this script process only;
+# the system environment and a Developer PowerShell prompt are not required.
 $script:VsInstallerDir = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer'
 if ((Test-Path -LiteralPath (Join-Path $script:VsInstallerDir 'vswhere.exe')) -and
     (($env:PATH -split ';') -notcontains $script:VsInstallerDir)) {

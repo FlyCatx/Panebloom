@@ -75,7 +75,7 @@ BuildResult BuildBattery(const UiContext& context) {
             ThemeMuted(context), "center");
     return result;
   }
-  if (context.columns == 1 && context.rows == 1) {
+  if (context.height < 95) {
     AddText(&result.scene, 0, context.height * 0.2, context.width, context.height * 0.45,
             std::to_string(static_cast<int>(std::lround(value))) + "%", context.height * 0.24,
             600, ThemeText(context), "center");
@@ -116,47 +116,36 @@ BuildResult BuildToggle(const UiContext& context) {
   const Settings settings(*context.widget);
   const std::string kind = settings.GetString("kind", "mute", 24);
   const system::AudioSnapshot* audio = Audio(context);
-  bool on = false;
-  std::string label;
-  if (kind == "mute") {
-    on = audio && audio->valid && audio->muted;
-    label = i18n::T(i18n::S::kControlMute);
-  } else if (kind == "volume") {
-    on = audio && audio->valid && !audio->muted && audio->volume > 0.01f;
-    label = i18n::T(i18n::S::kControlVolume);
-  } else if (kind == "brightness") {
-    const system::BrightnessSnapshot* brightness = Brightness(context);
-    on = brightness && brightness->valid && brightness->percent > 50;
-    label = i18n::T(i18n::S::kControlBrightness);
-    if (brightness && brightness->valid) {
-      label += " " + std::to_string(brightness->percent) + "%";
-    }
-  } else {
-    label = settings.GetString("label", kind, 32);
-    on = settings.GetBool("state", false);
+  const system::BrightnessSnapshot* brightness = Brightness(context);
+  const bool audio_kind = kind == "mute" || kind == "volume";
+  const bool brightness_kind = kind == "brightness";
+  const bool settings_link = kind == "wifi" || kind == "bluetooth";
+  const bool supported = settings_link || (audio_kind && audio && audio->valid) ||
+                         (brightness_kind && brightness && brightness->valid);
+  using i18n::S;
+  const std::string label = i18n::T(kind == "mute" ? S::kControlMute
+      : (kind == "volume" ? S::kControlVolume : (brightness_kind ? S::kControlBrightness
+      : (kind == "wifi" ? S::kControlWifi : S::kControlBluetooth))));
+  const double inset = CardInset(context);
+  const double width = context.width - 2 * inset;
+  const double title_height = std::min(25.0, (context.height - 2 * inset) * 0.5);
+  AddCardText(&result, context, inset, inset, width, title_height, label,
+              12, 600, ThemeText(context), "center");
+  std::string value = i18n::T(S::kToggleUnsupported);
+  if (settings_link) {
+    value = i18n::T(S::kCommonSettings);
+  } else if (supported && brightness_kind) {
+    value = std::to_string(brightness->percent) + "%";
+  } else if (supported) {
+    value = audio->muted ? i18n::T(S::kControlMute)
+                         : std::to_string(static_cast<int>(std::lround(audio->volume * 100))) + "%";
   }
-  const double padding = 10.0;
-  const double cx = context.width / 2.0;
-  const double cy = context.height / 2.0;
-  if (context.columns == 1) {
-    AddCircle(&result.scene, cx, cy - 6, context.width * 0.24,
-              on ? ThemeAccent(context) : RGBA(0xFFFFFF18));
-    AddSvgIcon(&result.scene, cx - 9, cy - 15, 18, 18, on ? "check" : "circle",
-               on ? RGBA(0xFFFFFFFF) : ThemeMuted(context));
+  AddCardText(&result, context, inset, inset + title_height, width,
+              context.height - 2 * inset - title_height, value, 18, 650,
+              supported ? ThemeAccent(context) : ThemeMuted(context), "center");
+  if (supported) {
     AddHit(&result, 0, 0, context.width, context.height, "toggle.flip:" + kind, label);
-    return result;
   }
-  AddText(&result.scene, padding, padding, context.width - 2 * padding, 22, label, 12, 600,
-          ThemeText(context));
-  AddRoundRect(&result.scene, padding, cy, context.width - 2 * padding, 34, 10,
-               on ? RGBA(0x3B82F63A) : RGBA(0xFFFFFF14));
-  AddCircle(&result.scene, on ? context.width - padding - 17 : padding + 17, cy + 17, 12,
-            on ? ThemeAccent(context) : RGBA(0xFFFFFF30));
-  AddText(&result.scene, padding + 34, cy + 6, context.width - 2 * padding - 68, 22,
-          on ? i18n::T(i18n::S::kToggleOn) : i18n::T(i18n::S::kToggleOff), 11, 400,
-          ThemeMuted(context), "center");
-  AddHit(&result, 0, 0, context.width, context.height, "toggle.flip:" + kind, label);
-  result.next_update_ms = 2000;
   return result;
 }
 
@@ -353,14 +342,16 @@ BuildResult BuildFolder(const UiContext& context) {
     AddSvgIcon(&result.scene, padding + 2, y + (row_height - 14) / 2, 14, 14,
                entry.directory ? "folder" : "file",
                entry.directory ? ThemeAccent(context) : ThemeMuted(context));
-    AddText(&result.scene, padding + 20, y, context.width - padding * 2 - 80, row_height,
-            entry.name, 11, 400, ThemeText(context), "left", false);
+    const double size_width = !entry.directory && context.columns >= 4 ? 65 : 0;
+    AddCardText(&result, context, padding + 20, y,
+                context.width - padding * 2 - 20 - size_width, row_height,
+                entry.name, 11, 400, ThemeText(context));
     if (!entry.directory && context.columns >= 4) {
       AddText(&result.scene, context.width - padding - 62, y, 62, row_height,
               FormatSize(entry.size), 9.5, 400, ThemeMuted(context), "right", false);
     }
     AddHit(&result, padding, y, context.width - 2 * padding, row_height,
-           "folder.open:" + std::to_string(index), entry.name);
+           "folder.open:" + std::to_string(folder->generation) + ":" + std::to_string(index), entry.name);
   }
   if (total == 0) {
     AddText(&result.scene, padding, header, context.width - 2 * padding,
@@ -368,24 +359,23 @@ BuildResult BuildFolder(const UiContext& context) {
             ThemeMuted(context), "center");
   }
   const double footer = context.height - padding - 24;
-  AddText(&result.scene, padding, footer, 80, 24, i18n::T(i18n::S::kFolderParent), 10, 400,
-          ThemeMuted(context));
-  AddHit(&result, padding, footer, 80, 24, "folder.up", i18n::T(i18n::S::kFolderParent));
-  AddText(&result.scene, padding + 84, footer, 80, 24, i18n::T(i18n::S::kFolderRefresh), 10,
-          400, ThemeMuted(context));
-  AddHit(&result, padding + 84, footer, 80, 24, "folder.refresh",
-         i18n::T(i18n::S::kFolderRefresh));
+  const double width = (context.width - 2 * padding) / (pages > 1 ? 4 : 2);
+  const std::string parent = i18n::T(i18n::S::kFolderParent);
+  const std::string refresh = i18n::T(i18n::S::kFolderRefresh);
+  const auto control = [&](int slot, const std::string& text, const std::string& label,
+                           const char* action) {
+    const double x = padding + slot * width;
+    AddCardText(&result, context, x, footer, width, 24, text, 10, 500,
+                ThemeText(context), "center");
+    AddHit(&result, x, footer, width, 24, action, label);
+  };
+  control(0, parent, parent, "folder.up");
+  control(1, refresh, refresh, "folder.refresh");
   if (pages > 1) {
-    const double controls = context.width - padding - 120.0;
-    AddText(&result.scene, controls, footer, 26, 24, "‹", 13, 600, ThemeText(context),
-            "center");
-    AddHit(&result, controls, footer, 26, 24, "folder.page_prev", "prev");
-    AddText(&result.scene, controls + 24, footer, 64, 24,
-            std::to_string(page + 1) + " / " + std::to_string(pages), 9.5, 400,
-            ThemeMuted(context), "center");
-    AddText(&result.scene, controls + 88, footer, 26, 24, "›", 13, 600, ThemeText(context),
-            "center");
-    AddHit(&result, controls + 88, footer, 26, 24, "folder.page_next", "next");
+    control(2, "\u2039", std::to_string(page + 1) + " / " + std::to_string(pages),
+            "folder.page_prev");
+    control(3, "\u203a", std::to_string(page + 1) + " / " + std::to_string(pages),
+            "folder.page_next");
   }
   return result;
 }
@@ -561,7 +551,8 @@ BuildResult BuildClipboard(const UiContext& context) {
       AddText(&result.scene, context.width - padding - 40, y, 40, row_height,
               i18n::T(i18n::S::kAiCopy), 9.5, 400, ThemeAccent(context), "right", false);
       AddHit(&result, padding, y, context.width - 2 * padding, row_height,
-             "clipboard.copy:" + std::to_string(i), i18n::T(i18n::S::kAiCopy));
+             "clipboard.copy:" + std::to_string(clipboard->generation) + ":" + std::to_string(i),
+             i18n::T(i18n::S::kAiCopy));
     }
   }
   const double footer = context.height - padding - 22;

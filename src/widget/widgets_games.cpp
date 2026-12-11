@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <random>
+#include <numeric>
 #include <vector>
 
 #include "common/json.h"
@@ -72,6 +73,22 @@ BuildResult BuildDice(const UiContext& context) {
   const int count = std::clamp(GetInt(root, "count", 2), 1, 6);
   const int sides = std::clamp(GetInt(root, "sides", 6), 2, 100);
   const std::vector<int> last = IntArray(root, "last", static_cast<size_t>(count));
+  if (context.height < 100) {
+    const int sum = std::accumulate(last.begin(), last.end(), 0);
+    const double inset = CardInset(context);
+    const double width = context.width - inset * 2;
+    const double button_height = 20;
+    const double top = context.height - inset - button_height;
+    AddCardText(&result, context, inset, inset, width, top - inset,
+                sum > 0 ? std::to_string(sum) : std::to_string(count) + "d" + std::to_string(sides),
+                22, 650, ThemeText(context), "center");
+    AddRoundRect(&result.scene, inset, top, width, button_height, 6, RGBA(0x3B82F63A));
+    const std::string label = i18n::T(i18n::S::kDiceRoll);
+    AddCardText(&result, context, inset, top, width, button_height, label, 11, 600,
+                ThemeText(context), "center");
+    AddHit(&result, inset, top, width, button_height, "dice.roll", label);
+    return result;
+  }
   const double padding = 12.0;
   const double header = AddHeader(context, &result, i18n::T(i18n::S::kTypeDice),
                                   std::to_string(count) + "d" + std::to_string(sides));
@@ -139,19 +156,14 @@ bool Move2048(std::vector<int>* board, int direction, int* gained) {
   for (int index = 0; index < 4; ++index) {
     std::vector<int> line;
     for (int i = 0; i < 4; ++i) {
-      if (direction == 0) line.push_back((*board)[index * 4 + i]);
-      if (direction == 1) line.push_back((*board)[index * 4 + (3 - i)]);
-      if (direction == 2) line.push_back((*board)[i * 4 + index]);
-      if (direction == 3) line.push_back((*board)[(3 - i) * 4 + index]);
+      const int cell = direction < 2 ? index * 4 + i : i * 4 + index;
+      line.push_back((*board)[static_cast<size_t>(cell)]);
     }
     const bool reverse = direction == 1 || direction == 3;
-    std::vector<int> moved = SlideLine(line, reverse, &changed, gained);
+    const std::vector<int> moved = SlideLine(line, reverse, &changed, gained);
     for (int i = 0; i < 4; ++i) {
-      const int value = moved[static_cast<size_t>(i)];
-      if (direction == 0) (*board)[index * 4 + i] = value;
-      if (direction == 1) (*board)[index * 4 + (3 - i)] = value;
-      if (direction == 2) (*board)[i * 4 + index] = value;
-      if (direction == 3) (*board)[(3 - i) * 4 + index] = value;
+      const int cell = direction < 2 ? index * 4 + i : i * 4 + index;
+      (*board)[static_cast<size_t>(cell)] = moved[static_cast<size_t>(i)];
     }
   }
   return changed;
@@ -207,18 +219,16 @@ BuildResult Build2048(const UiContext& context) {
   if (!ParseRoot(*context.widget, &document, &error)) return result;
   cJSON* root = document.root();
   std::vector<int> board = IntArray(root, "board", 16);
-  if (std::all_of(board.begin(), board.end(), [](int value) { return value == 0; })) {
-    Spawn2048(&board);
-    Spawn2048(&board);
-  }
+  const bool started = std::any_of(board.begin(), board.end(), [](int value) { return value > 0; });
   const bool won = GetBool(root, "won", false);
   const bool lost = GetBool(root, "lost", false);
   const int score = GetInt(root, "score", 0);
   const double padding = 10.0;
-  const double header = AddHeader(context, &result, "2048",
-                                  std::to_string(score));
+  AddCardText(&result, context, padding, 8, context.width - 70, 22,
+              "2048 · " + std::to_string(score), 12, 600, ThemeText(context));
+  const double header = 34;
   const double board_size = std::min(context.width - 2 * padding,
-                                     context.height - header - 12);
+                                     context.height - header - 30);
   const double tile = (board_size - 5 * 4.0) / 4.0;
   const double left = (context.width - board_size) / 2.0;
   const double top = header;
@@ -242,12 +252,19 @@ BuildResult Build2048(const UiContext& context) {
             won ? i18n::T(i18n::S::kGameWon) : i18n::T(i18n::S::kGameLost), 16, 600,
             RGBA(0xFFFFFFFF), "center");
   }
-  AddHit(&result, left, top, board_size * 0.5, board_size * 0.5, "g2048.up", "up");
-  AddHit(&result, left, top + board_size * 0.5, board_size * 0.5, board_size * 0.5,
-         "g2048.down", "down");
-  AddHit(&result, left, top, board_size * 0.5, board_size, "g2048.left", "left");
-  AddHit(&result, left + board_size * 0.5, top, board_size * 0.5, board_size, "g2048.right",
-         "right");
+  if (started && !lost) {
+    const char* labels[] = {"←", "↑", "↓", "→"};
+    const char* actions[] = {"g2048.left", "g2048.up", "g2048.down", "g2048.right"};
+    const double width = (context.width - padding * 2 - 12) / 4;
+    for (int index = 0; index < 4; ++index) {
+      const double x = padding + index * (width + 4);
+      const double y = context.height - 24;
+      AddRoundRect(&result.scene, x, y, width, 20, 5, RGBA(0x3B82F630));
+      AddCardText(&result, context, x, y, width, 20, labels[index], 13, 600,
+                  ThemeText(context), "center");
+      AddHit(&result, x, y, width, 20, actions[index], labels[index]);
+    }
+  }
   AddRoundRect(&result.scene, context.width - 56, padding, 46, 22, 6, RGBA(0xFFFFFF14));
   AddText(&result.scene, context.width - 56, padding + 3, 46, 16,
           i18n::T(i18n::S::kGameRestart), 9, 400, ThemeText(context), "center");
@@ -314,11 +331,21 @@ BuildResult BuildMinesweeper(const UiContext& context) {
   if (!ParseRoot(*context.widget, &document, &error)) return result;
   Mines state = ReadMines(document.root());
   const double padding = 8.0;
-  const double header = AddHeader(context, &result, i18n::T(i18n::S::kTypeMinesweeper), "");
+  const double header = 34;
+  AddCardText(&result, context, padding, 6, context.width - 86, 24,
+              i18n::T(i18n::S::kTypeMinesweeper), 12, 600, ThemeText(context));
   const double cell_size =
       std::min((context.width - 2 * padding) / state.width,
                (context.height - header - 12) / state.height);
-  if (cell_size < 8.0) return result;
+  if (cell_size < 8.0) {
+    const double width = context.width - 2 * padding;
+    const std::string label = i18n::T(i18n::S::kPropGridSize) + std::string(" 4\u00d74");
+    AddRoundRect(&result.scene, padding, header, width, 25, 6, RGBA(0x3B82F630));
+    AddCardText(&result, context, padding, header, width, 25, label, 11, 600,
+                ThemeText(context), "center");
+    AddHit(&result, padding, header, width, 25, "game.expand", label);
+    return result;
+  }
   const double left = (context.width - state.width * cell_size) / 2.0;
   for (int y = 0; y < state.height; ++y) {
     for (int x = 0; x < state.width; ++x) {
@@ -344,8 +371,11 @@ BuildResult BuildMinesweeper(const UiContext& context) {
                   "center");
         }
       }
-      AddHit(&result, cx, cy, cell_size, cell_size,
-             "mine.cell:" + std::to_string(x) + "," + std::to_string(y), "mine");
+      if (!state.over && !revealed) {
+        const std::string coordinate = std::to_string(x) + "," + std::to_string(y);
+        AddHit(&result, cx, cy, cell_size, cell_size, "mine.cell:" + coordinate,
+               std::to_string(x + 1) + ", " + std::to_string(y + 1));
+      }
     }
   }
   if (state.over) {
@@ -434,12 +464,16 @@ BuildResult BuildTicTacToe(const UiContext& context) {
               value == 1 ? "X" : "O", cell * 0.56, 700,
               value == 1 ? ThemeAccent(context) : RGBA(0xF59E0BFF), "center");
     } else if (!winner && !full && !(vs_ai && turn == 2)) {
-      AddHit(&result, x, y, cell, cell, "ttt.cell:" + std::to_string(i), "cell");
+      AddHit(&result, x, y, cell, cell, "ttt.cell:" + std::to_string(i),
+             std::to_string(i % 3 + 1) + ", " + std::to_string(i / 3 + 1));
     }
   }
   if (winner || full) {
-    AddHit(&result, 0, 0, context.width, context.height, "ttt.new",
-           i18n::T(i18n::S::kGameRestart));
+    const double x = context.width - 54;
+    const std::string label = i18n::T(i18n::S::kGameRestart);
+    AddRoundRect(&result.scene, x, 10, 44, 22, 6, RGBA(0x3B82F630));
+    AddCardText(&result, context, x, 10, 44, 22, label, 10, 600, ThemeText(context), "center");
+    AddHit(&result, x, 10, 44, 22, "ttt.new", label);
   }
   return result;
 }

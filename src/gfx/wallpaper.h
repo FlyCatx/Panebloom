@@ -15,6 +15,8 @@
 #include <string>
 #include <vector>
 
+#include "gfx/glass_params.h"
+#include "gfx/liquid_glass.h"
 #include "gfx/wallpaper_source.h"
 
 namespace dw::scene { struct HostImage; }
@@ -31,6 +33,18 @@ struct GlassEdgeWeights {
   float bottom = 0.0f;
 };
 GlassEdgeWeights ComputeGlassEdgeWeights(float angle_degrees);
+
+// 功能：壁纸在监视器物理像素里的显示矩形。tile 为真时按 width/height 重复。
+struct WallpaperLayout {
+  float x = 0.0f;
+  float y = 0.0f;
+  float width = 0.0f;
+  float height = 0.0f;
+  bool tile = false;
+};
+WallpaperLayout ComputeWallpaperLayout(const WallpaperMonitor& monitor,
+                                       const WallpaperImage& image,
+                                       const std::vector<WallpaperMonitor>& monitors);
 
 class RenderDevice;
 class WallpaperSourceWorker;
@@ -86,27 +100,25 @@ class WallpaperBackdrop {
             std::string* error) const;
 
   // 功能：独立 2x2 液态玻璃预览的真实折射。只在设备上下文可用时执行
-  // DisplacementMap + 分通道色散 + 模糊；失败返回 false 由调用方回退普通壁纸。
-  // 输入仅系统壁纸缓存；不捕获桌面、不使用私有 DWM 入口。缓存按卡片像素尺寸、
-  // 圆角、设备代次复用位移图。
-  struct GlassParams {
-    float blur = 0.0f;
-    float refraction = 10.0f;
-    float dispersion = 1.5f;
-    float tint = 0.18f;
-    float highlight = 0.55f;
-    float light_angle = 45.0f;
-    bool light_mode = false;
-  };
-  // 功能：在绘制事务开始前准备共享高斯与卡片材质；返回可直接合成的位图。
+  // 裁剪 → 高斯 → GlassClone 光学着色；失败返回 false 由调用方回退普通壁纸。
+  // 输入仅系统壁纸缓存；不捕获桌面、不使用私有 DWM 入口。
+  using GlassParams = dw::gfx::GlassParams;
+  // 功能：在绘制事务开始前准备卡片材质；返回可直接合成的位图。
   Microsoft::WRL::ComPtr<ID2D1Bitmap1> PrepareGlass(const RECT& window_px, float dpi,
                      float radius_dip, const GlassParams& params, std::string* error,
                      scene::HostImage* preview = nullptr) const;
   bool DrawGlass(ID2D1RenderTarget* target, const RECT& window_px, float dpi,
                  float card_width_dip, float card_height_dip, float radius_dip,
                  const GlassParams& params, std::string* error) const;
+  // 功能：为设置页生成不依赖桌面壁纸的确定性玻璃预览（白底黑字 + 小玻璃）。
+  // 线程：UI 线程；只做一次 CPU 合成，不查询壁纸、不解码、不进入窗口绘制路径。
+  bool RenderGlassPreview(int width, int height, float radius, const GlassParams& params,
+                          scene::HostImage* output, std::string* error) const;
+
   bool glass_supported() const { return glass_supported_; }
   bool glass_csharp_used() const { return glass_csharp_used_; }
+  bool glass_native_used() const { return glass_native_used_; }
+  const char* glass_backend() const { return glass_backend_.c_str(); }
 
   const char* status_code() const { return status_.c_str(); }
   uint64_t build_count() const { return build_count_; }
@@ -123,6 +135,8 @@ class WallpaperBackdrop {
     RECT rect{};
     std::wstring key;
     Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
+    // 未模糊的合成源，只供原生玻璃裁剪/高斯使用；普通背景仍读 bitmap。
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1> source;
     uint64_t bytes = 0;
     uint64_t last_used = 0;
   };
@@ -134,6 +148,7 @@ class WallpaperBackdrop {
     std::shared_ptr<const WallpaperImage> image;
     uint64_t fingerprint = 0;
     Microsoft::WRL::ComPtr<ID2D1Bitmap> blurred;
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1> source;
   };
   std::wstring LiveMonitorKey(const RECT& rect) const;
   const WallpaperImage* FindLiveImage(const WallpaperMonitor& monitor) const;
@@ -162,27 +177,23 @@ class WallpaperBackdrop {
   uint64_t use_counter_ = 0;
   uint64_t build_count_ = 0;
   uint64_t resident_bytes_ = 0;
-  uint64_t budget_bytes_ = 48ull * 1024ull * 1024ull;
+  // 普通背景和原生玻璃各持有一份源/模糊纹理；预算按两块纹理估算。
+  uint64_t budget_bytes_ = 96ull * 1024ull * 1024ull;
   std::function<void()> completion_;
   std::unique_ptr<WallpaperSourceWorker> worker_;
   WallpaperSource source_;
   std::vector<WallpaperMonitor> monitors_;
   std::map<std::wstring, std::shared_ptr<BackdropEntry>> textures_;
   std::vector<std::wstring> active_keys_;
-  mutable Microsoft::WRL::ComPtr<ID2D1DeviceContext> glass_context_;
-  mutable uint64_t glass_context_generation_ = 0;
   mutable bool glass_supported_ = false;
   mutable bool glass_csharp_used_ = false;
-  // C# NativeAOT 已绘制卡片的 D2D 上传缓存；来源、设备或几何变化时失效。
-  struct GlassBitmap {
-    Microsoft::WRL::ComPtr<ID2D1Bitmap1> bitmap;
-    uint64_t source_stamp = 0;
-    uint64_t last_used = 0;
-  };
-  mutable std::map<std::wstring, GlassBitmap> glass_frames_;
-  mutable std::vector<uint8_t> glass_scratch_;
-  mutable uint64_t glass_use_ = 0;
-  mutable uint64_t glass_frame_bytes_ = 0;
+  mutable bool glass_native_used_ = false;
+  mutable std::string glass_backend_ = "wallpaper";
+  // 当前调试版 GlassClone 材质：组件背景与设置页预览共用同一实现。
+  mutable LiquidGlassMaterial liquid_glass_;
+  // 设置页预览的确定性合成缓存：键包含尺寸、半径、参数哈希和设备代次。
+  mutable std::wstring glass_preview_key_;
+  mutable std::vector<uint8_t> glass_preview_bgra_;
   // 动态壁纸：宿主会话、最近帧与诊断状态。只在 UI 线程访问。
   std::unique_ptr<WallpaperFrameCapturer> live_capturer_;
   std::unique_ptr<WallpaperFrameDownsampler> live_downsampler_;

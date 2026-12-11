@@ -270,6 +270,24 @@ BuildResult BuildGoal(const UiContext& context) {
     AddHit(&result, 0, 0, context.width, context.height, "goal.inc", title);
     return result;
   }
+  if (context.height < 96) {
+    const double width = context.width - 2 * padding;
+    const std::string value = std::to_string(static_cast<int>(std::lround(progress * 100))) + "%";
+    AddCardText(&result, context, padding, 4, width - 24, 16, title, 10, 500,
+                ThemeMuted(context));
+    AddCardText(&result, context, padding, 20, width - 24, 23, value, 20, 650,
+                ThemeText(context));
+    AddRoundRect(&result.scene, padding, context.height - 12, width, 5, 2, RGBA(0xFFFFFF22));
+    AddRoundRect(&result.scene, padding, context.height - 12, width * progress, 5, 2,
+                 ThemeAccent(context));
+    AddRoundRect(&result.scene, context.width - padding - 21, 15, 21, 24, 5,
+                 RGBA(0x3B82F630));
+    AddCardText(&result, context, context.width - padding - 21, 15, 21, 24, "+", 15, 600,
+                ThemeText(context), "center");
+    AddHit(&result, context.width - padding - 21, 15, 21, 24, "goal.inc",
+           i18n::T(i18n::S::kGoalIncrease));
+    return result;
+  }
   const double header = AddHeader(context, &result, title,
                                   std::to_string(static_cast<int>(std::lround(progress * 100))) +
                                       "%");

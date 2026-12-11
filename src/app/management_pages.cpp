@@ -19,6 +19,7 @@
 #include "cJSON.h"
 #include "i18n/localization.h"
 #include "layout/grid.h"
+#include "gfx/scene_painter.h"
 #include "ui/ui_standard.h"
 #include "widget/registry.h"
 #include "widget/widget_settings.h"
@@ -31,7 +32,6 @@ using ui::RectF;
 constexpr int kLibSearchEdit = 20001;
 constexpr int kSchemeNameEdit = 20002;
 constexpr int kLibScreen = 20011;
-constexpr int kLibSizeBase = 20200;
 constexpr int kSchemeApplyBase = 20310;
 constexpr int kSchemeExportBase = 20350;
 constexpr int kSchemeImport = 20370;
@@ -683,7 +683,7 @@ float ManagementWindow::RenderLibraryPage(ui::Canvas& canvas, const RectF& viewp
   const float gap = 12.0f;
   const int columns = viewport.Width() > 760.0f ? 3 : 2;
   const float card_width = (viewport.Width() - gap * (columns - 1)) / columns;
-  const float card_height = 138.0f;
+  const float card_height = 176.0f;
   for (size_t i = 0; i < library_visible_.size(); ++i) {
     const widget::WidgetDefinition* definition = widget::Find(library_visible_[i]);
     if (!definition) continue;
@@ -704,16 +704,44 @@ float ManagementWindow::RenderLibraryPage(ui::Canvas& canvas, const RectF& viewp
                     RectF{card.left + 12.0f, card.top + 10.0f, card.right - 12.0f,
                           card.top + 34.0f},
                     title, palette.text);
-    canvas.DrawText(W(definition->type_name),
-                    RectF{card.left + 12.0f, card.top + 32.0f, card.right - 12.0f,
-                          card.top + 50.0f},
-                    ui::CaptionStyle(tokens()), palette.secondary);
-    canvas.DrawText(W(SizeListText(*definition)),
-                    RectF{card.left + 12.0f, card.top + 54.0f, card.right - 12.0f,
-                          card.top + 96.0f},
-                    ui::CaptionStyle(tokens()), palette.secondary);
     const bool supported = SpanSupported(*definition, library_size_columns_,
                                          library_size_rows_);
+    if (selected && supported) {
+      canvas.DrawText(WF(i18n::S::kLibraryPreview),
+                      RectF{card.left + card.Width() * 0.56f, card.top + 10, card.right - 8, card.top + 34},
+                      ui::CaptionStyle(tokens()), palette.secondary);
+    }
+    if (selected && supported && render_device_ &&
+        card.top < viewport.bottom && card.bottom > viewport.top) {
+      const auto preview = host_->BuildLibraryPreview(definition->type, screen_id_,
+          {library_size_columns_, library_size_rows_});
+      if (preview.width > 0 && preview.height > 0) {
+        const float width = static_cast<float>(preview.width);
+        const float height = static_cast<float>(preview.height);
+        const float scale = std::min({1.0f, (card.Width() - 24) / width, 100.0f / height});
+        if (scale > 0) {
+          const float x = card.left + (card.Width() - width * scale) / 2;
+          const float top = card.top + 36 + (100 - height * scale) / 2;
+          auto* target = canvas.target();
+          D2D1::Matrix3x2F original;
+          target->GetTransform(&original);
+          canvas.PushRoundClip({x, top, x + width * scale, top + height * scale},
+                              ui::kWidgetCornerRadius * scale);
+          target->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale) *
+                               D2D1::Matrix3x2F::Translation(x, top) * original);
+          gfx::ScenePainter painter(*render_device_, target, {},
+                                    static_cast<float>(GetDpiForWindow(hwnd_)));
+          painter.DrawCommands(preview.scene, nullptr);
+          target->SetTransform(original);
+          canvas.PopRoundClip();
+        }
+      }
+    } else {
+      canvas.DrawText(W(SizeListText(*definition)),
+                      RectF{card.left + 12.0f, card.top + 54.0f, card.right - 12.0f,
+                            card.top + 96.0f},
+                      ui::CaptionStyle(tokens()), palette.secondary);
+    }
     const std::wstring size_label =
         std::to_wstring(library_size_columns_) + L"×" + std::to_wstring(library_size_rows_);
     AddHit(kLibTypeBase + static_cast<int>(i), card,
@@ -1458,7 +1486,8 @@ bool ManagementWindow::HandlePageAction(int id) {
       return true;
     }
     const std::string screen = screen_id_.empty() ? screens.front().id : screen_id_;
-    if (!host_->AddWidgetOnScreen(definition->type, screen, &error)) {
+    const layout::Span span{library_size_columns_, library_size_rows_};
+    if (!host_->AddWidgetOnScreen(definition->type, screen, span, &error)) {
       page_status_ = error;
       page_status_error_ = true;
     } else {

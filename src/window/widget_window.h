@@ -11,11 +11,13 @@
 #include "calendar/calendar_model.h"
 
 #include "config/config.h"
+#include "config/settings.h"
 #include "data/data.h"
 #include "gfx/render_device.h"
 #include "gfx/surface.h"
 #include "gfx/wallpaper.h"
 #include "scene/scene.h"
+#include "ui/accessibility.h"
 #include "window/monitor.h"
 #include "widget/widget_ui.h"
 
@@ -37,7 +39,7 @@ struct WindowCallbacks {
   std::function<void(WidgetWindow*, int dx, int dy)> on_nudge;
 };
 
-class WidgetWindow {
+class WidgetWindow : private ui::AccessibleHost {
  public:
   WidgetWindow();
   ~WidgetWindow();
@@ -69,10 +71,12 @@ class WidgetWindow {
   void SetPluginScene(std::shared_ptr<const scene::Scene> scene_value, std::string status,
                       uint64_t generation);
   void SetPluginStatus(const std::string& status);
-  using SceneProvider = std::function<scene::Scene(std::vector<widget::HitRegion>*)>;
+  using SceneProvider = std::function<scene::Scene(std::vector<widget::HitRegion>*, int64_t*)>;
   void SetSceneProvider(SceneProvider provider);
   // 功能：从上次成功显示的场景命中区取动作，坐标为客户区 DIP。
   std::string SceneActionAt(double x, double y) const;
+  void FocusControls();
+
   // 功能：为带时钟绑定的模板设置按需刷新周期；0 表示使用组件默认截止时间。
   void SetSceneRefreshInterval(int64_t interval_ms) { scene_refresh_ms_ = interval_ms; }
   // Applies an already-validated widget/theme update without recreating the
@@ -80,6 +84,8 @@ class WidgetWindow {
   // are handled by the host.
   void ApplyWidget(const config::Widget& widget, const config::Theme& theme);
   void SetWallpaper(gfx::WallpaperBackdrop* wallpaper) { wallpaper_ = wallpaper; }
+  // 全局材质默认值；不覆盖液态玻璃组件自己的 mode 开关。
+  void SetGlobalGlass(const config::GlassPreferences& preferences);
   void SetLightMode(bool enabled) {
     if (light_mode_ == enabled) return;
     light_mode_ = enabled;
@@ -100,7 +106,9 @@ class WidgetWindow {
   void SetInlineHost(HWND host);
   void LayoutInlineHost();
 
-  static gfx::WallpaperBackdrop::GlassParams GlassSettings(const config::Widget& widget);
+  static gfx::WallpaperBackdrop::GlassParams GlassSettings(
+      const config::Widget& widget,
+      const config::GlassPreferences* global = nullptr);
   HWND hwnd() const { return hwnd_; }
   const config::Widget& config() const { return widget_; }
   const config::Theme& theme() const { return theme_; }
@@ -154,6 +162,17 @@ class WidgetWindow {
   std::shared_ptr<const data::Snapshot> data_;
   std::shared_ptr<const scene::Scene> plugin_scene_;
   SceneProvider scene_provider_;
+  // 功能：将最近一次呈现的命中区暴露给键盘与 MSAA。
+  int AccessibleChildCount() const override;
+  bool AccessibleChild(int index, ui::AccessibleNode* node) const override;
+  bool AccessibleHitTest(float x, float y, int* action_id) const override;
+  void AccessibleInvoke(int action_id) override;
+  void AccessibleFocus(int action_id) override;
+  std::wstring AccessibleWindowName() const override;
+  HWND AccessibleHwnd() const override { return hwnd_; }
+  std::string focused_action_;
+  std::string pressed_action_;
+
   std::vector<widget::HitRegion> scene_hits_;
   int64_t scene_refresh_ms_ = 0;
   std::string plugin_status_ = "starting";
@@ -174,6 +193,7 @@ class WidgetWindow {
   bool rendering_ = false;
   bool destroying_ = false;
   bool last_ok_ = true;
+  config::GlassPreferences global_glass_;
   gfx::WallpaperBackdrop::GlassParams glass_params_;
   bool plain_glass_ = false;
   bool glass_logged_ = false;

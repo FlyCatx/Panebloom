@@ -59,6 +59,9 @@ TEST_CASE(SettingsPersistLocaleWeekStartAndFlags) {
   settings.ui_theme = "dark";
   settings.ui_accent = "#8E5CFF";
   settings.ui_material = "solid";
+  settings.glass.mode = "plain";
+  settings.glass.blur = 31.0;
+  settings.glass.background_opacity = 0.42;
   CHECK(settings.Save(&error));
   CHECK(settings.revision > 0);
   config::UserSettings reloaded;
@@ -71,6 +74,9 @@ TEST_CASE(SettingsPersistLocaleWeekStartAndFlags) {
   CHECK(reloaded.welcome_note_created);
   CHECK_EQ(reloaded.ui_theme, std::string("dark"));
   CHECK_EQ(reloaded.ui_accent, std::string("#8E5CFF"));
+  CHECK_EQ(reloaded.glass.mode, std::string("plain"));
+  CHECK_NEAR(reloaded.glass.blur, 31.0, 0.001);
+  CHECK_NEAR(reloaded.glass.background_opacity, 0.42, 0.001);
   // 旧材质字段只兼容读取；保存时丢弃，不再影响渲染。
   CHECK_EQ(reloaded.ui_material, std::string("system"));
   std::string saved;

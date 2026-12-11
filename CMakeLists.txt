@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(DesktopWidget VERSION 0.4.5 LANGUAGES C CXX)
+project(DesktopWidget VERSION 0.7.0 LANGUAGES C CXX)
 
 enable_testing()
 
@@ -114,6 +114,8 @@ add_library(dw_gfx STATIC
   src/gfx/image_decode.cpp
   src/gfx/image_asset.cpp
   src/gfx/host_image_cache.cpp
+  src/gfx/liquid_glass.cpp
+  src/gfx/liquid_glass_effect.cpp
   src/gfx/wallpaper.cpp
   src/gfx/wallpaper_source.cpp
   src/gfx/wallpaper_host.cpp
@@ -222,33 +224,6 @@ dw_set_first_party_warnings(plugin_worker)
 
 set(DW_RUNTIME_DIR "${CMAKE_BINARY_DIR}/bin/$<CONFIG>")
 
-# Wallpaper refraction and Gaussian filtering use a C# NativeAOT library.
-# NativeAOT keeps CLR startup and managed code out of the render loop; C++ loads
-# this versioned C ABI on demand and falls back to the normal wallpaper blur.
-get_filename_component(DW_LOCAL_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../Desktop-widget-local" ABSOLUTE)
-find_program(DW_DOTNET_EXECUTABLE dotnet
-  HINTS "${DW_LOCAL_ROOT}/tooling/dotnet10" "${DW_LOCAL_ROOT}/tooling/dotnet10/x64")
-if(NOT DW_DOTNET_EXECUTABLE)
-  message(FATAL_ERROR "The .NET 10 SDK is required to build the C# glass material module.")
-endif()
-set(DW_GLASS_PUBLISH_DIR "${CMAKE_BINARY_DIR}/managed/glass-material")
-set(DW_GLASS_BUILD_DIR "${CMAKE_BINARY_DIR}/managed/glass-build")
-set(DW_GLASS_MATERIAL_DLL "${DW_GLASS_PUBLISH_DIR}/GlassMaterial.dll")
-add_custom_command(
-  OUTPUT "${DW_GLASS_MATERIAL_DLL}"
-  COMMAND "${DW_DOTNET_EXECUTABLE}" publish
-          "${CMAKE_CURRENT_SOURCE_DIR}/src/managed/glass_material/GlassMaterial.csproj"
-          --configuration Release --runtime win-x64 --output "${DW_GLASS_PUBLISH_DIR}"
-          "-p:BaseIntermediateOutputPath=${DW_GLASS_BUILD_DIR}/obj/"
-          "-p:BaseOutputPath=${DW_GLASS_BUILD_DIR}/bin/"
-  DEPENDS
-    src/managed/glass_material/GlassMaterial.csproj
-    src/managed/glass_material/GlassRenderer.cs
-  WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-  COMMENT "Publishing the C# NativeAOT glass material"
-  VERBATIM
-)
-add_custom_target(dw_glass_material DEPENDS "${DW_GLASS_MATERIAL_DLL}")
 set(DW_PLUGIN_DIR "${CMAKE_BINARY_DIR}/bin/$<CONFIG>/plugins")
 set_target_properties(plugin_worker PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${DW_RUNTIME_DIR}")
 
@@ -416,6 +391,7 @@ dw_set_first_party_warnings(dw_live_wallpaper_probe)
 add_executable(desktop_widget WIN32
   src/app/main.cpp
   resources/app.rc
+  third_party/liquidglass_clone/liquidglass_clone.rc
 )
 target_include_directories(desktop_widget PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -423,12 +399,6 @@ target_include_directories(desktop_widget PRIVATE
 )
 target_link_libraries(desktop_widget PRIVATE dw_app)
 set_target_properties(desktop_widget PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${DW_RUNTIME_DIR}")
-add_dependencies(desktop_widget dw_glass_material)
-add_custom_command(TARGET desktop_widget POST_BUILD
-  COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-          "${DW_GLASS_MATERIAL_DLL}" "$<TARGET_FILE_DIR:desktop_widget>/GlassMaterial.dll"
-  VERBATIM
-)
 # 运行期只读取一次类型化视觉参数；资源随程序目录分发，不依赖源码树。
 add_custom_command(TARGET desktop_widget POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:desktop_widget>/resources"
@@ -527,6 +497,7 @@ if(DW_BUILD_TESTS)
   add_executable(dw_gfx_tests
     tests/gfx/main.cpp
     tests/gfx/gfx_tests.cpp
+    third_party/liquidglass_clone/liquidglass_clone.rc
   )
   target_include_directories(dw_gfx_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
   target_link_libraries(dw_gfx_tests PRIVATE
@@ -542,12 +513,6 @@ if(DW_BUILD_TESTS)
     ole32
   )
   set_target_properties(dw_gfx_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${DW_RUNTIME_DIR}")
-  add_dependencies(dw_gfx_tests dw_glass_material)
-  add_custom_command(TARGET dw_gfx_tests POST_BUILD
-    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-            "${DW_GLASS_MATERIAL_DLL}" "$<TARGET_FILE_DIR:dw_gfx_tests>/GlassMaterial.dll"
-    VERBATIM
-  )
   dw_set_first_party_warnings(dw_gfx_tests)
   add_test(NAME gfx COMMAND dw_gfx_tests
     --repo "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -627,7 +592,6 @@ endif()
 # ---------------------------------------------------------------------------
 # Install / staging whitelist. Never zip a build directory directly.
 install(TARGETS desktop_widget plugin_worker RUNTIME DESTINATION .)
-install(FILES "${DW_GLASS_MATERIAL_DLL}" DESTINATION .)
 install(TARGETS sample_rect RUNTIME DESTINATION plugins/sample_rect)
 install(TARGETS sample_cpp RUNTIME DESTINATION plugins/sample_cpp)
 install(FILES

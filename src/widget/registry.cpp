@@ -110,7 +110,7 @@ std::vector<WidgetDefinition> BuildDefinitions() {
   add(WidgetType::kGroup, "group", i18n::S::kTypeGroup, Category::kContainers,
       {{4, 2}, {4, 4}}, {4, 2});
   add(WidgetType::kGlass, "glass", i18n::S::kTypeGlass, Category::kVisual,
-      {{1, 1}, {1, 2}, {2, 1}, {2, 2}}, {2, 2});
+      {{1, 1}, {1, 2}, {2, 1}, {2, 2}, {2, 4}, {4, 2}, {4, 4}}, {2, 2});
 
   add(WidgetType::kRect, "rect", i18n::S::kTypeRect, Category::kLegacy,
       {{1, 1}, {2, 1}, {2, 2}, {4, 2}, {4, 4}}, {2, 2}, true);

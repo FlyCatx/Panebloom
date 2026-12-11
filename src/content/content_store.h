@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace dw::content {
@@ -66,6 +67,9 @@ struct TrashEntry {
 class Store {
  public:
   Store() = default;
+  // 功能：以只读局部对象构造固定组件预览；调用方无需加载或保存配置。
+  Store(std::vector<Note> notes, std::vector<TaskList> lists, std::vector<Task> tasks)
+      : notes_(std::move(notes)), lists_(std::move(lists)), tasks_(std::move(tasks)) {}
   ~Store() = default;
   Store(const Store&) = delete;
   Store& operator=(const Store&) = delete;

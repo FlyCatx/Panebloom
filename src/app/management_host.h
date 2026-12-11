@@ -17,6 +17,12 @@ class Service;
 
 namespace dw::app {
 
+struct LibraryPreview {
+  scene::Scene scene;
+  double width = 0;
+  double height = 0;
+};
+
 struct PluginSummary {
   std::string id;
   std::string version;
@@ -58,10 +64,15 @@ class ManagementHost {
 
   virtual bool ApplyWidget(const config::Widget& widget, std::string* error) = 0;
   virtual scene::Scene BuildWidgetPreview(const config::Widget& draft) = 0;
+  // 全局材质设置页的单一最大预览；使用与桌面相同的玻璃绘制入口。
+  virtual scene::Scene BuildGlassPreview(const config::Widget& style, int width,
+                                         int height) = 0;
   virtual void UpdateWidgetPreviewSize(config::Widget* draft) const = 0;
   virtual bool AddWidget(config::WidgetType type, std::string* error) = 0;
   virtual bool AddWidgetOnScreen(config::WidgetType type, const std::string& screen_id,
-                                 std::string* error) = 0;
+                         const layout::Span& span, std::string* error) = 0;
+  virtual LibraryPreview BuildLibraryPreview(config::WidgetType type, const std::string& screen_id,
+                                     const layout::Span& span) const = 0;
   virtual bool SetWidgetPlacement(const std::string& id, const std::string& screen_id,
                                   const std::string& region_id,
                                   const layout::Placement& placement,

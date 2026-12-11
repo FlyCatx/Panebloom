@@ -75,24 +75,28 @@ BuildResult BuildLinks(const UiContext& context) {
   AddPanel(context, &result);
   const std::vector<Link> links = ParseLinks(context.widget->settings_json);
   const double padding = 12.0;
+  if (context.height < 90) {
+    const std::string label = links.empty() ? i18n::T(i18n::S::kLinksAdd)
+                                            : links.front().name;
+    const double width = context.width - 2 * padding;
+    const double icon_size = std::min(context.width, context.height) * 0.30;
+    AddSvgIcon(&result.scene, (context.width - icon_size) / 2, context.height * 0.20,
+               icon_size, icon_size, "launch", ThemeAccent(context));
+    AddCardText(&result, context, padding, context.height * 0.55, width,
+                context.height * 0.30, label, 11, 600, ThemeText(context), "center");
+    AddHit(&result, 0, 0, context.width, context.height,
+           links.empty() ? "links.manage" : "links.open:0", label);
+    return result;
+  }
   const double header = AddHeader(context, &result, i18n::T(i18n::S::kTypeLinks),
                                   std::to_string(links.size()));
   if (links.empty()) {
-    AddText(&result.scene, padding, header, context.width - 2 * padding,
-            context.height - header - padding, i18n::T(i18n::S::kLinksEmpty), 12, 400,
-            ThemeMuted(context), "center");
-    AddHit(&result, padding, header, context.width - 2 * padding, 32, "links.manage",
-           i18n::T(i18n::S::kLinksAdd));
-    return result;
-  }
-  if (context.columns == 1 && context.rows == 1) {
-    const double icon_size = std::min(context.width, context.height) * 0.32;
-    AddSvgIcon(&result.scene, (context.width - icon_size) / 2, context.height * 0.23,
-               icon_size, icon_size, "launch", ThemeAccent(context));
-    AddText(&result.scene, 0, context.height * 0.62, context.width, context.height * 0.24,
-            std::to_string(links.size()), context.height * 0.14, 600, ThemeText(context),
-            "center");
-    AddHit(&result, 0, 0, context.width, context.height, "links.open:0", links.front().name);
+    const std::string label = i18n::T(i18n::S::kLinksAdd);
+    AddCardText(&result, context, padding, header, context.width - 2 * padding,
+                context.height - header - padding, label, 12, 500,
+                ThemeText(context), "center");
+    AddHit(&result, padding, header, context.width - 2 * padding,
+           context.height - header - padding, "links.manage", label);
     return result;
   }
   const bool list = context.columns == 2 && context.rows >= 4;
@@ -133,6 +137,7 @@ BuildResult BuildSearch(const UiContext& context) {
           query.empty() ? ThemeMuted(context) : ThemeText(context));
   AddHit(&result, padding, padding, context.width - 2 * padding, 32, "search.open",
          i18n::T(i18n::S::kSearchHint));
+  if (context.height < 76) return result;
   json::Document document;
   std::string error;
   std::vector<std::pair<std::string, std::string>> matches;
@@ -162,6 +167,7 @@ BuildResult BuildSearch(const UiContext& context) {
   } else {
     for (size_t i = 0; i < matches.size() && i < 8; ++i) {
       const double y = padding + 40 + static_cast<double>(i) * 24.0;
+      if (y + 22 > context.height - 4) break;
       AddText(&result.scene, padding + 8, y, context.width - 2 * padding - 16, 22,
               matches[i].first, 11, 400, ThemeText(context), "left", false);
       AddHit(&result, padding, y, context.width - 2 * padding, 22,
@@ -393,49 +399,52 @@ BuildResult BuildCalculator(const UiContext& context) {
   const Settings settings(*context.widget);
   const std::string expression = settings.GetString("expression", "", 64);
   const std::string stored = settings.GetString("result", "", 32);
-  const double padding = 10.0;
-  const double display_height = context.rows == 2 ? 52.0 : 64.0;
-  AddText(&result.scene, padding, padding, context.width - 2 * padding, 24,
-          expression.empty() ? "0" : expression, 13, 400, ThemeMuted(context), "right",
-          false);
-  AddText(&result.scene, padding, padding + 22, context.width - 2 * padding,
-          display_height - 22, stored.empty() ? "=" : stored, 22, 600, ThemeText(context),
-          "right", false);
-  const char* keys[4][4] = {{"C", "(", ")", "/"},
+  const double inset = CardInset(context);
+  const double width = context.width - 2 * inset;
+  const bool compact = context.height < 170;
+  const double gap = compact ? 2.0 : 5.0;
+  const double display_height = compact ? 30.0 : 56.0;
+  const double grid_top = inset + display_height + gap;
+  const double cell_width = (width - 3 * gap) / 4;
+  const double cell_height = (context.height - grid_top - inset - 4 * gap) / 5;
+  AddCardText(&result, context, inset, inset, width, display_height * 0.42,
+              expression.empty() ? "0" : expression, 12, 400, ThemeMuted(context), "right");
+  char* end = nullptr;
+  const double stored_number = std::strtod(stored.c_str(), &end);
+  const bool can_copy = !stored.empty() && end && *end == 0 && std::isfinite(stored_number);
+  const double copy_width = can_copy ? 36 : 0;
+  const double result_top = inset + display_height * 0.42;
+  const double result_height = display_height * 0.58;
+  AddCardText(&result, context, inset, result_top, width - copy_width, result_height,
+              stored.empty() ? "=" : stored, compact ? 16 : 24, 600, ThemeText(context), "right");
+  if (can_copy) {
+    const std::string label = i18n::T(i18n::S::kAiCopy);
+    const double x = inset + width - copy_width;
+    AddCardText(&result, context, x, result_top, copy_width, result_height, label,
+                10, 500, ThemeAccent(context), "center");
+    AddHit(&result, x, result_top, copy_width, result_height, "copy:" + stored, label);
+  }
+  const char* keys[5][4] = {{"C", "(", ")", "/"},
                             {"7", "8", "9", "*"},
                             {"4", "5", "6", "-"},
-                            {"1", "2", "3", "+"}};
-  const double grid_top = padding + display_height + 6;
-  const double grid_height = context.height - grid_top - padding;
-  const double cell_width = (context.width - 2 * padding - 3 * 6) / 4.0;
-  const double cell_height = (grid_height - 4 * 6) / 5.0;
-  if (cell_height < 22) {
-    return result;
-  }
-  for (int row = 0; row < 4; ++row) {
+                            {"1", "2", "3", "+"},
+                            {"0", ".", "=", "="}};
+  for (int row = 0; row < 5; ++row) {
     for (int column = 0; column < 4; ++column) {
-      const double x = padding + column * (cell_width + 6);
-      const double y = grid_top + row * (cell_height + 6);
-      AddRoundRect(&result.scene, x, y, cell_width, cell_height, 8, RGBA(0xFFFFFF12));
-      AddText(&result.scene, x, y + cell_height * 0.24, cell_width, cell_height * 0.5,
-              keys[row][column], 14, 600, ThemeText(context), "center");
       const std::string key = keys[row][column];
-      AddHit(&result, x, y, cell_width, cell_height,
-             key == "C" ? "calc.clear" : "calc.key:" + key, key);
+      const double x = inset + column * (cell_width + gap);
+      const double y = grid_top + row * (cell_height + gap);
+      const double button_width = key == "=" ? cell_width * 2 + gap : cell_width;
+      AddRoundRect(&result.scene, x, y, button_width, cell_height, 5,
+                   key == "=" ? RGBA(0x3B82F65A) : RGBA(0xFFFFFF15));
+      AddCardText(&result, context, x, y, button_width, cell_height, key, 14, 600,
+                  ThemeText(context), "center");
+      const std::string action = key == "C" ? "calc.clear"
+          : (key == "=" ? "calc.equals" : "calc.key:" + key);
+      AddHit(&result, x, y, button_width, cell_height, action, key);
+      if (key == "=") break;
     }
   }
-  const double y = grid_top + 4 * (cell_height + 6);
-  AddRoundRect(&result.scene, padding, y, cell_width * 2 + 6, cell_height, 8,
-               RGBA(0x3B82F63A));
-  AddText(&result.scene, padding, y + cell_height * 0.24, cell_width * 2 + 6,
-          cell_height * 0.5, "0", 14, 600, ThemeText(context), "center");
-  AddHit(&result, padding, y, cell_width * 2 + 6, cell_height, "calc.key:0", "0");
-  AddRoundRect(&result.scene, padding + 2 * (cell_width + 6), y,
-               cell_width * 2 + 6, cell_height, 8, ThemeAccent(context));
-  AddText(&result.scene, padding + 2 * (cell_width + 6), y + cell_height * 0.24,
-          cell_width * 2 + 6, cell_height * 0.5, "=", 16, 600, RGBA(0xFFFFFFFF), "center");
-  AddHit(&result, padding + 2 * (cell_width + 6), y, cell_width * 2 + 6, cell_height,
-         "calc.equals", i18n::T(i18n::S::kCalcEquals));
   return result;
 }
 
@@ -508,37 +517,39 @@ BuildResult BuildConverter(const UiContext& context) {
   if (!to) to = &table->units[1];
   const double value = settings.GetNumber("value", 1.0, -1e9, 1e9);
   const double converted = ConvertUnit(value, *from, *to);
-  const double padding = 12.0;
-  const char* category_label = i18n::T(i18n::S::kConverterLength);
-  if (table->kind == UnitKind::kWeight) category_label = i18n::T(i18n::S::kConverterWeight);
-  if (table->kind == UnitKind::kTemperature) {
-    category_label = i18n::T(i18n::S::kConverterTemperature);
+  const double inset = CardInset(context);
+  const double width = context.width - 2 * inset;
+  const double gap = 4;
+  const double row_height = std::min(28.0, (context.height - 2 * inset - 3 * gap) / 4);
+  const double top = (context.height - 4 * row_height - 3 * gap) / 2;
+  const double copy_width = 38;
+  const std::string result_text = FormatNumber(converted) + " " + to->id;
+  const std::string source_text = FormatNumber(value) + " " + from->id;
+  AddCardText(&result, context, inset, top, width, row_height, source_text,
+              13, 500, ThemeText(context));
+  AddHit(&result, inset, top, width, row_height, "conv.edit.from", source_text);
+  const double result_top = top + row_height + gap;
+  AddCardText(&result, context, inset, result_top, width - copy_width, row_height,
+              result_text, 15, 650, ThemeAccent(context));
+  AddHit(&result, inset, result_top, width - copy_width, row_height, "conv.edit.to", result_text);
+  const std::string copy_label = i18n::T(i18n::S::kAiCopy);
+  AddCardText(&result, context, inset + width - copy_width, result_top, copy_width,
+              row_height, copy_label, 10, 500, ThemeText(context), "center");
+  AddHit(&result, inset + width - copy_width, result_top, copy_width, row_height,
+         "copy:" + result_text, copy_label);
+  const double button_width = (width - 2 * gap) / 3;
+  const double button_y = top + 2 * (row_height + gap);
+  const std::string labels[] = {from->id, i18n::T(i18n::S::kConverterSwap), to->id};
+  const char* actions[] = {"conv.from", "conv.swap", "conv.to"};
+  for (int index = 0; index < 3; ++index) {
+    const double x = inset + index * (button_width + gap);
+    AddRoundRect(&result.scene, x, button_y, button_width, row_height, 5, RGBA(0x3B82F62D));
+    AddCardText(&result, context, x, button_y, button_width, row_height,
+                labels[index], 11, 500, ThemeText(context), "center");
+    AddHit(&result, x, button_y, button_width, row_height, actions[index], labels[index]);
   }
-  if (table->kind == UnitKind::kVolume) category_label = i18n::T(i18n::S::kConverterVolume);
-  AddHeader(context, &result, i18n::T(i18n::S::kTypeConverter), category_label);
-  AddText(&result.scene, padding, padding + 30, context.width - 2 * padding, 26,
-          FormatNumber(value) + " " + from->label, 14, 600, ThemeText(context));
-  AddSvgIcon(&result.scene, (context.width - 18) / 2, padding + 58, 18, 18, "swap",
-             ThemeMuted(context));
-  AddText(&result.scene, padding, padding + 76, context.width - 2 * padding, 30,
-          FormatNumber(converted) + " " + to->label, 18, 600, ThemeAccent(context));
-  const double button_y = context.height - padding - 30;
-  const double width = (context.width - 2 * padding - 8) / 2.0;
-  AddRoundRect(&result.scene, padding, button_y, width, 28, 8, RGBA(0xFFFFFF14));
-  AddText(&result.scene, padding, button_y + 5, width, 18,
-          std::string("< ") + from->id, 11, 400, ThemeText(context), "center");
-  AddHit(&result, padding, button_y, width, 28, "conv.from", from->id);
-  AddRoundRect(&result.scene, padding + width + 8, button_y, width, 28, 8,
-               RGBA(0xFFFFFF14));
-  AddText(&result.scene, padding + width + 8, button_y + 5, width, 18,
-          std::string(to->id) + " >", 11, 400, ThemeText(context), "center");
-  AddHit(&result, padding + width + 8, button_y, width, 28, "conv.to", to->id);
-  AddHit(&result, padding, padding + 30, context.width - 2 * padding, 26,
-         "conv.edit.from", "输入换算的源数值");
-  AddHit(&result, padding, padding + 76, context.width - 2 * padding, 30,
-         "conv.edit.to", "按目标单位输入数值");
-  AddHit(&result, context.width * 0.5 - 20, padding + 58, 40, 18, "conv.swap",
-         i18n::T(i18n::S::kConverterSwap));
+  AddCardText(&result, context, inset, button_y + row_height + gap, width, row_height,
+              std::string(from->label) + " / " + to->label, 10, 400, ThemeMuted(context));
   return result;
 }
 
@@ -558,18 +569,12 @@ BuildResult BuildColorPicker(const UiContext& context) {
     AddHit(&result, 0, 0, context.width, context.height, "color.pick", hex);
     return result;
   }
-  AddRoundRect(&result.scene, padding, padding, context.width - 2 * padding, 58, 10,
-               swatch);
-  AddText(&result.scene, padding, padding + 64, context.width - 2 * padding, 24, hex, 16,
-          600, ThemeText(context), "center");
-  const int r = static_cast<int>(std::lround(color.r * 255));
-  const int g = static_cast<int>(std::lround(color.g * 255));
-  const int b = static_cast<int>(std::lround(color.b * 255));
-  char rgb[64] = {};
-  std::snprintf(rgb, sizeof(rgb), "RGB %d, %d, %d", r, g, b);
-  AddText(&result.scene, padding, padding + 88, context.width - 2 * padding, 20, rgb, 11,
-          400, ThemeMuted(context), "center");
-  const double button_y = padding + 116;
+  const double button_y = context.height - padding - 28;
+  const double swatch_height = std::max(12.0, (button_y - padding - 26) * 0.85);
+  AddRoundRect(&result.scene, padding, padding, context.width - 2 * padding, swatch_height,
+               10, swatch);
+  AddCardText(&result, context, padding, padding + swatch_height + 2,
+              context.width - 2 * padding, 20, hex, 16, 600, ThemeText(context), "center");
   AddRoundRect(&result.scene, padding, button_y, (context.width - 2 * padding - 8) / 2, 28,
                8, RGBA(0x3B82F63A));
   AddText(&result.scene, padding, button_y + 5, (context.width - 2 * padding - 8) / 2, 18,
@@ -743,26 +748,28 @@ BuildResult BuildGlass(const UiContext& context) {
   }
   const Settings settings(*context.widget);
   const bool glass = settings.GetString("mode", "glass", 12) != "plain";
-  const bool small = context.columns == 1 || context.rows == 1;
-  if (small) {
-    const double side = std::min(context.width, context.height);
-    const double icon = side * 0.48;
-    AddSvgIcon(&result.scene, (context.width - icon) / 2, (context.height - icon) / 2,
-               icon, icon, glass ? "glass" : "plain", ThemeAccent(context));
+  const bool compact = context.columns == 1 || context.rows == 1;
+  const double title_size = std::clamp(std::min(context.width, context.height) * 0.14,
+                                       11.0, 26.0);
+  const std::string title = i18n::T(i18n::S::kGlassMaterial);
+  if (compact) {
+    // 所有紧凑尺寸只保留正中字样；切换仍由整张卡片承担，不新增按钮。
+    AddText(&result.scene, 0, (context.height - title_size * 1.35) / 2, context.width,
+            title_size * 1.35, title, title_size, 650, ThemeText(context), "center", false);
     AddHit(&result, 0, 0, context.width, context.height, "glass.mode",
            i18n::T(i18n::S::kGlassMode));
     return result;
   }
-  // 顶部显示当前材质，中间留出背景样本，底部切换到另一条同强度路径。
+  // 2×2 及以上：正中只保留“液态玻璃”，底部切换/重置保持原逻辑。
   const double pad = std::clamp(context.width * 0.09, 9.0, 18.0);
   const double width = context.width - 2 * pad;
   const double button_height = std::clamp(context.height * 0.17, 17.0, 28.0);
   const double y = context.height - pad - button_height;
   const double mode_width = (width - 6.0) * 0.52;
+  const double title_top = std::max(0.0, (context.height - title_size * 1.35) / 2);
   const auto fill = ToSceneColor(context.theme->surface, 0.62);
-  AddText(&result.scene, pad, pad, width, button_height,
-          i18n::T(glass ? i18n::S::kGlassMaterial : i18n::S::kGlassPlain),
-          13, 650, ThemeText(context), "center", false);
+  AddText(&result.scene, 0, title_top, context.width, title_size * 1.35, title,
+          title_size, 650, ThemeText(context), "center", false);
   AddRoundRect(&result.scene, pad, y, mode_width, button_height, 8, fill);
   AddRoundRect(&result.scene, pad + mode_width + 6, y, width - mode_width - 6,
                button_height, 8, fill);

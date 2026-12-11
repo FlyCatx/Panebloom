@@ -108,6 +108,29 @@ textures belong to the current `RenderDevice` generation.
 The background worker is a bounded decode path, not a hard timeout: an
 external codec can still block one call, and shutdown waits for that call.
 
+## Glass material
+
+`GlassRenderer` v5 now crops the card neighborhood, applies the separable
+Gaussian first, and only then performs thickness/IOR displacement, RGB
+dispersion, Fresnel rim and directional glare. `Finish` adds tint, Fresnel,
+glare, exposure and the background-opacity premultiply at physical resolution.
+The old “refract then blur” order was removed because it erased edge deformation.
+`PrepareGlass` caches the result by source stamp, window pixel rect, radius, every
+optical parameter, light mode and device generation; dynamic frames update the
+same bitmap. `settings.json` stores global `glass` defaults; the glass preview
+widget keeps its own mode key. `RenderGlassPreview` builds the management page’s
+deterministic gradient sample without touching the desktop wallpaper. The native
+D2D single-input `GlassEffect` chain is now the default; C# NativeAOT remains the
+fallback. See `docs/GLASS_MATERIAL.md` for the pipeline and provenance.
+
+## Window corner coverage
+
+The window no longer installs a row-built HRGN for visual corners. `window_shape_`
+is still built from the shared Bezier path and used by `WM_NCHITTEST`; outside
+points return `HTTRANSPARENT`. The D2D masked background owns the anti-aliased
+coverage, so the full rectangular window can retain partial-alpha corner pixels
+without fighting a binary region.
+
 ## Dynamic wallpaper
 
 `FindWallpaperHosts` enumerates desktop windows and looks for the window a

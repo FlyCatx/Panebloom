@@ -183,6 +183,7 @@ class ManagementWindow : public ui::Window {
   float RenderExtensionsPage(ui::Canvas& canvas, const ui::RectF& viewport, float scroll);
   // 功能：0.2.0 页面动作（库/屏幕/方案/高级/AI 表单）。返回 true 表示已处理。
   bool HandlePageAction(int id);
+  static constexpr int kLibSizeBase = 20200;
   float RenderAddPage(ui::Canvas& canvas, const ui::RectF& viewport, float scroll);
   void RenderDesktopProperties(ui::Canvas& canvas, const ui::RectF& panel);
   float RenderPropertiesForTab(ui::Canvas& canvas, const ui::RectF& area, int tab,
@@ -207,7 +208,8 @@ class ManagementWindow : public ui::Window {
                      bool error = false);
   void DrawSelector(ui::Canvas& canvas, int id, const ui::RectF& frame,
                     const std::wstring& value, bool disabled = false);
-  void DrawSlider(ui::Canvas& canvas, int id, const ui::RectF& track, float value);
+  void DrawSlider(ui::Canvas& canvas, int id, const ui::RectF& track, float value,
+                  const std::wstring& label = std::wstring());
   void DrawCard(ui::Canvas& canvas, const ui::RectF& rect);
   void AddHit(int id, const ui::RectF& rect, const std::wstring& name,
               const std::wstring& role = L"button", bool focusable = true,
@@ -254,6 +256,7 @@ class ManagementWindow : public ui::Window {
   void ApplyAppearanceToSelection();
   void SaveUiTheme(const std::string& theme, const std::string& accent);
   void ApplyUiThemeFromSettings();
+  void CommitGlassSettings();
   void SetPage(int page);
   int NavIdForPage(int page) const;
   bool IsPageNav(int id) const;
@@ -317,6 +320,8 @@ class ManagementWindow : public ui::Window {
   int focus_id_ = 0;
   int active_edit_id_ = 0;
   int slider_drag_id_ = 0;
+  std::map<int, ui::RectF> slider_tracks_;
+  bool glass_settings_dirty_ = false;
   float opacity_value_ = 1.0f;
   int scale_percent_ = 100;
   int pending_anchor_ = -1;

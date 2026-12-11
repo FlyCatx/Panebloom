@@ -430,6 +430,7 @@ LONG WINAPI CrashFilter(EXCEPTION_POINTERS* pointers) {
 }
 
 int App::Run(HINSTANCE instance, const AppOptions& options) {
+  widget_high_contrast_ = ui::SystemHighContrastEnabled();
   options_ = options;
   instance_ = instance;
   version_ = DW_VERSION;
@@ -1290,8 +1291,9 @@ config::Widget App::MakeNewWidget(config::WidgetType type) const {
     case config::WidgetType::kGlass:
       // 玻璃参数保存在 settings_json，逐键校验；默认跟随系统壁纸。
       widget.settings_json =
-          "{\"blur\":18,\"refraction\":10,\"dispersion\":1.5,\"tint\":0.18,"
-          "\"highlight\":0.55,\"light_angle\":45,\"mode\":\"glass\"}";
+          "{\"blur\":18,\"refraction\":20,\"dispersion\":1.0,\"tint\":0.18,"
+          "\"highlight\":0.5,\"ior\":1.7,\"fresnel\":0.5,\"exposure\":0,"
+          "\"light_angle\":30,\"mode\":\"glass\"}";
       widget.max_fps = 0.5;
       break;
     case config::WidgetType::kSlideshow:
@@ -1374,7 +1376,7 @@ bool App::AddWidget(config::WidgetType type, std::string* error) {
   if (const window::MonitorInfo* primary = window::ResolveMonitor("primary", monitors)) {
     screen_id = layout_service::ScreenIdFor(*primary);
   }
-  return AddWidgetOnScreen(type, screen_id, error);
+  return AddWidgetOnScreen(type, screen_id, widget::DefaultSpan(type), error);
 }
 
 bool App::ApplyCandidatePlacement(config::AppConfig* candidate, const std::string& id,
@@ -1416,16 +1418,22 @@ bool App::ApplyCandidatePlacement(config::AppConfig* candidate, const std::strin
 }
 
 bool App::AddWidgetOnScreen(config::WidgetType type, const std::string& screen_id,
-                            std::string* error) {
+                            const layout::Span& span, std::string* error) {
   if (config_.widgets.size() >= 64) {
     if (error) *error = i18n::T(i18n::S::kDeskMaxWidgets);
     return false;
   }
-  if (!widget::Find(type)) {
-    if (error) *error = i18n::T(i18n::S::kCommonUnavailable);
+  if (!widget::Supports(type, span)) {
+    if (error) *error = i18n::T(i18n::S::kSizeNotSupported);
     return false;
   }
   config::Widget widget = MakeNewWidget(type);
+  const std::string target_screen = screen_id.empty() ? widget.screen_id : screen_id;
+  layout::Placement placement;
+  if (!layout_service::FirstFitFor(config_, target_screen, "main", span,
+                                   widget.id, &placement, error)) {
+    return false;
+  }
   if (type == config::WidgetType::kNote) {
     std::string note_id;
     const content::Result result = content_.CreateNote("", "", &note_id);
@@ -1445,16 +1453,6 @@ bool App::AddWidgetOnScreen(config::WidgetType type, const std::string& screen_i
       }
     }
     widget.list_id = list_id;
-  }
-  const std::string target_screen =
-      screen_id.empty() ? widget.screen_id : screen_id;
-  layout::Placement placement;
-  std::string fit_error;
-  if (!layout_service::FirstFitFor(config_, target_screen, "main",
-                                   layout::Span{widget.span_columns, widget.span_rows},
-                                   widget.id, &placement, &fit_error)) {
-    if (error) *error = fit_error;
-    return false;
   }
   config::AppConfig candidate = config_;
   candidate.widgets.push_back(std::move(widget));
@@ -2498,6 +2496,7 @@ void App::LocateWidget(const std::string& id) {
   window->SetVisible(true);
   window->SetTopmost(true);
   SetForegroundWindow(window->hwnd());
+  window->FocusControls();
   FLASHWINFO info{};
   info.cbSize = sizeof(info);
   info.hwnd = window->hwnd();
@@ -2637,7 +2636,10 @@ void App::NotifyContentChanged() {
 
 void App::NotifySettingsChanged() {
   const bool light_mode = WidgetUsesLightTheme();
-  for (const auto& window : windows_) window->SetLightMode(light_mode);
+  for (const auto& window : windows_) {
+    window->SetLightMode(light_mode);
+    window->SetGlobalGlass(settings_.glass);
+  }
   RefreshScenes(true);
   if (management_) management_->OnConfigChanged();
   if (editor_shell_) {
@@ -2900,11 +2902,14 @@ void App::OpenEditorShell() {
   LogInfo("editor.shell.open", {{"backend", editor_shell_->backend_name()}});
 }
 
-void App::ToggleTodoPanel(const std::string& widget_id, const config::Widget* child) {
+void App::ToggleTodoPanel(const std::string& widget_id, const config::Widget* child,
+                          const std::string& date) {
   if (!panel_service_) return;
   const config::Widget* widget = child ? child : config_.FindWidget(widget_id);
   window::WidgetWindow* window = FindWindowById(widget_id);
-  if (!widget || widget->type != config::WidgetType::kTodo || !window) return;
+  if (!widget || !window ||
+      (date.empty() ? widget->type != config::WidgetType::kTodo
+                    : widget->type != config::WidgetType::kCalendar)) return;
   std::string list_id = widget->list_id;
   if (!content_.FindList(list_id)) {
     if (const content::TaskList* fallback = content_.DefaultList()) {
@@ -2918,7 +2923,7 @@ void App::ToggleTodoPanel(const std::string& widget_id, const config::Widget* ch
         return;
       }
       list_id = created;
-      if (!child) {
+      if (!child && date.empty()) {
         config::Widget copy = *widget;
         copy.list_id = list_id;
         std::string apply_error;
@@ -2937,7 +2942,7 @@ void App::ToggleTodoPanel(const std::string& widget_id, const config::Widget* ch
   if (!monitor || !GetMonitorInfoW(monitor, &monitor_info)) return;
   runtime::PanelSpec spec;
   spec.owner_id = widget_id;
-  spec.panel_key = child ? "todo:" + child->id : "todo";
+  spec.panel_key = date.empty() ? (child ? "todo:" + child->id : "todo") : "calendar-day";
   spec.owner_hwnd = window->hwnd();
   spec.anchor = anchor;
   spec.work_area = monitor_info.rcWork;
@@ -2946,9 +2951,9 @@ void App::ToggleTodoPanel(const std::string& widget_id, const config::Widget* ch
   spec.height_px = MulDiv(540, static_cast<int>(spec.dpi), 96);
   const std::string captured_list = list_id;
   const std::string accent = settings_.ui_accent;
-  auto factory = [this, captured_list, theme, accent] {
+  auto factory = [this, captured_list, theme, accent, date] {
     auto panel = std::make_unique<TodoPanel>(
-        &content_, captured_list, theme, accent, [this] { NotifyContentChanged(); });
+        &content_, captured_list, theme, accent, [this] { NotifyContentChanged(); }, date);
     todo_panel_ = panel.get();
     return panel;
   };
@@ -2973,9 +2978,15 @@ void App::RequestWeatherFor(const config::Widget& widget, bool force) {
   weather_provider_->Request(request);
 }
 
-void App::ToggleWeatherPanel(const std::string& widget_id) {
+void App::ToggleWeatherPanel(const std::string& widget_id, const std::string& child_route) {
   if (!panel_service_ || !weather_provider_) return;
   const config::Widget* widget = config_.FindWidget(widget_id);
+  config::Widget child;
+  std::string child_action;
+  if (!child_route.empty() && widget &&
+      widget::ResolveContainerChild(*widget, child_route, &child, &child_action, nullptr)) {
+    widget = &child;
+  }
   window::WidgetWindow* window = FindWindowById(widget_id);
   if (!widget || widget->type != config::WidgetType::kWeather || !window) return;
   ui::ThemePreference theme = ui::ThemePreference::kSystem;
@@ -3000,13 +3011,42 @@ void App::ToggleWeatherPanel(const std::string& widget_id) {
   request.unit = widget->weather_unit;
   request.refresh_minutes = widget->weather_refresh_minutes;
   const std::string accent = settings_.ui_accent;
-  auto factory = [this, request, theme, accent, widget_id] {
+  auto factory = [this, request, theme, accent, widget_id, child_route] {
     auto panel = std::make_unique<WeatherPanel>(
         weather_provider_.get(), request, theme, accent,
-        [this, widget_id](const data::WeatherRequest& updated) {
+        [this, widget_id, child_route](const data::WeatherRequest& updated) {
           const config::Widget* current = config_.FindWidget(widget_id);
           if (!current) return;
           config::Widget copy = *current;
+          if (!child_route.empty()) {
+            config::Widget current_child;
+            std::string resolved;
+            if (!widget::ResolveContainerChild(*current, child_route, &current_child, &resolved,
+                                               nullptr)) return;
+            json::Document settings;
+            if (!json::Document::Parse(current_child.settings_json, json::Limits{}, &settings,
+                                       nullptr)) return;
+            cJSON* root = settings.root();
+            const auto set_number = [root](const char* name, double value) {
+              cJSON_DeleteItemFromObjectCaseSensitive(root, name);
+              cJSON_AddNumberToObject(root, name, value);
+            };
+            const auto set_text = [root](const char* name, const std::string& value) {
+              cJSON_DeleteItemFromObjectCaseSensitive(root, name);
+              cJSON_AddStringToObject(root, name, value.c_str());
+            };
+            set_number("latitude", updated.latitude);
+            set_number("longitude", updated.longitude);
+            set_number("refresh_minutes", updated.refresh_minutes);
+            set_text("unit", updated.unit);
+            set_text("location", updated.location);
+            current_child.settings_json = json::PrintUnformatted(root);
+            std::string error;
+            if (widget::PersistContainerChild(&copy, current_child, &error)) {
+              if (!ApplyWidget(copy, &error)) LogWarn("weather.panel.save_failed", {{"error", error}});
+            }
+            return;
+          }
           copy.weather_latitude = updated.latitude;
           copy.weather_longitude = updated.longitude;
           copy.weather_location = updated.location;
@@ -3730,6 +3770,21 @@ bool App::WidgetUsesLightTheme() const {
   return config_.theme.id == "light";
 }
 
+config::Theme App::WidgetSceneTheme() const {
+  config::Theme theme = config_.theme;
+  if (!widget_high_contrast_) return theme;
+  const auto color = [](int index) {
+    const COLORREF rgb = GetSysColor(index);
+    return config::Color{GetRValue(rgb) / 255.0f, GetGValue(rgb) / 255.0f,
+                         GetBValue(rgb) / 255.0f, 1.0f};
+  };
+  theme.surface = color(COLOR_WINDOW);
+  theme.text = color(COLOR_WINDOWTEXT);
+  theme.muted = theme.text;
+  theme.accent = theme.text;
+  return theme;
+}
+
 // 功能：用组件当前档位与宿主已有的只读数据快照绘制编辑草稿。
 void App::UpdateWidgetPreviewSize(config::Widget* draft) const {
   const auto* current = config_.FindWidget(draft->id);
@@ -3746,12 +3801,66 @@ void App::UpdateWidgetPreviewSize(config::Widget* draft) const {
   }
 }
 
+// 功能：用所选屏幕的实际网格尺寸和固定快照预览新组件，绘制期间只读。
+LibraryPreview App::BuildLibraryPreview(config::WidgetType type, const std::string& screen_id,
+                                        const layout::Span& span) const {
+  if (!widget::Supports(type, span)) return {};
+  config::Widget draft = MakeNewWidget(type);
+  if (!screen_id.empty()) draft.screen_id = screen_id;
+  draft.span_columns = span.columns;
+  draft.span_rows = span.rows;
+  draft.width = 68 * span.columns - 8;
+  draft.height = 68 * span.rows - 8;
+  UpdateWidgetPreviewSize(&draft);
+
+  draft.note_id = "sample-note";
+  draft.list_id = "sample-list";
+  const bool chinese = i18n::CurrentLocale() == i18n::Locale::kZhCN;
+  const content::Store sample_content(
+      {{"sample-note", chinese ? "\u968f\u624b\u8bb0" : "Quick note",
+        chinese ? "\u8bb0\u4e0b\u4eca\u5929\u7684\u7075\u611f" : "Write down today's idea"}},
+      {{"sample-list", chinese ? "\u4eca\u65e5\u5f85\u529e" : "Today"}},
+      {{"sample-task-1", "sample-list", chinese ? "\u8bfb\u4e66" : "Read", false, 0, "2026-12-11"},
+       {"sample-task-2", "sample-list", chinese ? "\u6563\u6b65" : "Take a walk", false, 1, "2026-12-11"}});
+  data::Snapshot data;
+  data.values[data::Key::kCpuUsage] = {true, 36, "%", 0, "ok"};
+  data.values[data::Key::kMemoryUsage] = {true, 62, "%", 0, "ok"};
+  data::WeatherSnapshot weather;
+  weather.status = data::WeatherStatus::kReady;
+  weather.location = draft.weather_location;
+  weather.temperature = 21;
+  weather.daily_minimum = 16;
+  weather.daily_maximum = 24;
+  weather.hourly = {{"09:00", 20, 1}, {"12:00", 24, 0}, {"15:00", 23, 0}};
+  weather.daily = {{"12-11", 16, 24, 0}, {"12-12", 15, 22, 1}, {"12-13", 16, 23, 2}};
+  system::MediaSnapshot media;
+  media.has_session = true;
+  media.can_play_pause = true;
+  media.can_next = true;
+  media.title = "Morning Light";
+  media.artist = "Studio";
+  SceneContext context;
+  context.widget = &draft;
+  const config::Theme theme = WidgetSceneTheme();
+  context.theme = &theme;
+  context.high_contrast = widget_high_contrast_;
+  context.settings = &settings_;
+  context.content = &sample_content;
+  context.now_unix_ms = 1796947200000LL;
+  context.card_tokens = widget_card_tokens_;
+  context.widget_light_mode = WidgetUsesLightTheme();
+  context.data_snapshot = &data;
+  context.weather = &weather;
+  context.media_snapshot = &media;
+  return {BuildWidgetScene(context), draft.width, draft.height};
+}
+
 scene::Scene App::BuildWidgetPreview(const config::Widget& draft) {
   scene::Scene output = BuildSceneForConfig(draft);
-  if (!draft.panel || !wallpaper_.available()) return output;
+  if (widget_high_contrast_ || !draft.panel || !wallpaper_.available()) return output;
   const auto* instance = FindWindowById(draft.id);
   if (!instance || !instance->hwnd()) return output;
-  auto params = window::WidgetWindow::GlassSettings(draft);
+  auto params = window::WidgetWindow::GlassSettings(draft, &settings_.glass);
   params.light_mode = WidgetUsesLightTheme();
   if (draft.type != config::WidgetType::kGlass) {
     params.tint = params.light_mode ? 0.10f : 0.12f;
@@ -3773,20 +3882,47 @@ scene::Scene App::BuildWidgetPreview(const config::Widget& draft) {
   return output;
 }
 
+scene::Scene App::BuildGlassPreview(const config::Widget& style, int width, int height) {
+  (void)style;
+  scene::Scene output;
+  config::Widget param_widget;
+  param_widget.type = config::WidgetType::kRect;  // 强制读取全局材质
+  auto params = window::WidgetWindow::GlassSettings(param_widget, &settings_.glass);
+  params.light_mode = WidgetUsesLightTheme();
+  auto backdrop = std::make_shared<scene::HostImage>();
+  const float radius =
+      std::max(ui::kWidgetCornerRadius, static_cast<float>(config_.theme.corner_radius));
+  if (!wallpaper_.RenderGlassPreview(width, height, radius, params, backdrop.get(), nullptr)) {
+    return output;
+  }
+  scene::Command image;
+  image.op = scene::Op::kImage;
+  image.width = static_cast<double>(width);
+  image.height = static_cast<double>(height);
+  image.opacity = 1.0;
+  image.image_data = std::move(backdrop);
+  output.commands.push_back(std::move(image));
+  return output;
+}
+
 scene::Scene App::BuildSceneForWidget(const std::string& id,
-                                     std::vector<widget::HitRegion>* hits) {
+                                     std::vector<widget::HitRegion>* hits,
+                                     int64_t* next_update_ms) {
   const config::Widget* widget = config_.FindWidget(id);
-  return widget ? BuildSceneForConfig(*widget, hits) : scene::Scene{};
+  return widget ? BuildSceneForConfig(*widget, hits, next_update_ms) : scene::Scene{};
 }
 
 scene::Scene App::BuildSceneForConfig(const config::Widget& value,
-                                     std::vector<widget::HitRegion>* hits) {
+                                     std::vector<widget::HitRegion>* hits,
+                                     int64_t* next_update_ms) {
   scene::Scene output;
   const config::Widget* widget = &value;
   const std::string& id = value.id;
   SceneContext context;
   context.widget = widget;
-  context.theme = &config_.theme;
+  const config::Theme theme = WidgetSceneTheme();
+  context.theme = &theme;
+  context.high_contrast = widget_high_contrast_;
   context.widget_light_mode = WidgetUsesLightTheme();
   context.card_tokens = widget_card_tokens_;
   context.desktop_icons_visible = desktop_icons_visible_;
@@ -3794,6 +3930,13 @@ scene::Scene App::BuildSceneForConfig(const config::Widget& value,
   context.content = &content_;
   context.settings = &settings_;
   context.now_unix_ms = NowUnixMs();
+  if (widget->type == config::WidgetType::kStack || widget->type == config::WidgetType::kGroup) {
+    context.build_child = [this](const config::Widget& child) {
+      widget::BuildResult result;
+      result.scene = BuildSceneForConfig(child, &result.hits, &result.next_update_ms);
+      return result;
+    };
+  }
   context.ai_view = &ai_view_;
   context.image_cache = image_cache_.get();
   std::shared_ptr<const system::AudioSnapshot> audio_snapshot;
@@ -3865,7 +4008,7 @@ scene::Scene App::BuildSceneForConfig(const config::Widget& value,
       context.glass_material_error = window->glass_material_error();
     }
   }
-  return BuildWidgetScene(context, hits);
+  return BuildWidgetScene(context, hits, next_update_ms);
 }
 
 bool App::CreateWindows() {
@@ -3934,10 +4077,11 @@ bool App::CreateWindowForWidget(const config::Widget& widget) {
   }
   window->SetWallpaper(&wallpaper_);
   window->SetLightMode(WidgetUsesLightTheme());
+  window->SetGlobalGlass(settings_.glass);
   if (widget.type != config::WidgetType::kPlugin) {
     const std::string id = widget.id;
-    window->SetSceneProvider([this, id](std::vector<widget::HitRegion>* hits) {
-      return BuildSceneForWidget(id, hits);
+    window->SetSceneProvider([this, id](std::vector<widget::HitRegion>* hits, int64_t* refresh) {
+      return BuildSceneForWidget(id, hits, refresh);
     });
   }
   if (widget.type == config::WidgetType::kTemplate) {
@@ -4306,88 +4450,21 @@ bool App::OnWidgetHit(window::WidgetWindow* window, double x, double y) {
   if (!window || edit_mode_) return false;
   const config::Widget* widget = config_.FindWidget(window->config().id);
   if (!widget) return false;
-  // 紧凑卡片不再绘制旧版按钮；单击打开可触控的组件菜单，避免旧命中区域
-  // 在不可见位置意外执行操作。拖动仍可从卡片上开始，右键同样打开此菜单。
+  // 功能：鼠标使用最后一次成功呈现的操作区域，避免更新中的数据改变目标。
+  const std::string visible_action = window->SceneActionAt(x, y);
+  if (!visible_action.empty()) {
+    LogDebug("widget.hit", {{"widget", widget->id}, {"action", visible_action}});
+    HandleWidgetAction(window, visible_action);
+    return true;
+  }
+  if (widget::Handles(widget->type) || UsesDirectWidgetControls(widget->type)) return false;
   if (widget->span_columns <= 2 && widget->span_rows <= 2 &&
-      widget->type != config::WidgetType::kRect &&
-      widget->type != config::WidgetType::kGlass &&
-      widget->type != config::WidgetType::kControlCenter &&
-      !UsesDirectWidgetControls(widget->type)) {
+      widget->type != config::WidgetType::kRect) {
     POINT point{static_cast<LONG>(x * GetDpiForWindow(window->hwnd()) / 96.0),
                 static_cast<LONG>(y * GetDpiForWindow(window->hwnd()) / 96.0)};
     ClientToScreen(window->hwnd(), &point);
     ShowWidgetContextMenu(window->hwnd(), widget->id, point);
     return true;
-  }
-  if (widget->type == config::WidgetType::kTodo ||
-      widget->type == config::WidgetType::kWeather ||
-      widget->type == config::WidgetType::kMedia ||
-      widget->type == config::WidgetType::kGroup) {
-    const std::string action = window->SceneActionAt(x, y);
-    if (action.empty()) return false;
-    LogDebug("widget.hit", {{"widget", widget->id}, {"action", action}});
-    HandleWidgetAction(window, action);
-    return true;
-  }
-  if (widget::Handles(widget->type)) {
-    widget::UiContext ui;
-    ui.widget = widget;
-    ui.theme = &config_.theme;
-    ui.data = data_snapshot_.get();
-    ui.content = &content_;
-    ui.settings = &settings_;
-    ui.desktop_icons_visible = desktop_icons_visible_;
-    ui.now_ms = NowUnixMs();
-    ui.width = widget->width;
-    ui.height = widget->height;
-    ui.columns = std::max(1, widget->span_columns);
-    ui.rows = std::max(1, widget->span_rows);
-    const std::string wallpaper_status = wallpaper_.status_code();
-    ui.wallpaper_backdrop = wallpaper_status != "disabled" &&
-                            wallpaper_status != "no_wallpaper";
-    ui.ai_snapshot = &ai_view_;
-    ui.image_cache = image_cache_.get();
-    std::shared_ptr<const system::AudioSnapshot> audio_snapshot;
-    std::shared_ptr<const system::BrightnessSnapshot> brightness_snapshot;
-    std::shared_ptr<const system::MediaSnapshot> media_snapshot;
-    std::shared_ptr<const system::ClipboardSnapshot> clipboard_snapshot;
-    std::shared_ptr<const system::FolderSnapshot> folder_snapshot;
-    const widget::Settings settings(*widget);
-    if (widget->type == config::WidgetType::kControlCenter ||
-        widget->type == config::WidgetType::kToggle) {
-      if (audio_service_) audio_snapshot = audio_service_->Snapshot();
-    }
-    if (widget->type == config::WidgetType::kControlCenter ||
-        (widget->type == config::WidgetType::kToggle &&
-         settings.GetString("kind", "", 24) == "brightness")) {
-      if (brightness_service_) brightness_snapshot = brightness_service_->Snapshot();
-    }
-    if (widget->type == config::WidgetType::kControlCenter) {
-      if (media_service_) media_snapshot = media_service_->Snapshot();
-    }
-    if (widget->type == config::WidgetType::kClipboard && clipboard_service_) {
-      clipboard_snapshot = clipboard_service_->Snapshot();
-    }
-    if (widget->type == config::WidgetType::kFolder && folder_service_) {
-      folder_snapshot = folder_service_->Snapshot(settings.GetString("path", "", 1024));
-    } else if (widget->type == config::WidgetType::kSlideshow && folder_service_) {
-      folder_snapshot =
-          folder_service_->Snapshot(settings.GetString("directory", "", 1024));
-    }
-    ui.audio_snapshot = audio_snapshot.get();
-    ui.brightness_snapshot = brightness_snapshot.get();
-    ui.media_snapshot = media_snapshot.get();
-    ui.clipboard_snapshot = clipboard_snapshot.get();
-    ui.folder_snapshot = folder_snapshot.get();
-    const widget::BuildResult built = widget::Build(ui);
-    for (auto it = built.hits.rbegin(); it != built.hits.rend(); ++it) {
-      if (x >= it->x && x < it->x + it->width && y >= it->y && y < it->y + it->height) {
-        LogDebug("widget.hit", {{"widget", widget->id}, {"action", it->action}});
-        HandleWidgetAction(window, it->action);
-        return true;
-      }
-    }
-    return false;
   }
   CalendarView view;
   if (widget->type == config::WidgetType::kCalendar) view = CalendarViewFor(widget->id);
@@ -4440,6 +4517,11 @@ void App::HandleWidgetAction(window::WidgetWindow* window, const std::string& ac
                                          &resolve_error)) {
         MessageBoxW(window->hwnd(), Wide(resolve_error.c_str()).c_str(),
                     Wide(i18n::T(i18n::S::kDlgErrorTitle)).c_str(), MB_OK | MB_ICONWARNING);
+        return;
+      }
+      if (child.type == config::WidgetType::kWeather) {
+        if (child_action == "weather.details") ToggleWeatherPanel(widget_id, action);
+        if (child_action == "weather.refresh") RequestWeatherFor(child, true);
         return;
       }
       if (child.type == config::WidgetType::kTodo) {
@@ -4608,6 +4690,12 @@ void App::HandleWidgetAction(window::WidgetWindow* window, const std::string& ac
       const std::string date = action.substr(std::string("cal.select:").size());
       calendar::Date parsed;
       if (!calendar::ParseDate(date, &parsed)) return;
+      if (window->config().height < 190 && panel_service_) {
+        if (!calendar::SameDate(view.selected, parsed)) {
+          panel_service_->Close(widget_id, "calendar-day");
+        }
+        ToggleTodoPanel(widget_id, nullptr, date);
+      }
       view.selected = parsed;
       view.year = parsed.year;
       view.month = parsed.month;
@@ -4712,6 +4800,14 @@ bool App::SetClipboardText(const std::string& text) {
 bool App::HandleWidgetHostAction(window::WidgetWindow* window, const std::string& action,
                                  std::string* error, const config::Widget* child_context,
                                  const std::string& parent_id) {
+  if (action == "game.expand" && window && !child_context) {
+    return SetWidgetSpan(window->config().id, {4, 4}, error);
+  }
+  if (action.rfind("copy:", 0) == 0) {
+    if (SetClipboardText(action.substr(5))) return true;
+    if (error) *error = i18n::T(i18n::S::kCommonUnavailable);
+    return false;
+  }
   if (!window) return false;
   const config::Widget* current = child_context ? child_context
                                                 : config_.FindWidget(window->config().id);
@@ -4918,19 +5014,29 @@ bool App::HandleWidgetHostAction(window::WidgetWindow* window, const std::string
     });
   }
   // 媒体控制、AI 与文件夹打开由各自服务处理；未接入时静默忽略而不是伪造成功。
-  if (HandleSystemAction(window, action, error)) return true;
+  if (HandleSystemAction(window, action, error, child_context)) return true;
   return false;
 }
 
 void App::RefreshSystemServices() {
   if (!audio_service_ && !media_service_ && !folder_service_ && !clipboard_service_) return;
+  std::vector<config::Widget> active_widgets;
+  const auto now = NowUnixMs();
+  for (const auto& widget : config_.widgets) {
+    if (widget.placement != "placed" || !widget.enabled) continue;
+    active_widgets.push_back(widget);
+    auto children = widget::VisibleContainerChildren(widget, now);
+    for (auto& child : children) {
+      if (child.type == config::WidgetType::kWeather) RequestWeatherFor(child, false);
+      active_widgets.push_back(std::move(child));
+    }
+  }
   bool desktop_controls_needed = false;
   bool audio_needed = false;
   bool media_needed = false;
   bool clipboard_enabled = false;
   std::vector<std::string> folder_paths;
-  for (const config::Widget& widget : config_.widgets) {
-    if (widget.placement != "placed" || !widget.enabled) continue;
+  for (const config::Widget& widget : active_widgets) {
     const widget::Settings settings(widget);
     switch (widget.type) {
       case config::WidgetType::kControlCenter:
@@ -4977,8 +5083,7 @@ void App::RefreshSystemServices() {
               lower.rfind(".gif") == lower.size() - 4 ||
               lower.rfind(".webp") == lower.size() - 5);
     };
-    for (const config::Widget& widget : config_.widgets) {
-      if (widget.placement != "placed" || !widget.enabled) continue;
+    for (const config::Widget& widget : active_widgets) {
       const widget::Settings settings(widget);
       if (widget.type == config::WidgetType::kSlideshow && folder_service_) {
         const auto snapshot = folder_service_->Snapshot(
@@ -5039,9 +5144,10 @@ bool App::PickFolder(HWND owner, std::string* selected) {
 }
 
 bool App::HandleSystemAction(window::WidgetWindow* window, const std::string& action,
-                             std::string* error) {
+                             std::string* error, const config::Widget* child) {
   if (!window) return false;
-  const config::Widget* current = config_.FindWidget(window->config().id);
+  const config::Widget* parent = config_.FindWidget(window->config().id);
+  const config::Widget* current = child ? child : parent;
   if (!current) return false;
   const auto persist = [&](const std::function<void(cJSON*)>& mutate) {
     config::Widget updated = *current;
@@ -5056,6 +5162,11 @@ bool App::HandleSystemAction(window::WidgetWindow* window, const std::string& ac
     mutate(document.root());
     updated.settings_json = json::PrintUnformatted(document.root());
     std::string apply_error;
+    if (child && parent) {
+      config::Widget updated_parent = *parent;
+      if (!widget::PersistContainerChild(&updated_parent, updated, error)) return false;
+      return ApplyWidget(updated_parent, error);
+    }
     if (!ApplyWidget(updated, &apply_error)) {
       if (error) *error = apply_error;
       return false;
@@ -5116,36 +5227,20 @@ bool App::HandleSystemAction(window::WidgetWindow* window, const std::string& ac
   }
   if (action.rfind("toggle.flip:", 0) == 0) {
     const std::string kind = action.substr(12);
-    bool system_ok = false;
-    if (kind == "mute" || kind == "volume") {
-      if (audio_service_) system_ok = audio_service_->ToggleMute(error);
-      if (!system_ok && !audio_service_) {
-        if (error) *error = i18n::T(i18n::S::kToggleUnsupported);
+    if (kind == "wifi") return OpenTarget("ms-settings:network-wifi", error);
+    if (kind == "bluetooth") return OpenTarget("ms-settings:bluetooth", error);
+    bool ok = false;
+    if ((kind == "mute" || kind == "volume") && audio_service_) {
+      ok = audio_service_->ToggleMute(error);
+    } else if (kind == "brightness" && brightness_service_ && brightness_service_->supported()) {
+      const auto snapshot = brightness_service_->Snapshot();
+      if (snapshot && snapshot->valid) {
+        ok = brightness_service_->SetPercent(snapshot->percent > 50 ? 50 : 100, error);
       }
-    } else if (kind == "brightness") {
-      if (brightness_service_ && brightness_service_->supported()) {
-        const auto snapshot = brightness_service_->Snapshot();
-        const int target = snapshot->valid && snapshot->percent > 50 ? 50 : 100;
-        system_ok = brightness_service_->SetPercent(target, error);
-      } else {
-        OpenTarget("ms-settings:display", nullptr);
-      }
-    } else if (kind == "wifi") {
-      OpenTarget("ms-settings:network-wifi", nullptr);
-    } else if (kind == "bluetooth") {
-      OpenTarget("ms-settings:bluetooth", nullptr);
-    } else if (kind == "brightness") {
-      OpenTarget("ms-settings:display", nullptr);
     }
-    const bool persisted = persist([&](cJSON* root) {
-      const cJSON* item = cJSON_GetObjectItemCaseSensitive(root, "state");
-      const bool state = item && cJSON_IsTrue(item);
-      cJSON_DeleteItemFromObjectCaseSensitive(root, "state");
-      cJSON_AddBoolToObject(root, "state", !state);
-    });
-    RefreshSystemServices();
-    RefreshScenes(true);
-    return persisted;
+    if (!ok && error && error->empty()) *error = i18n::T(i18n::S::kToggleUnsupported);
+    if (ok) RefreshScenes(true);
+    return ok;
   }
   if (action.rfind("media.", 0) == 0) {
     if (!media_service_) return false;
@@ -5182,10 +5277,16 @@ bool App::HandleSystemAction(window::WidgetWindow* window, const std::string& ac
   }
   if (action.rfind("clipboard.copy:", 0) == 0) {
     if (!clipboard_service_) return false;
-    const int index = std::atoi(action.c_str() + 15);
-    if (index < 0) return false;
-    clipboard_service_->CopyToClipboard(static_cast<size_t>(index));
-    return true;
+    const auto snapshot = clipboard_service_->Snapshot();
+    if (!snapshot) return false;
+    const std::string prefix = "clipboard.copy:" + std::to_string(snapshot->generation) + ":";
+    if (!StartsWith(action, prefix)) {
+      window->RequestRender(0);
+      return false;
+    }
+    const int index = std::atoi(action.c_str() + prefix.size());
+    if (index < 0 || index >= static_cast<int>(snapshot->items.size())) return false;
+    return SetClipboardText(snapshot->items[static_cast<size_t>(index)]);
   }
   if (action == "folder.refresh") {
     if (!folder_service_) return false;
@@ -5199,11 +5300,11 @@ bool App::HandleSystemAction(window::WidgetWindow* window, const std::string& ac
     if (!folder_service_) return false;
     const widget::Settings settings(*current);
     const std::string path = settings.GetString("path", "", 1024);
-    const std::string parent = system::FolderService::Parent(path);
-    if (parent.empty() || parent == path) return false;
+    const std::string upper_path = system::FolderService::Parent(path);
+    if (upper_path.empty() || upper_path == path) return false;
     const bool persisted = persist([&](cJSON* root) {
       cJSON_DeleteItemFromObjectCaseSensitive(root, "path");
-      cJSON_AddStringToObject(root, "path", parent.c_str());
+      cJSON_AddStringToObject(root, "path", upper_path.c_str());
       cJSON_DeleteItemFromObjectCaseSensitive(root, "page");
       cJSON_AddNumberToObject(root, "page", 0);
     });
@@ -5215,8 +5316,14 @@ bool App::HandleSystemAction(window::WidgetWindow* window, const std::string& ac
     const widget::Settings settings(*current);
     const std::string path = settings.GetString("path", "", 1024);
     const auto snapshot = folder_service_->Snapshot(path);
-    const int index = std::atoi(action.c_str() + 12);
-    if (!snapshot || index < 0 || index >= static_cast<int>(snapshot->entries.size())) {
+    if (!snapshot || snapshot->loading || !snapshot->error.empty()) return false;
+    const std::string prefix = "folder.open:" + std::to_string(snapshot->generation) + ":";
+    if (!StartsWith(action, prefix)) {
+      window->RequestRender(0);
+      return false;
+    }
+    const int index = std::atoi(action.c_str() + prefix.size());
+    if (index < 0 || index >= static_cast<int>(snapshot->entries.size())) {
       return false;
     }
     return OpenTarget(snapshot->entries[static_cast<size_t>(index)].path, error);
@@ -5932,13 +6039,6 @@ void App::SyncAllDataSubscriptions() {
   }
 }
 
-int64_t App::PomodoroDurationMs(const config::Widget& widget, const std::string& phase) const {
-  const int minutes = phase == "short" ? widget.pomodoro_short_minutes
-                                       : (phase == "long" ? widget.pomodoro_long_minutes
-                                                          : widget.pomodoro_focus_minutes);
-  return std::max(1, minutes) * static_cast<int64_t>(60000);
-}
-
 void App::ShowNotification(const std::wstring& title, const std::wstring& body) {
   if (tray_) tray_->ShowNotification(title, body);
 }
@@ -5968,38 +6068,17 @@ void App::TickTimedWidgets(int64_t now_ms) {
       changed = true;
       continue;
     }
-    if (widget.type != config::WidgetType::kPomodoro || !widget.pomodoro_running ||
-        widget.pomodoro_deadline_unix_ms <= 0) {
+    if (widget.type == config::WidgetType::kStack || widget.type == config::WidgetType::kGroup) {
+      changed |= widget::AdvanceContainerTimers(widget, now_ms);
       continue;
     }
-    runtime::ActivityInputs deadline;
-    deadline.has_deadline = true;
-    deadline.now_unix_ms = now_ms;
-    deadline.deadline_unix_ms = widget.pomodoro_deadline_unix_ms;
-    // 睡眠恢复只结束当前阶段一次，不按错过的时间补算多轮。
-    if (!runtime::Evaluate(deadline).deadline_due) continue;
-    const std::string finished_phase = widget.pomodoro_phase;
-    if (finished_phase == "focus") {
-      widget.pomodoro_completed_rounds = std::min(1000000, widget.pomodoro_completed_rounds + 1);
-      const int interval = std::max(2, widget.pomodoro_rounds_before_long);
-      widget.pomodoro_phase =
-          (widget.pomodoro_completed_rounds % interval == 0) ? "long" : "short";
-    } else {
-      widget.pomodoro_phase = "focus";
-    }
-    const int64_t duration = PomodoroDurationMs(widget, widget.pomodoro_phase);
-    widget.pomodoro_remaining_ms = duration;
-    widget.pomodoro_running = widget.pomodoro_auto_start;
-    widget.pomodoro_deadline_unix_ms =
-        widget.pomodoro_running ? now_ms + duration : 0;
-    widget.pomodoro_notified_phase = finished_phase + ":" +
-                                     std::to_string(widget.pomodoro_completed_rounds);
+    if (!widget::AdvancePomodoro(widget, now_ms)) continue;
     notifications.emplace_back(Utf8ToUtf16(i18n::T(i18n::S::kPomodoroNotifyTitle)),
                                Utf8ToUtf16(i18n::T(i18n::S::kPomodoroNotifyBody)));
     changed = true;
     LogInfo("pomodoro.phase_complete",
             {{"widget", widget.id},
-             {"finished", finished_phase},
+             {"finished", widget.pomodoro_notified_phase},
              {"next", widget.pomodoro_phase},
              {"rounds", std::to_string(widget.pomodoro_completed_rounds)},
              {"auto_start", widget.pomodoro_auto_start ? "true" : "false"}});
@@ -6026,47 +6105,7 @@ bool App::ApplyPomodoroAction(const std::string& widget_id, const std::string& a
     return false;
   }
   config::Widget widget = *existing;
-  const int64_t now = NowUnixMs();
-  if (action == "toggle") {
-    if (widget.pomodoro_running) {
-      const int64_t remaining = std::max<int64_t>(
-          0, widget.pomodoro_deadline_unix_ms - now);
-      widget.pomodoro_remaining_ms = remaining > 0 ? remaining
-                                                   : PomodoroDurationMs(widget, widget.pomodoro_phase);
-      widget.pomodoro_running = false;
-      widget.pomodoro_deadline_unix_ms = 0;
-    } else {
-      const int64_t remaining =
-          widget.pomodoro_remaining_ms > 0 ? widget.pomodoro_remaining_ms
-                                           : PomodoroDurationMs(widget, widget.pomodoro_phase);
-      widget.pomodoro_remaining_ms = remaining;
-      widget.pomodoro_deadline_unix_ms = now + remaining;
-      widget.pomodoro_running = true;
-    }
-  } else if (action == "skip") {
-    const int interval = std::max(2, widget.pomodoro_rounds_before_long);
-    if (widget.pomodoro_phase == "focus") {
-      widget.pomodoro_phase =
-          ((widget.pomodoro_completed_rounds + 1) % interval == 0) ? "long" : "short";
-    } else {
-      widget.pomodoro_phase = "focus";
-    }
-    const int64_t duration = PomodoroDurationMs(widget, widget.pomodoro_phase);
-    widget.pomodoro_remaining_ms = duration;
-    widget.pomodoro_running = widget.pomodoro_auto_start;
-    widget.pomodoro_deadline_unix_ms = widget.pomodoro_running ? now + duration : 0;
-    widget.pomodoro_notified_phase.clear();
-  } else if (action == "reset") {
-    widget.pomodoro_phase = "focus";
-    widget.pomodoro_completed_rounds = 0;
-    widget.pomodoro_running = false;
-    widget.pomodoro_deadline_unix_ms = 0;
-    widget.pomodoro_remaining_ms = PomodoroDurationMs(widget, "focus");
-    widget.pomodoro_notified_phase.clear();
-  } else {
-    if (error) *error = "unknown pomodoro action";
-    return false;
-  }
+  if (!widget::ChangePomodoro(widget, action, NowUnixMs(), error)) return false;
   return ApplyWidget(widget, error);
 }
 
@@ -6835,7 +6874,10 @@ LRESULT App::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam
     case WM_DISPLAYCHANGE:
       SetTimer(hwnd, kTimerReflow, 250, nullptr);
       return 0;
+    case WM_SYSCOLORCHANGE:
     case WM_SETTINGCHANGE:
+      widget_high_contrast_ = ui::SystemHighContrastEnabled();
+      RefreshScenes(true);
       if (wparam == SPI_SETWORKAREA) SetTimer(hwnd, kTimerReflow, 250, nullptr);
       if (settings_.ui_theme == "system") {
         const bool light = WidgetUsesLightTheme();

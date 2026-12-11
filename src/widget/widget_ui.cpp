@@ -206,7 +206,7 @@ bool ApplyStateAction(config::Widget* widget, const std::string& action, std::st
 
 bool IsHostAction(const std::string& action) {
   static const char* kPrefixes[] = {
-      "open:", "copy:", "media.", "control.", "clipboard.", "color.", "folder.",
+      "game.expand", "open:", "copy:", "media.", "control.", "clipboard.", "color.", "folder.",
       "search.open:", "search.open", "launch:", "translate.", "ai.", "glass.",
       "slideshow.", "links.", "toggle.", "brightness.", "conv.edit.",
   };

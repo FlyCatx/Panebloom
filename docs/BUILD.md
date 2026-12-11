@@ -34,6 +34,7 @@ with `-Parallelism <1..32>` when the machine has more capacity.
 - Visual Studio 2026, Desktop C++ workload, MSVC x64
 - Windows 10 SDK 10.0.26100 (tested)
 - .NET 10 SDK 10.0.402 for the NativeAOT glass material build; the packaged app has no .NET runtime dependency
+- Windows SDK `fxc.exe` for the experimental native D2D glass pixel shader
 - CMake 3.25+ (the Visual Studio bundled CMake works)
 - PowerShell 5.1+
 
@@ -56,8 +57,8 @@ Set `$env:CMAKE` or install `cmake` on PATH if it is not under Visual Studio.
 # Test (uses the existing build if -SkipBuild)
 .\scripts\test.ps1 -Configuration Debug -SkipBuild
 
-# Package the clean 0.4.5 release into the local releases record and dist
-.\scripts\package.ps1 -Version 0.4.5 -OutputRoot ..\Desktop-widget-local\dist
+# Package the clean 0.7.0 release into the local releases record and dist
+.\scripts\package.ps1 -Version 0.7.0 -OutputRoot ..\Desktop-widget-local\dist
 
 # Preview cleanup (no deletion without -Apply)
 .\scripts\clean.ps1

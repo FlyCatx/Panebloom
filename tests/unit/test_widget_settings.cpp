@@ -79,6 +79,29 @@ TEST_CASE(ShowcaseSettingsResetUsesTypeSpecificDefaults) {
   CHECK_EQ(widget::FieldValue(glass, fields[1]), std::string("18"));
 }
 
+TEST_CASE(GlobalGlassModeDoesNotOverrideTheGlassPreviewToggle) {
+  config::GlassPreferences global;
+  global.mode = "plain";
+  global.blur = 27.0;
+  global.background_opacity = 0.41;
+  config::Widget clock;
+  clock.type = config::WidgetType::kClock;
+  clock.background_opacity = -1;
+  const auto clock_params = window::WidgetWindow::GlassSettings(clock, &global);
+  CHECK(clock_params.plain);
+  CHECK_NEAR(clock_params.blur, 27.0f, 0.001);
+  CHECK_NEAR(clock_params.background_opacity, 0.41f, 0.001);
+  CHECK_EQ(clock_params.refraction, 0.0f);
+
+  config::Widget glass;
+  glass.type = config::WidgetType::kGlass;
+  glass.background_opacity = -1;
+  glass.settings_json = "{\"mode\":\"glass\"}";
+  const auto glass_params = window::WidgetWindow::GlassSettings(glass, &global);
+  CHECK(!glass_params.plain);
+  CHECK(glass_params.refraction > 0);
+}
+
 TEST_CASE(LiquidAndPlainGlassUseTheConfiguredGaussianRadius) {
   config::Widget glass;
   glass.type = config::WidgetType::kGlass;
@@ -91,6 +114,11 @@ TEST_CASE(LiquidAndPlainGlassUseTheConfiguredGaussianRadius) {
   CHECK(liquid.tint < plain.tint);
   CHECK_EQ(plain.refraction, 0.0f);
   CHECK(liquid.refraction > 0);
+  CHECK_NEAR(liquid.ior, 1.7f, 0.001);
+  CHECK_NEAR(liquid.fresnel, 0.5f, 0.001);
+  CHECK_NEAR(liquid.glare, 0.5f, 0.001);
+  CHECK_EQ(plain.fresnel, 0.0f);
+  CHECK_EQ(plain.glare, 0.0f);
 }
 
 TEST_CASE(ComponentSettingsWriteValidJsonObject) {

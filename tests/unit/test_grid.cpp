@@ -181,7 +181,8 @@ TEST_CASE(WidgetRegistryMatchesSerializedTypeNames) {
   CHECK(widget::Supports(config::WidgetType::kAiChat, {2, 4}));
   CHECK(widget::Supports(config::WidgetType::kAiChat, {4, 4}));
   CHECK(widget::Supports(config::WidgetType::kGlass, {2, 2}));
-  CHECK(!widget::Supports(config::WidgetType::kGlass, {4, 2}));
+  CHECK(widget::Supports(config::WidgetType::kGlass, {4, 2}));
+  CHECK(widget::Supports(config::WidgetType::kGlass, {4, 4}));
   CHECK(widget::DefaultSpan(config::WidgetType::kCalendar).columns == 4);
   const widget::WidgetDefinition* definition = widget::FindByName("control-center");
   CHECK(definition != nullptr);

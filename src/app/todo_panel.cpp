@@ -25,9 +25,10 @@ std::wstring W(const char* text) { return Utf8ToUtf16(std::string(text)); }
 
 TodoPanel::TodoPanel(content::Store* store, std::string list_id,
                      ui::ThemePreference theme, std::string accent,
-                     std::function<void()> on_content_changed)
+                     std::function<void()> on_content_changed, std::string date)
     : store_(store),
       list_id_(std::move(list_id)),
+      date_(std::move(date)),
       theme_(theme),
       accent_(std::move(accent)),
       on_content_changed_(std::move(on_content_changed)) {}
@@ -35,6 +36,7 @@ TodoPanel::TodoPanel(content::Store* store, std::string list_id,
 TodoPanel::~TodoPanel() = default;
 
 std::string TodoPanel::ListName() const {
+  if (!date_.empty()) return date_;
   if (!store_) return {};
   const content::TaskList* list = store_->FindList(list_id_);
   if (!list) list = store_->DefaultList();
@@ -114,9 +116,14 @@ void TodoPanel::Draw(ui::Canvas& canvas, const ui::RectF& content) {
   canvas.DrawText(Utf8ToUtf16(list_name),
                   ui::RectF{content.left, content.top, content.right, content.top + 32.0f},
                   section, palette.text);
-  const std::vector<const content::Task*> tasks =
-      store_ ? store_->TasksForList(list_id_, true)
-             : std::vector<const content::Task*>{};
+  std::vector<const content::Task*> tasks;
+  if (store_ && date_.empty()) {
+    tasks = store_->TasksForList(list_id_, true);
+  } else if (store_) {
+    for (const auto& task : store_->tasks()) {
+      if (task.due_date == date_) tasks.push_back(&task);
+    }
+  }
   float y = content.top + 42.0f;
   const float row_height = 40.0f;
   const float add_height = 36.0f;
@@ -193,7 +200,7 @@ void TodoPanel::AddTask() {
   if (!submitted) return;
   const std::string title = Utf16ToUtf8(fields[0].value);
   std::string id;
-  const content::Result result = store_->CreateTask(list_id_, title, "", &id);
+  const content::Result result = store_->CreateTask(list_id_, title, date_, &id);
   if (!result.ok()) {
     SetStatus(result.message.empty() ? "cannot add task" : result.message, true);
     return;

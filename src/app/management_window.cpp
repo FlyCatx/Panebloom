@@ -133,6 +133,9 @@ constexpr int kDraftCancel = 660;
 constexpr int kDraftApply = 661;
 constexpr int kDraftSave = 662;
 constexpr int kDraftScaleBase = 670;
+constexpr int kGlassModeBase = 940;
+constexpr int kGlassBlurSlider = 950;
+constexpr int kGlassTransparencySlider = 951;
 constexpr int kDraftAnchorBase = 680;
 constexpr int kLaunchItemBase = 800;
 constexpr int kLaunchAddItem = 790;
@@ -237,6 +240,10 @@ std::wstring AccessibleFieldName(int id) {
     case kPomodoroRoundsEdit: return WF(S::kPomodoroRoundsBeforeLong);
     case kLaunchAddItem: return WF(S::kLaunchAdd);
     case kOpacitySlider: return WF(S::kAppearanceOpacity);
+    case kGlassBlurSlider: return WF(S::kGlassBlur);
+    case kGlassTransparencySlider: return WF(S::kGlassTransparency);
+    case kGlassModeBase:
+    case kGlassModeBase + 1: return WF(S::kGlassSettingsTitle);
     case kDraggable + 100: return WF(S::kClockShowDate);
     case kDraggable + 101: return WF(S::kClockShowWeekday);
     case kDraggable + 102: return WF(S::kClockUse24h);
@@ -960,7 +967,8 @@ void ManagementWindow::DrawSelector(ui::Canvas& canvas, int id, const RectF& fra
   if (!disabled) focus_order_.push_back(id);
 }
 
-void ManagementWindow::DrawSlider(ui::Canvas& canvas, int id, const RectF& track, float value) {
+void ManagementWindow::DrawSlider(ui::Canvas& canvas, int id, const RectF& track, float value,
+                                  const std::wstring& label) {
   const ui::Palette& palette = theme().palette;
   const RectF bar{track.left, track.Center().y - 2.0f, track.right, track.Center().y + 2.0f};
   canvas.FillRoundRect(bar, 2.0f, palette.control);
@@ -977,9 +985,10 @@ void ManagementWindow::DrawSlider(ui::Canvas& canvas, int id, const RectF& track
                                bar.Center().y + 10.0f},
                          10.0f, palette.focus, 2.0f);
   }
-  AddHit(id, track.Inset(-10.0f), WF(S::kAppearanceOpacity), L"slider");
+  AddHit(id, track.Inset(-10.0f), label.empty() ? WF(S::kAppearanceOpacity) : label, L"slider");
   focus_order_.push_back(id);
-  opacity_track_ = track;
+  slider_tracks_[id] = track;
+  if (id == kOpacitySlider) opacity_track_ = track;
 }
 
 void ManagementWindow::DrawToggleRow(ui::Canvas& canvas, int id, const RectF& rect,
@@ -1819,6 +1828,81 @@ float ManagementWindow::RenderAppearancePage(ui::Canvas& canvas, const RectF& vi
   const ui::Palette& palette = theme().palette;
   float y = viewport.top - scroll;
   const float card_gap = 12.0f;
+  ui::TextStyle caption = ui::CaptionStyle(tokens());
+  caption.wrap = true;
+
+  // 全局材质：左侧是白底黑字的大底 + 较小的 GlassClone 预览，右侧是模式/模糊/透明度。
+  const RectF glass_card{viewport.left, y, viewport.right, y + 206.0f};
+  DrawCard(canvas, glass_card);
+  DrawSectionTitle(canvas,
+                   RectF{glass_card.left + 16.0f, glass_card.top + 12.0f,
+                         glass_card.right - 16.0f, glass_card.top + 42.0f},
+                   WF(S::kGlassSettingsTitle), L"");
+  const float preview_w = std::clamp(glass_card.Width() * 0.34f, 160.0f, 230.0f);
+  const float preview_h = 132.0f;
+  const RectF preview_rect{glass_card.left + 16.0f, glass_card.top + 50.0f,
+                           glass_card.left + 16.0f + preview_w,
+                           glass_card.top + 50.0f + preview_h};
+  canvas.FillRoundRect(preview_rect, 12.0f, palette.control);
+  if (render_device_ && host_) {
+    config::Widget style;
+    style.type = config::WidgetType::kGlass;
+    style.panel = true;
+    style.width = preview_w;
+    style.height = preview_h;
+    style.settings_json = "{}";
+    const scene::Scene preview_scene =
+        host_->BuildGlassPreview(style, static_cast<int>(preview_w),
+                                 static_cast<int>(preview_h));
+    canvas.PushRoundClip(preview_rect, 12.0f);
+    auto* target = canvas.target();
+    D2D1::Matrix3x2F original;
+    target->GetTransform(&original);
+    target->SetTransform(D2D1::Matrix3x2F::Translation(preview_rect.left, preview_rect.top) *
+                         original);
+    gfx::ScenePainter painter(*render_device_, target, {},
+                              static_cast<float>(GetDpiForWindow(hwnd_)));
+    painter.DrawCommands(preview_scene, nullptr);
+    target->SetTransform(original);
+    canvas.PopRoundClip();
+  }
+
+  const config::GlassPreferences& glass = host_->Settings().glass;
+  const float controls_left = preview_rect.right + 20.0f;
+  const float controls_right = glass_card.right - 16.0f;
+  const int glass_mode = glass.mode == "plain" ? 1 : 0;
+  DrawChoiceRow(canvas, kGlassModeBase,
+                RectF{controls_left, glass_card.top + 48.0f, controls_right,
+                      glass_card.top + 92.0f},
+                WF(S::kGlassMode), {WF(S::kGlassMaterial), WF(S::kGlassPlain)}, glass_mode);
+  const float blur_pct = static_cast<float>(glass.blur / 48.0);
+  canvas.DrawText(WF(S::kGlassBlur),
+                  RectF{controls_left, glass_card.top + 102.0f, controls_left + 110.0f,
+                        glass_card.top + 124.0f},
+                  caption, palette.secondary);
+  canvas.DrawText(std::to_wstring(static_cast<int>(std::lround(glass.blur))) + L" DIP",
+                  RectF{controls_right - 94.0f, glass_card.top + 102.0f, controls_right,
+                        glass_card.top + 124.0f},
+                  caption, palette.secondary);
+  DrawSlider(canvas, kGlassBlurSlider,
+             RectF{controls_left + 112.0f, glass_card.top + 114.0f, controls_right - 100.0f,
+                   glass_card.top + 130.0f},
+             blur_pct, WF(S::kGlassBlur));
+  const float transparency = 1.0f - static_cast<float>(glass.background_opacity);
+  canvas.DrawText(WF(S::kGlassTransparency),
+                  RectF{controls_left, glass_card.top + 142.0f, controls_left + 126.0f,
+                        glass_card.top + 164.0f},
+                  caption, palette.secondary);
+  canvas.DrawText(std::to_wstring(static_cast<int>(std::lround(transparency * 100.0f))) +
+                      L"%",
+                  RectF{controls_right - 94.0f, glass_card.top + 142.0f, controls_right,
+                        glass_card.top + 164.0f},
+                  caption, palette.secondary);
+  DrawSlider(canvas, kGlassTransparencySlider,
+             RectF{controls_left + 128.0f, glass_card.top + 154.0f, controls_right - 100.0f,
+                   glass_card.top + 170.0f},
+             transparency, WF(S::kGlassTransparency));
+  y += glass_card.Height() + card_gap;
 
   const RectF theme_card{viewport.left, y, viewport.right, y + 104.0f};
   DrawCard(canvas, theme_card);
@@ -1869,8 +1953,6 @@ float ManagementWindow::RenderAppearancePage(ui::Canvas& canvas, const RectF& vi
   }
   y += accent_card.Height() + card_gap;
 
-  ui::TextStyle caption = ui::CaptionStyle(tokens());
-  caption.wrap = true;
   const bool selected = HasWidget();
   const RectF widget_card{viewport.left, y, viewport.right, y + 286.0f};
   DrawCard(canvas, widget_card);
@@ -2653,13 +2735,23 @@ void ManagementWindow::OnMouseMove(float x, float y, bool down) {
     hover_id_ = id;
     Invalidate();
   }
-  if (slider_drag_id_ == kOpacitySlider && down) {
+  if (slider_drag_id_ != 0 && down) {
+    const auto track = slider_tracks_.find(slider_drag_id_);
+    if (track == slider_tracks_.end()) return;
     const float fraction = std::clamp(
-        (x - opacity_track_.left) / std::max(1.0f, opacity_track_.Width()), 0.0f, 1.0f);
-    opacity_value_ = fraction;
-    opacity_from_slider_ = true;
-    if (config::Widget* widget = DraftWidget()) widget->background_opacity = fraction;
-    MarkDraftDirty();
+        (x - track->second.left) / std::max(1.0f, track->second.Width()), 0.0f, 1.0f);
+    if (slider_drag_id_ == kOpacitySlider) {
+      opacity_value_ = fraction;
+      opacity_from_slider_ = true;
+      if (config::Widget* widget = DraftWidget()) widget->background_opacity = fraction;
+      MarkDraftDirty();
+    } else if (slider_drag_id_ == kGlassBlurSlider && host_) {
+      host_->Settings().glass.blur = fraction * 48.0;
+      glass_settings_dirty_ = true;
+    } else if (slider_drag_id_ == kGlassTransparencySlider && host_) {
+      host_->Settings().glass.background_opacity = 1.0 - fraction;
+      glass_settings_dirty_ = true;
+    }
     Invalidate();
   }
 }
@@ -2708,14 +2800,26 @@ bool ManagementWindow::OnMouseDown(float x, float y, int button) {
   focus_id_ = target->id;
   pressed_id_ = target->id;
   SetCapture(hwnd_);
-  if (target->id == kOpacitySlider) {
-    slider_drag_id_ = kOpacitySlider;
-    const float fraction = std::clamp(
-        (x - opacity_track_.left) / std::max(1.0f, opacity_track_.Width()), 0.0f, 1.0f);
-    opacity_value_ = fraction;
-    opacity_from_slider_ = true;
-    if (config::Widget* widget = DraftWidget()) widget->background_opacity = fraction;
-    MarkDraftDirty();
+  if (target->id == kOpacitySlider || target->id == kGlassBlurSlider ||
+      target->id == kGlassTransparencySlider) {
+    slider_drag_id_ = target->id;
+    const auto track = slider_tracks_.find(target->id);
+    if (track != slider_tracks_.end()) {
+      const float fraction = std::clamp(
+          (x - track->second.left) / std::max(1.0f, track->second.Width()), 0.0f, 1.0f);
+      if (target->id == kOpacitySlider) {
+        opacity_value_ = fraction;
+        opacity_from_slider_ = true;
+        if (config::Widget* widget = DraftWidget()) widget->background_opacity = fraction;
+        MarkDraftDirty();
+      } else if (target->id == kGlassBlurSlider && host_) {
+        host_->Settings().glass.blur = fraction * 48.0;
+        glass_settings_dirty_ = true;
+      } else if (target->id == kGlassTransparencySlider && host_) {
+        host_->Settings().glass.background_opacity = 1.0 - fraction;
+        glass_settings_dirty_ = true;
+      }
+    }
   }
   Invalidate();
   return true;
@@ -2732,6 +2836,7 @@ void ManagementWindow::OnMouseUp(float x, float y, int button) {
     const HitTarget* target = HitTest(x, y);
     if (target && target->id == pressed && !target->disabled) Activate(pressed);
   }
+  if (glass_settings_dirty_) CommitGlassSettings();
   Invalidate();
 }
 
@@ -2869,6 +2974,21 @@ bool ManagementWindow::OnKeyDown(UINT virtual_key, UINT repeat_count, UINT flags
     opacity_from_slider_ = true;
     if (config::Widget* widget = DraftWidget()) widget->background_opacity = opacity_value_;
     MarkDraftDirty();
+    Invalidate();
+    return true;
+  }
+  if (host_ && (focus_id_ == kGlassBlurSlider || focus_id_ == kGlassTransparencySlider) &&
+      (virtual_key == VK_LEFT || virtual_key == VK_RIGHT)) {
+    const float delta = virtual_key == VK_RIGHT ? 0.05f : -0.05f;
+    if (focus_id_ == kGlassBlurSlider) {
+      host_->Settings().glass.blur =
+          std::clamp(host_->Settings().glass.blur + delta * 48.0, 0.0, 48.0);
+    } else {
+      host_->Settings().glass.background_opacity =
+          std::clamp(host_->Settings().glass.background_opacity - delta, 0.0, 1.0);
+    }
+    glass_settings_dirty_ = true;
+    CommitGlassSettings();
     Invalidate();
     return true;
   }
@@ -3051,6 +3171,13 @@ void ManagementWindow::Activate(int id) {
                                         config::WidgetType::kQuickLaunch,
                                         config::WidgetType::kWeather};
     AddWidget(types[id - kAddTypeBase]);
+    return;
+  }
+  if (id >= kGlassModeBase && id < kGlassModeBase + 2) {
+    if (!host_) return;
+    host_->Settings().glass.mode = id == kGlassModeBase ? "glass" : "plain";
+    glass_settings_dirty_ = true;
+    CommitGlassSettings();
     return;
   }
   if (id >= kThemeBase && id < kThemeBase + 3) {
@@ -3899,6 +4026,18 @@ void ManagementWindow::ResetDraftAppearance() {
   Invalidate();
 }
 
+void ManagementWindow::CommitGlassSettings() {
+  if (!host_ || !glass_settings_dirty_) return;
+  std::string error;
+  if (!host_->SaveSettings(&error)) {
+    SetStatusError(error);
+    return;
+  }
+  glass_settings_dirty_ = false;
+  host_->NotifySettingsChanged();
+  Invalidate();
+}
+
 void ManagementWindow::SaveUiTheme(const std::string& theme_name, const std::string& accent) {
   if (!host_) return;
   const std::string old_theme = host_->Settings().ui_theme;
@@ -4592,12 +4731,22 @@ bool ManagementWindow::RunInteractionSelfTest(std::string* error) {
     if (error) *error = "library type card hit is missing";
     return false;
   }
+  if (!HandlePageAction(kLibSizeBase)) {
+    if (error) *error = "library could not select the 1x1 size";
+    return false;
+  }
   if (!click(kLibAdd)) {
     if (error) *error = "library add hit is missing";
     return false;
   }
   if (host_->Config().widgets.size() != widgets_before + 1) {
     if (error) *error = "library add did not create a widget";
+    return false;
+  }
+
+  const config::Widget& added = host_->Config().widgets.back();
+  if (added.span_columns != 1 || added.span_rows != 1) {
+    if (error) *error = "library did not place its selected span";
     return false;
   }
 
@@ -4791,6 +4940,14 @@ bool ManagementWindow::AccessibleChild(int index, ui::AccessibleNode* node) cons
     node->selected = (hit.id == kLibCategoryBase && library_category_ < 0) ||
                      (hit.id > kLibCategoryBase &&
                       library_category_ == hit.id - kLibCategoryBase - 1);
+  } else if (hit.id >= kGlassModeBase && hit.id < kGlassModeBase + 2) {
+    const int selected = host_ && host_->Settings().glass.mode == "plain" ? 1 : 0;
+    node->selected = hit.id - kGlassModeBase == selected;
+  } else if (hit.id == kGlassBlurSlider && host_) {
+    node->value = std::to_wstring(static_cast<int>(std::lround(host_->Settings().glass.blur)));
+  } else if (hit.id == kGlassTransparencySlider && host_) {
+    node->value = std::to_wstring(static_cast<int>(std::lround(
+        (1.0 - host_->Settings().glass.background_opacity) * 100.0)));
   } else if (hit.id == kThemeBase || (hit.id > kThemeBase && hit.id < kThemeBase + 3)) {
     const int selected = host_ && host_->Settings().ui_theme == "dark"
                              ? 1
