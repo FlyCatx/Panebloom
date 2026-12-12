@@ -83,7 +83,7 @@ config::Widget MakeChild(const config::Widget& parent, const cJSON* child, int i
   widget.height = height;
   widget.span_columns = span.columns;
   widget.span_rows = span.rows;
-  widget.panel = false;
+  widget.panel = config::UsesNativeSurface(widget.type);
   widget.font_family = parent.font_family;
   widget.text_color = parent.text_color;
   widget.background_opacity = parent.background_opacity;
@@ -284,11 +284,13 @@ BuildResult BuildStack(const UiContext& context) {
   }
   result.hits = std::move(child.hits);
   // 顶部轮换条：上一项 / 序号 / 下一项。
-  AddRoundRect(&result.scene, 0, 0, context.width, chrome, 8, RGBA(0x00000055));
-  AddText(&result.scene, 4, 4, 22, 18, "‹", 12, 600, ThemeText(context), "center");
-  AddText(&result.scene, context.width / 2 - 40, 4, 80, 18,
-          std::to_string(index + 1) + " / " + std::to_string(count), 9.5, 400,
-          ThemeMuted(context), "center");
+  AddText(&result.scene, 4, 4, 22, 18, "‹", 13, 600, ThemeText(context), "center");
+  const int dots = std::min(count, 7);
+  const int first = std::clamp(index - 3, 0, count - dots);
+  for (int i = 0; i < dots; ++i)
+    AddCircle(&result.scene, context.width / 2 + (i - (dots - 1) * .5) * 8, chrome / 2,
+              i + first == index ? 2.7 : 1.8,
+              i + first == index ? ThemeText(context) : ThemeMuted(context));
   AddText(&result.scene, context.width - 26, 4, 22, 18, "›", 12, 600, ThemeText(context),
           "center");
   AddHit(&result, 0, 0, 26, chrome, "stack.prev", "prev");
@@ -366,7 +368,7 @@ BuildResult BuildGroup(const UiContext& context) {
                          (placement.span.columns - 1) * gap;
     const double height = placement.span.rows * cell_height +
                           (placement.span.rows - 1) * gap;
-    AddRoundRect(&result.scene, x, y, width, height, 8, RGBA(0xFFFFFF08));
+    // 直接使用子卡自己的底板，避免叠加第二层边框。
     BuildResult child_result = BuildChild(context, child, i, width - 4, height - 4, x + 2,
                                           y + 2,
                                           "group.child:" + std::to_string(i) + ":" +

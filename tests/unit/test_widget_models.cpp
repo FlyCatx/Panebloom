@@ -118,7 +118,7 @@ TEST_CASE(RegisteredWidgetSpansProduceBoundedScenesAndActions) {
       if (!valid) defects += card.id + " " + layout::SpanName(span) + "\n";
     }
   }
-  CHECK_EQ(count, static_cast<size_t>(171));
+  CHECK_EQ(count, static_cast<size_t>(192));
   CHECK_EQ(defects, std::string());
 }
 
@@ -378,6 +378,69 @@ TEST_CASE(SearchDisplaysRegisteredLabelsAndPreservesOpenTargets) {
   CHECK(excluded_non_match);
 }
 
+TEST_CASE(AutomaticMaterialHonorsWidgetOverrideAndOldGlobalSettings) {
+  config::Widget w;
+  using T = config::WidgetType;
+  w.type = T::kWeather;
+  for (const auto& def : widget::All()) {
+    if (!config::UsesNativeSurface(def.type)) continue;
+    w.type = def.type;
+    for (const auto* mode : {"follow", "auto", "tinted", "glass", "plain"}) {
+      w.material = mode;
+      CHECK(config::ResolveMaterial(w, "glass") == "solid");
+    }
+  }
+  w.material = "follow";
+  w.type = T::kBattery;
+  CHECK(config::ResolveMaterial(w, "auto") == "glass");
+  w.type = T::kAnalogClock;
+  CHECK(config::ResolveMaterial(w, "auto") == "solid");
+  w.material = "auto";
+  CHECK(config::ResolveMaterial(w, "plain") == "solid");
+  w.material = "plain";
+  CHECK(config::ResolveMaterial(w, "solid") == "plain");
+  const auto dir = MakeConfigDir("material-override");
+  config::AppConfig cfg;
+  CHECK(LoadBody(
+      dir,
+      R"({"id":"sticky","type":"note","size":{"width":264,"height":128},"material":"tinted","alternate_style":true,"recent_notes":true,"background_color":"#234567AA","background_opacity":0.5})",
+      &cfg));
+  cfg.config_dir = dir;
+  cfg.schema_dir = test::SourceDir() / "schemas";
+  std::string error;
+  CHECK(config::Save(cfg, &error));
+  config::AppConfig restored;
+  CHECK(config::Load(dir, cfg.schema_dir, &restored).ok);
+  const auto& saved = restored.widgets.front();
+  CHECK(saved.material == "tinted" && saved.recent_notes && saved.alternate_style);
+  CHECK(saved.background_color == "#234567AA" && saved.background_opacity == 0.5);
+}
+
+TEST_CASE(RecentNoteRowsOpenNewestFirstAndKeepBoundNote) {
+  config::Theme theme;
+  config::Widget w;
+  w.type = config::WidgetType::kNote;
+  w.width = 264;
+  w.height = 128;
+  w.note_id = "first";
+  content::Store store({{"first","One","Body",1,2},{"second","Two","Body",1,3}}, {}, {});
+  app::SceneContext ctx;
+  ctx.widget = &w;
+  ctx.theme = &theme;
+  ctx.content = &store;
+  std::vector<widget::HitRegion> hits;
+  w.recent_notes = true;
+  app::BuildWidgetScene(ctx, &hits);
+  CHECK(hits.size() == 2);
+  CHECK(hits[0].action == "note.open:second");
+  CHECK(hits[1].action == "note.open:first");
+  CHECK(hits[0].y + hits[0].height <= hits[1].y);
+  hits.clear();
+  w.recent_notes = false;
+  app::BuildWidgetScene(ctx, &hits);
+  CHECK(hits.size() == 1 && hits.front().action == "note.edit");
+}
+
 TEST_CASE(ConfigRoundTripsCountdownPomodoroAndLauncher) {
   const std::filesystem::path directory = MakeConfigDir("widget-models");
   config::AppConfig config;
@@ -564,6 +627,10 @@ TEST_CASE(ClockFacesAndControlCenterUseTheComponentSettings) {
   const auto large = widget::Build(context);
   CHECK(has_hit(large, "control.sound"));
   CHECK(has_hit(large, "control.mic"));
+  CHECK(has_hit(large, "control.volume:"));
+  CHECK(!has_hit(large, "brightness.set:"));
+  center.settings_json = "{}";
+  CHECK(has_hit(widget::Build(context), "brightness.set:"));
   CHECK(has_hit(large, "control.desktop_icons"));
   for (const auto& hit : large.hits) {
     CHECK(hit.x >= 0 && hit.y >= 0);
@@ -597,7 +664,12 @@ TEST_CASE(CompactCardsDrawControlsThatMatchTheirHitTargets) {
   };
   check(config::WidgetType::kCountdown, i18n::S::kCountdownReset, "countdown.reset");
   check(config::WidgetType::kPomodoro, i18n::S::kPomodoroStart, "pomodoro.toggle");
-  check(config::WidgetType::kWeather, i18n::S::kWeatherDetails, "weather.details");
+  widget.type = config::WidgetType::kWeather;
+  std::string action;
+  CHECK(app::HitTestWidget(widget, theme, content, settings, {}, 31, 31, &action));
+  CHECK_EQ(action, std::string("weather.details"));
+  for (const auto& cmd : app::BuildWidgetScene(context).commands)
+    CHECK(cmd.text != i18n::T(i18n::S::kWeatherRefresh));
 }
 TEST_CASE(CompactMediaShowsOnlyTheCurrentTrackAndPlaybackAction) {
   config::Widget widget;
@@ -761,6 +833,33 @@ TEST_CASE(DateUsesSnapshotAndKeepsTheDayAsThePrimaryValue) {
   CHECK_EQ(app::NextWidgetDeadlineMs(date, context.now_unix_ms), 0);
 }
 
+TEST_CASE(GoalUsesSameRoundingOnAllSizes) {
+  config::Widget goal;
+  goal.type = config::WidgetType::kGoal;
+  goal.settings_json = R"({"current":15,"target":24})";
+  config::Theme theme;
+  widget::UiContext ctx;
+  ctx.widget = &goal;
+  ctx.theme = &theme;
+  for (auto span : widget::Find(goal.type)->spans) {
+    ctx.width = (ctx.columns = span.columns) * 68 - 8;
+    ctx.height = (ctx.rows = span.rows) * 68 - 8;
+    const auto result = widget::Build(ctx);
+    CHECK(std::any_of(result.scene.commands.begin(), result.scene.commands.end(),
+                      [](const auto& cmd) { return cmd.text == "63%"; }));
+  }
+}
+
+TEST_CASE(AlbumPlaybackResumesAtTheCurrentImage) {
+  config::Widget photo;
+  photo.type = config::WidgetType::kSlideshow;
+  photo.settings_json = R"({"started":1000,"interval_seconds":5,"index":2})";
+  CHECK_EQ(widget::SlideIndex(widget::Settings(photo), 6000, 3), size_t{0});
+  std::string error;
+  CHECK(widget::ApplyStateAction(&photo, "slideshow.toggle:1", &error));
+  CHECK_EQ(widget::SlideIndex(widget::Settings(photo), 71000, 3), size_t{1});
+}
+
 TEST_CASE(WideMediaAddsArtworkAndArtistWithoutInventingSeekOrPlaybackControls) {
   config::Widget media_widget;
   media_widget.type = config::WidgetType::kMedia;
@@ -789,4 +888,103 @@ TEST_CASE(WideMediaAddsArtworkAndArtistWithoutInventingSeekOrPlaybackControls) {
   const auto next = widget::Build(context);
   CHECK_EQ(next.hits.size(), static_cast<size_t>(1));
   CHECK_EQ(next.hits.front().action, "media.next");
+}
+
+// 功能：覆盖七档占格、深浅主题、年末跨日和恒温区间。
+TEST_CASE(Widget081TrendsCalendarAndPaper) {
+  config::Theme theme;
+  config::Widget card;
+  content::Store store;
+  app::SceneContext context;
+  context.content = &store;
+  context.theme = &theme;
+  context.widget = &card;
+  card.type = config::WidgetType::kData;
+  card.panel = true;
+  card.width = 264;
+  card.height = 128;
+  card.span_columns = 4;
+  card.span_rows = 2;
+  card.rows = {"cpu.usage"};
+  data::Snapshot sample;
+  sample.values[data::Key::kCpuUsage] = {true, 42, "%", 0, "ok"};
+  context.data_snapshot = &sample;
+  std::vector<widget::HitRegion> hits;
+  const auto cold = app::BuildWidgetScene(context, &hits);
+  CHECK(!hits.empty() && hits.front().action == "metric:cpu.usage");
+  sample.history[data::Key::kCpuUsage] = {20, 80, 42};
+  const auto chart = app::BuildWidgetScene(context);
+  CHECK(chart.commands.size() > cold.commands.size());
+  CHECK(std::any_of(chart.commands.begin(), chart.commands.end(), [](const auto& cmd) {
+    return cmd.op == scene::Op::kText && cmd.text.find("+22") == 0;
+  }));
+  card.type = config::WidgetType::kCalendar;
+  CHECK(ParseLocalDateTimeMs("2026-12-12 12:59:30", &context.now_unix_ms));
+  const auto calendar = app::BuildWidgetScene(context, &hits);
+  CHECK(std::any_of(hits.begin(), hits.end(), [](const auto& hit) {
+    return hit.x > 132 && hit.action == "cal.select:2026-12-12";
+  }));
+  CHECK(std::any_of(calendar.commands.begin(), calendar.commands.end(), [](const auto& cmd) {
+    return cmd.op == scene::Op::kCircle && cmd.color.r > cmd.color.g;
+  }));
+}
+
+TEST_CASE(Widget080AllSizesAndCalendarBoundary) {
+  config::Theme theme;
+  config::Widget card;
+  app::SceneContext context;
+  context.theme = &theme;
+  context.widget = &card;
+  CHECK(ParseLocalDateTimeMs("2026-12-31 12:59:30", &context.now_unix_ms));
+  card.settings_json = R"({"events":[{"date":"2026-12-31","start":"14:00","title":"Review"},{"date":"2027-01-01","start":"09:00","title":"Plan"}]})";
+  data::WeatherSnapshot wx;
+  wx.status = data::WeatherStatus::kReady;
+  wx.temperature = -4;
+  for (int i = 0; i < 6; ++i) {
+    wx.hourly.push_back({std::to_string(13 + i) + ":00", -4, i % 2 ? 61 : 0});
+    wx.daily.push_back({"01-0" + std::to_string(i + 1), -4, -4, 71});
+  }
+  context.weather = &wx;
+  data::Snapshot data;
+  data.values[data::Key::kCpuUsage] = {true, 42, "%", 0, "ok"};
+  context.data_snapshot = &data;
+  card.rows = {"cpu.usage", "memory.usage", "net.rx"};
+  for (const auto kind : {config::WidgetType::kSchedule, config::WidgetType::kData,
+                          config::WidgetType::kWeather}) {
+    card.type = kind;
+    for (const auto& span : layout::kSpans) {
+      CHECK(widget::Supports(kind, span));
+      card.span_columns = span.columns;
+      card.span_rows = span.rows;
+      for (const int pitch : {48, 68, 84}) {
+        card.width = pitch * span.columns - 8;
+        card.height = pitch * span.rows - 8;
+        for (const bool light : {false, true}) {
+          context.widget_light_mode = light;
+          const auto scene = app::BuildWidgetScene(context);
+          const auto has = [&](const std::string& value) {
+            return std::any_of(scene.commands.begin(), scene.commands.end(),
+                               [&](const auto& cmd) { return cmd.text == value; });
+          };
+          CHECK(scene.commands.size() > 1);
+          for (const auto& cmd : scene.commands) {
+            if (cmd.op != scene::Op::kText) continue;
+            CHECK(cmd.x >= 0 && cmd.y >= 0 && cmd.width > 0 && cmd.height > 0);
+            CHECK(cmd.x + cmd.width <= card.width + 0.01);
+            CHECK(cmd.y + cmd.height <= card.height + 0.01);
+          }
+          if (span.columns != 4 || span.rows != 4 || pitch < 68) continue;
+          if (kind == config::WidgetType::kSchedule) {
+            CHECK(has("Review") && has("Plan"));
+            CHECK(has("12:59") && has("09:00"));
+          }
+          if (kind == config::WidgetType::kWeather) CHECK(has("18:00") && has("01-05"));
+          if (kind == config::WidgetType::kData) {
+            CHECK(has("42%") && has("--"));
+            CHECK(!has("cpu.usage") && !has("net.rx"));
+          }
+        }
+      }
+    }
+  }
 }

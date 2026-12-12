@@ -67,43 +67,56 @@ BuildResult BuildBattery(const UiContext& context) {
   const bool has = percent && percent->valid;
   const double value = has ? std::clamp(percent->value, 0.0, 100.0) : 0.0;
   const bool is_charging = charging && charging->valid && charging->value > 0.5;
-  const double padding = 12.0;
-  const scene::Color accent = value <= 20 ? RGBA(0xE05A5AFF) : ThemeAccent(context);
-  if (!has) {
-    AddText(&result.scene, padding, padding, context.width - 2 * padding,
-            context.height - 2 * padding, i18n::T(i18n::S::kBatteryNoBattery), 12, 400,
-            ThemeMuted(context), "center");
+  const auto& palette = CardTokens(context).surfaces;
+  const auto color = value <= 10 ? palette.red : value <= 20 ? palette.sun : palette.down;
+  const scene::Color ink{color.r, color.g, color.b, color.a};
+  const double w = context.width, h = context.height;
+  const bool row = w > h * 1.45 || (w >= 210 && h >= 210);
+  // 设备列表只显示实际可用的本机数据，窄长卡保留状态文字。
+  if (context.rows >= 4 && !context.widget->alternate_style && has && w >= 110) {
+    const bool wide = w >= 180;
+    const double pad = CardInset(context);
+    const double bar = wide ? 28 : 21;
+    const double end = w - pad - bar - 3;
+    const double y0 = wide ? pad + 13 : pad + 45;
+    const auto label = std::to_string(static_cast<int>(std::lround(value))) + "%";
+    AddSvgIcon(&result.scene, pad, pad + 4, 17, 17, "monitor", ThemeText(context));
+    AddCardText(&result, context, pad + 22, pad, wide ? end - pad - 73 : w - 2 * pad - 22, 26,
+                i18n::CurrentLocale() == i18n::Locale::kEnUS ? "This PC" : "此电脑", 14, 550,
+                ThemeText(context));
+    AddText(&result.scene, end - 48, y0 - 12, 43, 24, label, 12, 550, ThemeText(context), "right");
+    AddRoundRect(&result.scene, end, y0 - 6, bar, 12, 3, ThemeMuted(context));
+    AddRoundRect(&result.scene, end + bar + 1, y0 - 2, 2, 4, 1, ThemeMuted(context));
+    if (value > 0)
+      AddRoundRect(&result.scene, end + 1, y0 - 5, (bar - 2) * value / 100, 10, 2, ink);
+    if (is_charging)
+      AddSvgIcon(&result.scene, end + bar / 2 - 7, y0 - 7, 14, 14, "bolt", ThemeText(context));
+    auto line = ThemeMuted(context);
+    line.a *= 0.25f;
+    AddLine(&result.scene, pad, y0 + 22, w - pad, y0 + 22, 1, line);
+    result.next_update_ms = 5000;
     return result;
   }
-  if (context.height < 95) {
-    AddText(&result.scene, 0, context.height * 0.2, context.width, context.height * 0.45,
-            std::to_string(static_cast<int>(std::lround(value))) + "%", context.height * 0.24,
-            600, ThemeText(context), "center");
-    AddRoundRect(&result.scene, padding, context.height * 0.72, context.width - 2 * padding,
-                 6, 3, RGBA(0xFFFFFF1C));
-    AddRoundRect(&result.scene, padding, context.height * 0.72,
-                 (context.width - 2 * padding) * value / 100.0, 6, 3, accent);
-    if (is_charging) {
-      AddSvgIcon(&result.scene, (context.width - 14) / 2, context.height * 0.55,
-                 14, 14, "bolt", ThemeAccent(context));
-    }
-  } else {
-    const double header = AddHeader(context, &result, i18n::T(i18n::S::kTypeBattery));
-    if (is_charging) {
-      AddSvgIcon(&result.scene, context.width - padding - 14, 10, 14, 14, "bolt", accent);
-    }
-    AddText(&result.scene, padding, header, context.width - 2 * padding, 40,
-            std::to_string(static_cast<int>(std::lround(value))) + "%", 26, 600,
-            ThemeText(context));
-    const double bar_y = header + 44;
-    AddRoundRect(&result.scene, padding, bar_y, context.width - 2 * padding, 8, 4,
-                 RGBA(0xFFFFFF1C));
-    AddRoundRect(&result.scene, padding, bar_y, (context.width - 2 * padding) * value / 100.0,
-                 8, 4, accent);
-    AddText(&result.scene, padding, bar_y + 14, context.width - 2 * padding, 18,
-            is_charging ? i18n::T(i18n::S::kBatteryCharging)
-                        : (percent->status.empty() ? "" : percent->status),
-            10.5, 400, ThemeMuted(context));
+  const double r = row ? std::min(h * 0.32, w * 0.16) : std::min(w, h) * 0.36;
+  const double x = row ? w * 0.23 : w / 2;
+  const double y = h / 2;
+  auto track = ThemeText(context);
+  track.a *= 0.17f;
+  AddProgressRing(&result.scene, x, y, r, std::max(2.5, r * 0.16), value / 100, track, ink);
+  const auto label = has ? std::to_string(static_cast<int>(std::lround(value))) + "%" : "--";
+  AddText(&result.scene, x-r, y-r*0.45, r*2, r*0.9, label, r*0.49, 600, ThemeText(context), "center");
+  if (is_charging && has)
+    AddSvgIcon(&result.scene, x-r*0.2, y+r*0.31, r*0.4, r*0.4, "bolt", ink);
+  const auto title = i18n::T(i18n::S::kTypeBattery);
+  const auto status = !has ? i18n::T(i18n::S::kBatteryNoBattery) :
+      is_charging ? i18n::T(i18n::S::kBatteryCharging) : title;
+  if (!has && !row && h <= w*1.4 && w >= 100) {
+    AddText(&result.scene, x-r*0.85, y+r*0.2, r*1.7, r*0.45, status, 10, 400, ThemeMuted(context), "center");
+  }
+  if (row) {
+    AddText(&result.scene, w*0.45, y-14, w*0.49, 28, status, w > 200 ? 16 : 11, 600, ThemeText(context));
+  } else if (h > w * 1.4) {
+    AddText(&result.scene, 4, y+r*1.18, w-8, 20, status, 11, 400, ThemeText(context), "center");
   }
   result.next_update_ms = 5000;
   return result;
@@ -128,9 +141,6 @@ BuildResult BuildToggle(const UiContext& context) {
       : (kind == "wifi" ? S::kControlWifi : S::kControlBluetooth))));
   const double inset = CardInset(context);
   const double width = context.width - 2 * inset;
-  const double title_height = std::min(25.0, (context.height - 2 * inset) * 0.5);
-  AddCardText(&result, context, inset, inset, width, title_height, label,
-              12, 600, ThemeText(context), "center");
   std::string value = i18n::T(S::kToggleUnsupported);
   if (settings_link) {
     value = i18n::T(S::kCommonSettings);
@@ -140,9 +150,31 @@ BuildResult BuildToggle(const UiContext& context) {
     value = audio->muted ? i18n::T(S::kControlMute)
                          : std::to_string(static_cast<int>(std::lround(audio->volume * 100))) + "%";
   }
-  AddCardText(&result, context, inset, inset + title_height, width,
-              context.height - 2 * inset - title_height, value, 18, 650,
-              supported ? ThemeAccent(context) : ThemeMuted(context), "center");
+  const bool wide = context.width > context.height * 1.45;
+  const bool tiny = context.columns == 1 && context.rows == 1;
+  const double diameter = std::min(width, context.height - 2 * inset) * (tiny   ? .86
+                                                                         : wide ? .76
+                                                                                : .44);
+  const double cx = wide ? inset + diameter / 2 : context.width / 2;
+  const double cy = wide || tiny ? context.height / 2 : inset + diameter / 2;
+  const bool active = supported && !settings_link && (brightness_kind || !audio->muted);
+  AddCircle(&result.scene, cx, cy, diameter / 2, active ? RGBA(0x2169E8FF) : RGBA(0x85858580));
+  AddSvgIcon(&result.scene, cx - diameter * .28, cy - diameter * .28, diameter * .56,
+             diameter * .56,
+             settings_link     ? kind
+             : brightness_kind ? "sun"
+             : active          ? "speaker"
+                               : "muted",
+             RGBA(0xFFFFFFFF));
+  if (!tiny) {
+    const double x = wide ? inset + diameter + 5 : inset;
+    const double y = wide ? inset : inset + diameter + 3;
+    const double h = (context.height - inset - y) / 2;
+    AddCardText(&result, context, x, y, context.width - inset - x, h, label, 12, 600,
+                ThemeText(context), "center");
+    AddCardText(&result, context, x, y + h, context.width - inset - x, h, value, 11, 500,
+                ThemeMuted(context), "center");
+  }
   if (supported) {
     AddHit(&result, 0, 0, context.width, context.height, "toggle.flip:" + kind, label);
   }
@@ -201,7 +233,7 @@ BuildResult BuildControlCenter(const UiContext& context) {
                      brightness_ready ? brightness->percent : -1, 2};
   const Tile playback{has_media && media->playing ? "pause" : "play", T(S::kTypeMedia),
                       has_media && !media->title.empty() ? media->title : T(S::kControlIdle),
-                      has_media ? "media.playpause" : nullptr};
+                      has_media && media->can_play_pause ? "media.playpause" : nullptr};
   const bool wireless = !settings.GetBool("hide_network", false);
   const bool show_display = !settings.GetBool("hide_brightness", false);
   const bool show_media = !settings.GetBool("hide_media", false);
@@ -215,8 +247,11 @@ BuildResult BuildControlCenter(const UiContext& context) {
   } else if (context.rows < 4) {
     rows = {{wifi_tile, bluetooth_tile, display_tile}, {&theme, desktop_tile, &volume}};
   } else {
-    rows = {{wifi_tile, bluetooth_tile}, {display_tile, &volume}, {&sound, &theme},
-            {show_media ? &playback : nullptr, &mic, desktop_tile}};
+    rows = {{wifi_tile, bluetooth_tile, &theme},
+            {&sound, &mic, desktop_tile},
+            {display_tile},
+            {&volume},
+            {show_media ? &playback : nullptr}};
   }
   for (auto& row : rows) std::erase(row, nullptr);
   std::erase_if(rows, [](const auto& row) { return row.empty(); });
@@ -229,8 +264,10 @@ BuildResult BuildControlCenter(const UiContext& context) {
   const auto accent = ThemeAccent(context);
   const auto ink = ThemeText(context);
   const auto muted_ink = ThemeMuted(context);
-  const auto surface = Mix(ink, RGBA(0xFFFFFF00), 0.92);
-  const auto key_background = Mix(ink, RGBA(0xFFFFFF00), 0.88);
+  auto surface = ink;
+  surface.a = light ? .075f : .12f;
+  auto key_background = ink;
+  key_background.a = light ? .15f : .21f;
   const auto gauge = Mix(accent, RGBA(0xFFFFFF00), 0.43);
   double y = pad;
   for (const auto& row : rows) {
@@ -243,6 +280,29 @@ BuildResult BuildControlCenter(const UiContext& context) {
       const double width = unit * (context.columns >= 4 && context.rows < 4 ? tile->weight : 1);
       if (width < 20) continue;
       AddRoundRect(&result.scene, x, y, width, height, 9, surface);
+      // 滑块与命中区域共用同一行，标题区保留静音与系统设置入口。
+      if (tile->percent >= 0 && context.widget->panel && width >= 86 && height >= 32) {
+        const double bar = std::min(17.0, height * .39);
+        const double by = y + height - bar - 4;
+        const double left = x + 8, track = width - 16;
+        const double pos = std::clamp(tile->percent, 0, 100) / 100.0;
+        AddSvgIcon(&result.scene, left, y + 3, 13, 13, tile->icon, ink);
+        AddCardText(&result, context, left + 17, y, track - 17, by - y, tile->title, 11, 600, ink);
+        AddHit(&result, x, y, width, by - y, tile->action, tile->title);
+        AddRoundRect(&result.scene, left, by, track, bar, bar / 2, key_background);
+        const double knob = bar / 2 + pos * (track - bar);
+        AddRoundRect(&result.scene, left, by, knob + bar / 2, bar, bar / 2, ink);
+        AddCircle(&result.scene, left + knob, by + bar / 2, bar / 2, muted_ink);
+        AddCircle(&result.scene, left + knob, by + bar / 2, bar / 2 - 1, RGBA(0xFFFFFFFF));
+        const bool right = pos < .5;
+        AddText(&result.scene, left + 4, by, track - 8, bar, tile->status, 9, 600,
+                right ? ink : (light ? RGBA(0xFFFFFFFF) : RGBA(0x101010FF)),
+                right ? "right" : "left");
+        AddHit(&result, left, by, track, bar + 3,
+               tile == &volume ? "control.volume:" : "brightness.set:", tile->title);
+        x += width + gap;
+        continue;
+      }
       const bool wide = width >= 91;
       const bool level_controls = tile->raise && tile->lower && width >= 49 && height >= 44;
       const double icon_size = std::clamp(height * 0.27, 10.0, 17.0);
@@ -252,6 +312,19 @@ BuildResult BuildControlCenter(const UiContext& context) {
       const double status_y = title_y + std::max(10.0, height * 0.21);
       const double status_height = std::min(16.0, std::max(8.0, height - (status_y - y) - 5));
       const double glyph_width = wide ? 27 : width;
+      if (!wide && !level_controls) {
+        const double d = std::min(height * .57, 25.0);
+        const bool active = tile == &desktop && icons && *icons;
+        AddCircle(&result.scene, x + width / 2, y + 2 + d / 2, d / 2,
+                  active ? RGBA(0x2169E8FF) : key_background);
+        AddSvgIcon(&result.scene, x + width / 2 - d * .30, y + 2 + d * .20, d * .60, d * .60,
+                   tile->icon, active ? RGBA(0xFFFFFFFF) : ink);
+        AddCardText(&result, context, x + 2, y + d + 2, width - 4, height - d - 2, tile->title, 10,
+                    600, ink, "center");
+        if (tile->action) AddHit(&result, x, y, width, height, tile->action, tile->title);
+        x += width + gap;
+        continue;
+      }
       AddSvgIcon(&result.scene, x + (glyph_width - icon_size) / 2,
                  y + (wide ? (height - icon_size) / 2 : 2), icon_size, icon_size,
                  tile->icon, tile->action ? accent : muted_ink);
@@ -326,9 +399,12 @@ BuildResult BuildFolder(const UiContext& context) {
            i18n::T(i18n::S::kFolderRefresh));
     return result;
   }
+  const bool grid = context.rows == 2;
+  const int slots = context.columns;
   const double row_height = 24.0;
-  const int capacity = std::max(1, static_cast<int>((context.height - header - padding - 28) /
-                                                   row_height));
+  const int capacity =
+      grid ? slots
+           : std::max(1, static_cast<int>((context.height - header - padding - 28) / row_height));
   const int total = static_cast<int>(folder->entries.size());
   const int pages = std::max(1, (total + capacity - 1) / capacity);
   int page = settings.GetInt("page", 0, 0, 100000);
@@ -338,6 +414,20 @@ BuildResult BuildFolder(const UiContext& context) {
   for (int i = 0; i < count; ++i) {
     const int index = first + i;
     const system::FolderEntry& entry = folder->entries[static_cast<size_t>(index)];
+    if (grid) {
+      const double w = (context.width - 2 * padding) / slots;
+      const double x = padding + i * w;
+      const double h = context.height - header - padding - 28;
+      const double d = std::min(w * .55, h * .57);
+      AddSvgIcon(&result.scene, x + (w - d) / 2, header, d, d, entry.directory ? "folder" : "file",
+                 ThemeAccent(context));
+      AddCardText(&result, context, x, header + d, w, h - d, entry.name, 10, 500,
+                  ThemeText(context), "center");
+      AddHit(&result, x, header, w, h,
+             "folder.open:" + std::to_string(folder->generation) + ":" + std::to_string(index),
+             entry.name);
+      continue;
+    }
     const double y = header + i * row_height;
     AddSvgIcon(&result.scene, padding + 2, y + (row_height - 14) / 2, 14, 14,
                entry.directory ? "folder" : "file",
@@ -390,8 +480,9 @@ void AddMediaArtwork(BuildResult* result, const UiContext& context,
   shade.a *= 0.12f;
   AddRoundRect(&result->scene, x, y, size, size, CardTokens(context).cover_radius, shade);
   if (!bitmap) {
-    AddSvgIcon(&result->scene, x + size / 4, y + size / 4, size / 2, size / 2,
-               "music", ThemeAccent(context));
+    const bool vinyl = context.widget->alternate_style;
+    AddSvgIcon(&result->scene, x + size / 4, y + size / 4, size / 2, size / 2, "music",
+               vinyl ? RGBA(0xE2EBF7FF) : ThemeAccent(context));
     return;
   }
   scene::Command cover;
@@ -401,7 +492,28 @@ void AddMediaArtwork(BuildResult* result, const UiContext& context,
   cover.width = size - 6;
   cover.height = size - 6;
   cover.image_data = bitmap;
-  cover.fit = "contain";
+  cover.fit = "cover";
+  cover.radius = std::min((size - 6) * .5, context.widget->alternate_style ? size * .5 : 7.0);
+  // 只读取解码缓存的稀疏采样点。没有封面时沿用中性主题。
+  if (context.widget->panel && !result->scene.commands.empty() && bitmap->width && bitmap->height &&
+      bitmap->pitch >= bitmap->width * 4 &&
+      bitmap->bgra.size() >= static_cast<size_t>(bitmap->height) * bitmap->pitch) {
+    scene::Color tone{0, 0, 0, 1};
+    for (unsigned i = 0; i < 8; ++i)
+      for (unsigned j = 0; j < 8; ++j) {
+        const auto* pixel = bitmap->bgra.data() +
+                            static_cast<size_t>(i * bitmap->height / 8) * bitmap->pitch +
+                            (j * bitmap->width / 8) * 4;
+        tone.r += pixel[2] / 16320.0f;
+        tone.g += pixel[1] / 16320.0f;
+        tone.b += pixel[0] / 16320.0f;
+      }
+    auto& panel = result->scene.commands.front();
+    const auto base = panel.color;
+    panel.color = Mix(base, tone, 0.42);
+    panel.gradient = true;
+    panel.gradient_end = Mix(base, tone, 0.19);
+  }
   result->scene.commands.push_back(std::move(cover));
 }
 
@@ -410,9 +522,11 @@ void AddMediaButton(BuildResult* result, const UiContext& context, double x, dou
                     double side, const char* icon, i18n::S label, const char* action) {
   auto accent = ThemeAccent(context);
   accent.a *= 0.18f;
-  AddCircle(&result->scene, x + side / 2, y + side / 2, side / 2, accent);
-  AddSvgIcon(&result->scene, x + side / 4, y + side / 4, side / 2, side / 2,
-             icon, ThemeText(context));
+  if (!context.widget->alternate_style)
+    AddCircle(&result->scene, x + side / 2, y + side / 2, side / 2, accent);
+  const double d = side * (context.widget->alternate_style ? .74 : .58);
+  AddSvgIcon(&result->scene, x + (side - d) / 2, y + (side - d) / 2, d, d, icon,
+             ThemeText(context));
   AddHit(result, x, y, side, side, action, i18n::T(label));
 }
 
@@ -435,8 +549,48 @@ BuildResult BuildMedia(const UiContext& context) {
   const std::string title = media->title.empty() ? i18n::T(S::kMediaUnknownTrack) : media->title;
   const auto playback_label = media->playing ? S::kMediaPause : S::kMediaPlay;
   const char* playback_icon = media->playing ? "pause" : "play";
-  const double button = std::min({static_cast<double>(style.control), width * 0.48, height * 0.48});
+  const double button =
+      std::min({static_cast<double>(style.control), width * 0.48, height * 0.48,
+                width >= 150 && height >= 95 ? (width * .58 - 3 * style.gap) / 3 : 30.0});
   const double gap = style.gap;
+  const bool vinyl = context.widget->alternate_style;
+  const auto artwork = [&](double left, double top, double side) {
+    if (vinyl) {
+      AddCircle(&result.scene, left + side / 2, top + side / 2, side / 2, RGBA(0x101013FF));
+      for (int groove = 0; groove < 5; ++groove)
+        AddProgressRing(&result.scene, left + side / 2, top + side / 2,
+                        side * (.36 + .026 * groove), .65, 1, RGBA(0x29292AFF), RGBA(0x29292AFF));
+      AddMediaArtwork(&result, context, *media, left + side * .16, top + side * .16, side * .68);
+    } else {
+      AddMediaArtwork(&result, context, *media, left, top, side);
+    }
+  };
+  if (height >= 82 && context.columns == 2) {
+    const double side = std::min(width * .6, height * .48);
+    artwork(vinyl ? (context.width - side) / 2 : inset, inset, side);
+    if (!vinyl)
+      AddSvgIcon(&result.scene, context.width - inset - 16, inset, 16, 16, "music",
+                 ThemeText(context));
+    const double bh = std::min(24.0, height * .23);
+    const double body = height - side - bh;
+    const bool artist = !vinyl && !media->artist.empty() && body >= 27;
+    AddCardText(&result, context, inset, inset + side, width, artist ? body * .54 : body, title, 13,
+                650, ThemeText(context), vinyl ? "center" : "left");
+    if (artist)
+      AddCardText(&result, context, inset, inset + side + body * .54, width, body * .46,
+                  media->artist, 11, 450, ThemeMuted(context));
+    const double y = context.height - inset - bh;
+    if (media->can_play_pause)
+      AddMediaButton(&result, context, (context.width - bh) / 2, y, bh, playback_icon,
+                     playback_label, "media.playpause");
+    if (media->can_previous)
+      AddMediaButton(&result, context, inset, y, bh, "previous", S::kMediaPrevious,
+                     "media.previous");
+    if (media->can_next)
+      AddMediaButton(&result, context, context.width - inset - bh, y, bh, "next", S::kMediaNext,
+                     "media.next");
+    return result;
+  }
   const bool expanded = width >= 150 && height >= 95;
   if (!expanded) {
     const bool horizontal = width >= height * 1.5;
@@ -444,6 +598,9 @@ BuildResult BuildMedia(const UiContext& context) {
     const double bottom = context.height - inset;
     const double button_x = horizontal ? end - button : (context.width - button) / 2;
     const double button_y = horizontal ? inset + (height - button) / 2 : bottom - button;
+    const double side = horizontal && width > 94 ? std::min(height, 32.0) : 0;
+    if (side > 0) artwork(inset, inset + (height - side) / 2, side);
+    const double start = inset + (side > 0 ? side + 4 : 0);
     const double text_right = horizontal && media->can_play_pause ? button_x - gap : end;
     const double text_bottom = !horizontal && media->can_play_pause ? button_y - gap : bottom;
     const double title_height = std::min(text_bottom - inset,
@@ -453,10 +610,10 @@ BuildResult BuildMedia(const UiContext& context) {
     const double artist_height = show_artist ? style.detail_text + 4 : 0;
     const double top = inset + (text_bottom - inset - title_height - artist_height) / 2;
     const char* align = horizontal ? "left" : "center";
-    AddCardText(&result, context, inset, top, text_right - inset, title_height, title,
+    AddCardText(&result, context, start, top, text_right - start, title_height, title,
                 style.title_text, 600, ThemeText(context), align);
     if (show_artist) {
-      AddCardText(&result, context, inset, top + title_height, text_right - inset, artist_height,
+      AddCardText(&result, context, start, top + title_height, text_right - start, artist_height,
                   media->artist, style.detail_text, 500, ThemeMuted(context), align);
     }
     if (media->can_play_pause) {
@@ -471,14 +628,39 @@ BuildResult BuildMedia(const UiContext& context) {
   const bool show_progress = media->duration_ms > 0;
   const double footer = buttons > 0 ? button + gap : 0.0;
   const double progress_band = show_progress ? 12 + gap : 0.0;
-  const double body_height = height - footer - progress_band;
-  const double art = std::min(body_height, width * 0.34);
+  const bool history = context.rows >= 4 && height >= 190;
+  const double main_height = history ? height * .48 : height;
+  const double body_height = main_height - footer - progress_band;
+  const double art = std::min(main_height, width * (vinyl ? 0.42 : 0.36));
   const double text_x = inset + art + gap;
   const double text_width = context.width - inset - text_x;
   const double title_height = style.title_text + 6.0;
   const double artist_height = media->artist.empty() ? 0 : style.detail_text + 4.0;
   const double top = inset + std::max(0.0, (body_height - title_height - artist_height) / 2);
-  AddMediaArtwork(&result, context, *media, inset, inset, art);
+  artwork(inset, inset + (main_height - art) / 2, art);
+  if (history) {
+    const double y = inset + main_height + gap;
+    const bool en = i18n::CurrentLocale() == i18n::Locale::kEnUS;
+    AddLine(&result.scene, inset, y, inset + width, y, .8, RGBA(0x88888860));
+    AddText(&result.scene, inset, y + 3, width, 22, en ? "Recently played" : "最近播放", 12, 600,
+            ThemeMuted(context));
+    const auto now = media->title + (media->artist.empty() ? std::string() : " · " + media->artist);
+    int row = 0;
+    const double line = (height - main_height - gap - 28) / 3;
+    if (context.recent_tracks)
+      for (const auto& item : *context.recent_tracks) {
+        if (item == now || row >= 3) continue;
+        const double top_y = y + 26 + line * row++;
+        AddSvgIcon(&result.scene, inset, top_y + (line - 14) / 2, 14, 14, "music",
+                   ThemeMuted(context));
+        AddCardText(&result, context, inset + 23, top_y, width - 23, line, item, 12, 500,
+                    ThemeText(context));
+      }
+    if (!row)
+      AddCardText(&result, context, inset, y + 26, width, line * 2,
+                  en ? "No recent tracks" : "暂无最近播放记录", 12, 450, ThemeMuted(context),
+                  "center");
+  }
   AddCardText(&result, context, text_x, top, text_width, std::min(title_height, body_height),
               title, style.title_text, 650, ThemeText(context));
   if (body_height >= title_height + artist_height) {
@@ -491,19 +673,21 @@ BuildResult BuildMedia(const UiContext& context) {
                                            static_cast<double>(media->duration_ms), 0.0, 1.0);
     auto track = ThemeMuted(context);
     track.a *= 0.28f;
-    AddRoundRect(&result.scene, inset, progress_y + 4, width, 4, 2, track);
-    AddRoundRect(&result.scene, inset, progress_y + 4, width * fraction, 4, 2,
+    AddRoundRect(&result.scene, text_x, progress_y + 4, text_width, 4, 2, track);
+    AddRoundRect(&result.scene, text_x, progress_y + 4, text_width * fraction, 4, 2,
                  ThemeAccent(context));
     if (media->can_seek) {
       for (int i = 0; i < 5; ++i) {
         const int tenth = i * 2 + 1;
-        AddHit(&result, inset + width * i / 5, progress_y, width / 5, 12,
-               "media.seek:0." + std::to_string(tenth), i18n::F(S::kMediaSeek, std::to_string(tenth * 10)));
+        AddHit(&result, text_x + text_width * i / 5, progress_y, text_width / 5, 12,
+               "media.seek:0." + std::to_string(tenth),
+               i18n::F(S::kMediaSeek, std::to_string(tenth * 10)));
       }
     }
   }
-  const double button_y = context.height - inset - button;
-  double button_x = (context.width - button * buttons - gap * std::max(0, buttons - 1)) / 2;
+  const double button_y = inset + main_height - button;
+  double button_x =
+      text_x + std::max(0.0, (text_width - button * buttons - gap * std::max(0, buttons - 1)) / 2);
   const auto add = [&](bool enabled, const char* icon, S label, const char* action) {
     if (!enabled) return;
     AddMediaButton(&result, context, button_x, button_y, button, icon, label, action);
@@ -545,6 +729,11 @@ BuildResult BuildClipboard(const UiContext& context) {
     const int count = std::min<int>(static_cast<int>(clipboard->items.size()), capacity);
     for (int i = 0; i < count; ++i) {
       const double y = header + i * row_height;
+      if (i == 0)
+        AddRoundRect(&result.scene, padding - 3, y, context.width - 2 * padding + 6, row_height, 8,
+                     Mix(ThemeAccent(context), RGBA(0x00000000), .85));
+      else
+        AddLine(&result.scene, padding, y, context.width - padding, y, .6, RGBA(0x88888850));
       AddText(&result.scene, padding, y, context.width - padding * 2 - 44, row_height,
               clipboard->items[static_cast<size_t>(i)], 10.5, 400, ThemeText(context),
               "left", false);

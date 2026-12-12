@@ -325,7 +325,7 @@ struct PopupMenu::Impl {
   }
 
   void CloseSubmenusFrom(int level_index) {
-    while (static_cast<int>(levels.size()) > level_index + 1) {
+    while (static_cast<int>(levels.size()) > level_index) {
       DestroyLevel(static_cast<int>(levels.size()) - 1);
     }
   }
@@ -403,6 +403,7 @@ struct PopupMenu::Impl {
   void UpdateHover(POINT screen) {
     const int index = LevelIndexAt(screen);
     if (index < 0) {
+      KillPendingTimers();
       for (auto& level : levels) {
         if (level->selected != -1) {
           level->selected = -1;
@@ -411,6 +412,10 @@ struct PopupMenu::Impl {
       }
       if (!levels.empty()) ScheduleClose(0);
       return;
+    }
+    if (index > pending_close_level && pending_close_level >= 0) {
+      KillTimer(levels.front()->hwnd, kSubmenuCloseTimer);
+      pending_close_level = -1;
     }
     Level& target = *levels[static_cast<size_t>(index)];
     const int row = RowAt(target, ToLocalDip(screen.x, target.window_px.left, target.dpi),
@@ -426,12 +431,14 @@ struct PopupMenu::Impl {
     if (index + 1 < static_cast<int>(levels.size())) {
       Level& child = *levels[static_cast<size_t>(index + 1)];
       if (effective == child.parent_index) {
+        KillPendingTimers();
         KillTimer(levels.front()->hwnd, kSubmenuCloseTimer);
         pending_close_level = -1;
         return;
       }
       if (effective < 0 ||
           target.items[static_cast<size_t>(effective)].submenu.empty()) {
+        KillPendingTimers();
         ScheduleClose(index);
         return;
       }
@@ -509,7 +516,10 @@ struct PopupMenu::Impl {
     const MenuItem& item = level.items[static_cast<size_t>(index)];
     const int level_index = IndexOf(level);
     if (level_index < 0) return;
-    if (item.submenu.empty()) {
+    if (level_index + 1 < static_cast<int>(levels.size()) &&
+        levels[static_cast<size_t>(level_index + 1)]->parent_index == index)
+      return;
+    if (item.disabled || item.submenu.empty()) {
       CloseSubmenusFrom(level_index + 1);
       return;
     }
@@ -523,7 +533,7 @@ struct PopupMenu::Impl {
       desired.left = static_cast<LONG>(level.rect.left - 220 + 4);
     }
     if (!CreateLevel(item.submenu, desired, index)) return;
-    if (HWND hwnd = levels.back()->hwnd) SetFocus(hwnd);
+    // 子菜单使用 WS_EX_NOACTIVATE，焦点和捕获始终留在根菜单。
   }
 
   void Activate(Level& level, int index) {
@@ -534,6 +544,7 @@ struct PopupMenu::Impl {
       OpenSubmenu(level, index);
       return;
     }
+    if (!item.command) return;
     command = item.command;
     CloseAll();
   }
@@ -543,7 +554,6 @@ struct PopupMenu::Impl {
     if (key == VK_ESCAPE) {
       if (levels.size() > 1) {
         DestroyLevel(static_cast<int>(levels.size()) - 1);
-        if (HWND hwnd = levels.back()->hwnd) SetFocus(hwnd);
       } else {
         CloseAll();
       }
@@ -552,7 +562,6 @@ struct PopupMenu::Impl {
     if (key == VK_LEFT) {
       if (levels.size() > 1) {
         DestroyLevel(static_cast<int>(levels.size()) - 1);
-        if (HWND hwnd = levels.back()->hwnd) SetFocus(hwnd);
         return true;
       }
       return false;
@@ -664,10 +673,11 @@ struct PopupMenu::Impl {
         return 0;
       }
       case WM_KEYDOWN:
-        if (HandleKey(*level, static_cast<UINT>(wparam))) return 0;
+        if (TopLevel() && HandleKey(*TopLevel(), static_cast<UINT>(wparam))) return 0;
         break;
       case WM_ACTIVATE:
-        if (LOWORD(wparam) == WA_INACTIVE) {
+        if (LOWORD(wparam) == WA_INACTIVE && hwnd == levels.front()->hwnd &&
+            Registry()->find(reinterpret_cast<HWND>(lparam)) == Registry()->end()) {
           CloseAll();
           return 0;
         }

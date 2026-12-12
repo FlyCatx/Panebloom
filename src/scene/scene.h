@@ -43,6 +43,8 @@ struct Command {
   double height = 0;
   double radius = 0;
   double line_width = 1;
+  // 仅宿主圆形命令使用，负数表示填充圆，0 到 1 表示顺时针环形进度。
+  double ring_fraction = -1;
   double center_x = 0;
   double center_y = 0;
   Color color;
@@ -53,12 +55,16 @@ struct Command {
   int font_weight = 400;
   std::string align = "left";
   bool wrap = true;
+  bool top_aligned = false;
   std::string image;  // 图片路径，或内置 SVG 图标名。
   // 仅宿主构造的场景可置 true：图片来自用户显式选择的系统文件（轮播）。插件
   // 场景反序列化不会设置该字段，仍只允许资源根内相对路径。
   bool system_path = false;
   // 后台解码完成的系统图片；绘制路径只上传，不 stat、不 WIC 解码。
   std::shared_ptr<const HostImage> image_data;
+  // 仅宿主生成，沿贝塞尔填充区纵向渐变；不从插件协议读取。
+  bool gradient = false;
+  Color gradient_end;
   std::string fit = "stretch";  // contain | stretch | none
 };
 

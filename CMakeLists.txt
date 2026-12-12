@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(DesktopWidget VERSION 0.7.0 LANGUAGES C CXX)
+project(DesktopWidget VERSION 0.8.3 LANGUAGES C CXX)
 
 enable_testing()
 

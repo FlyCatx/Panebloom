@@ -14,7 +14,7 @@ namespace dw::config {
 // 全局液态玻璃默认值。它只作为未单独设置材质的组件默认值；液态玻璃预览组件
 // 自己的 mode 开关仍由组件 settings 决定，两者互不覆盖。
 struct GlassPreferences {
-  std::string mode = "glass";  // glass | plain
+  std::string mode = "auto";  // auto | glass | plain | solid
   double blur = 18.0;
   double background_opacity = 0.72;  // 0..1；界面以“透明度 = 1 - opacity”显示
   double tint = 0.18;

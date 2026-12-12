@@ -31,7 +31,7 @@ class AiChatInput {
               ErrorHandler on_error);
   void Detach();
   // 功能：组件移动/尺寸/DPI 变化后重新贴合输入区。widget_visible=false 时隐藏。
-  void Layout(bool widget_visible);
+  void Layout(bool widget_visible, bool top);
   void SetVisible(bool visible);
   bool active() const { return host_ != nullptr && IsWindow(host_); }
   HWND edit() const { return edit_; }
@@ -55,6 +55,7 @@ class AiChatInput {
   HFONT font_ = nullptr;
   HBRUSH background_ = nullptr;
   UINT dpi_ = 96;
+  bool top_ = false;
   bool visible_ = false;
   SendHandler on_send_;
   ErrorHandler on_error_;

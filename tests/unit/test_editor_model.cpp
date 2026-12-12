@@ -48,11 +48,19 @@ TEST_CASE(CompactWidgetScenesStayInsideActualWindowBounds) {
       const bool single = span.first == 1 && span.second == 1;
       const bool dial = type == config::WidgetType::kClock && single;
       const bool ring = type == config::WidgetType::kData && single;
-      CHECK(scene.commands.size() <= (ring ? 36u : 8u));
+      const bool timer = type == config::WidgetType::kPomodoro && span.first == 2 && span.second == 2;
+      const bool battery = type == config::WidgetType::kBattery;
+      const bool ticks = type == config::WidgetType::kClock && span.first == 2 && span.second == 2;
+      CHECK(scene.commands.size() <= (timer ? 12u : ticks ? 64u : ring ? 36u : 8u));
       bool has_content = false;
       for (const scene::Command& command : scene.commands) {
         if (command.op == scene::Op::kCircle) {
-          CHECK(dial);
+          CHECK(dial || timer || battery);
+          if (timer || battery) {
+            CHECK(command.ring_fraction > 0 && command.ring_fraction <= 1);
+            CHECK(command.center_x >= command.radius + command.line_width/2);
+            CHECK(command.center_y >= command.radius + command.line_width/2);
+          }
           CHECK(command.center_x - command.radius >= 0);
           CHECK(command.center_y - command.radius >= 0);
           CHECK(command.center_x + command.radius <= widget.width);
@@ -61,7 +69,7 @@ TEST_CASE(CompactWidgetScenesStayInsideActualWindowBounds) {
           continue;
         }
         if (command.op == scene::Op::kLine) {
-          CHECK(dial || ring);
+          CHECK(dial || ring || ticks);
           CHECK(command.x >= 0 && command.x <= widget.width);
           CHECK(command.y >= 0 && command.y <= widget.height);
           // 场景协议用 center_x/center_y 保存线段终点，渲染器从这里读取。

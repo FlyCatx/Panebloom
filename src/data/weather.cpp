@@ -280,6 +280,7 @@ bool WeatherProvider::ParseForecast(const std::string& body,
     return false;
   }
   JsonNumber(current, "wind_speed_10m", &parsed.wind_speed);
+  JsonInt(current, "is_day", &parsed.daylight);
   std::string current_hour;
   const cJSON* current_time = cJSON_GetObjectItemCaseSensitive(current, "time");
   if (cJSON_IsString(current_time) && current_time->valuestring) {
@@ -338,6 +339,14 @@ bool WeatherProvider::ParseForecast(const std::string& body,
         }
         WeatherDay day;
         day.date = DayLabel(time->valuestring ? time->valuestring : "");
+        // 使用预报当地公历日期，不以本机时区推断星期。
+        int year = 0, month = 0, date = 0;
+        if (time->valuestring && std::sscanf(time->valuestring, "%4d-%2d-%2d", &year, &month, &date) == 3 &&
+            month >= 1 && month <= 12 && year >= 1 && date >= 1 && date <= 31) {
+          static constexpr int offsets[] = {0,3,2,5,0,3,5,1,4,6,2,4};
+          if (month < 3) --year;
+          day.weekday = (year + year/4 - year/100 + year/400 + offsets[month-1] + date + 6) % 7;
+        }
         day.minimum = min->valuedouble;
         day.maximum = max->valuedouble;
         day.code = static_cast<int>(std::lround(code->valuedouble));
@@ -370,7 +379,7 @@ std::shared_ptr<const WeatherSnapshot> WeatherProvider::Fetch(
   std::snprintf(
       url, sizeof(url),
       "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f"
-      "&current=temperature_2m,weather_code,wind_speed_10m"
+      "&current=temperature_2m,weather_code,wind_speed_10m,is_day"
       "&hourly=temperature_2m,weather_code"
       "&daily=weather_code,temperature_2m_max,temperature_2m_min"
       "&timezone=auto&forecast_days=7&temperature_unit=%s",

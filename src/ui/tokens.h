@@ -47,6 +47,38 @@ struct Sizes {
 
 // 功能：桌面卡片的留白、文字层级、封面和主要操作尺寸，单位为 DIP。
 struct WidgetCardTokens {
+  struct Foreground { Color text, secondary, accent; };
+  Foreground dark, light;
+  float date_size = 84, temperature_size = 52;
+  struct Surfaces {
+    Color paper{255/255.f, 255/255.f, 255/255.f, 245/255.f};
+    Color charcoal{25/255.f, 25/255.f, 27/255.f, 245/255.f};
+    Color red{236/255.f, 69/255.f, 69/255.f, 255/255.f};
+    Color night{19/255.f, 31/255.f, 66/255.f, 242/255.f};
+    Color blue{41/255.f, 124/255.f, 194/255.f, 242/255.f};
+    Color sky{98/255.f, 166/255.f, 218/255.f, 242/255.f};
+    Color rain{103/255.f, 117/255.f, 138/255.f, 242/255.f};
+    Color storm{53/255.f, 66/255.f, 88/255.f, 245/255.f};
+    Color orange{1.f, 152/255.f, 45/255.f, 1.f};
+    Color sun{255/255.f, 214/255.f, 91/255.f, 255/255.f};
+    Color ice{113/255.f, 218/255.f, 255/255.f, 255/255.f};
+    Color mint{129/255.f, 218/255.f, 209/255.f, 255/255.f};
+    Color up{250/255.f, 96/255.f, 83/255.f, 255/255.f};
+    Color down{90/255.f, 201/255.f, 106/255.f, 255/255.f};
+    Color white{255/255.f, 255/255.f, 255/255.f, 255/255.f};
+    Color mist{226/255.f, 235/255.f, 247/255.f, 255/255.f};
+    Color graph{48/255.f, 48/255.f, 51/255.f, 247/255.f};
+    Color ink{18/255.f, 18/255.f, 21/255.f, 255/255.f};
+    Color gray{119/255.f, 119/255.f, 125/255.f, 255/255.f};
+  } surfaces;
+  Typography typography;
+  float glass_dark = 0.64f;
+  float glass_light = 0.56f;
+  float glass_tinted = 0.7f;
+  float glass_weather = 0.82f;
+  float glass_plain = 0.6f;
+  float phase_tint = 0.22f;
+  float radius = 26;
   float inset = 12;
   float compact_inset = 6;
   float gap = 6;

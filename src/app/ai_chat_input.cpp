@@ -104,7 +104,8 @@ void AiChatInput::Detach() {
   on_error_ = nullptr;
 }
 
-void AiChatInput::Layout(bool widget_visible) {
+void AiChatInput::Layout(bool widget_visible, bool top) {
+  top_ = top;
   if (!active()) return;
   PositionHost();
   SetVisible(widget_visible);
@@ -129,7 +130,7 @@ void AiChatInput::PositionHost() {
   const int margin = static_cast<int>(std::lround(12.0 * scale));
   const int button = static_cast<int>(std::lround(76.0 * scale));
   const int height = std::max(28, static_cast<int>(std::lround(38.0 * scale)));
-  const int top = client.bottom - static_cast<int>(std::lround(50.0 * scale));
+  const int top = top_ ? margin : client.bottom - static_cast<int>(std::lround(50.0 * scale));
   const int width =
       std::max(80, static_cast<int>(client.right) - margin * 2 - button);
   POINT origin{static_cast<LONG>(margin), static_cast<LONG>(top)};

@@ -15,7 +15,7 @@ namespace dw::widget {
 namespace {
 
 const char* const kGlassModes[] = {"glass", "plain"};
-const char* const kFitModes[] = {"contain", "stretch"};
+const char* const kFitModes[] = {"cover", "contain", "stretch"};
 const char* const kToggleKinds[] = {"mute", "volume", "wifi", "bluetooth", "brightness"};
 const char* const kAiClicks[] = {"window", "expand"};
 const char* const kConverterCategories[] = {"length", "weight", "temperature", "volume"};
@@ -56,10 +56,10 @@ std::vector<Field> Build(config::WidgetType type) {
     case config::WidgetType::kFolder:
       return {{"path", i18n::S::kFieldPath, FieldType::kText, 0, 0, 1024, nullptr, 0}};
     case config::WidgetType::kSlideshow:
-      return {{"directory", i18n::S::kFieldDirectory, FieldType::kText, 0, 0, 1024, nullptr, 0},
-              {"interval_seconds", i18n::S::kFieldInterval, FieldType::kNumber, 5, 600, 8,
-               nullptr, 0},
-              {"fit", i18n::S::kFieldFit, FieldType::kChoice, 0, 0, 16, kFitModes, 2}};
+      return {
+          {"directory", i18n::S::kFieldDirectory, FieldType::kText, 0, 0, 1024, nullptr, 0},
+          {"interval_seconds", i18n::S::kFieldInterval, FieldType::kNumber, 5, 600, 8, nullptr, 0},
+          {"fit", i18n::S::kFieldFit, FieldType::kChoice, 0, 0, 16, kFitModes, 3, "cover"}};
     case config::WidgetType::kToggle:
       return {{"kind", i18n::S::kFieldKind, FieldType::kChoice, 0, 0, 16, kToggleKinds, 5},
               {"label", i18n::S::kFieldLabel, FieldType::kText, 0, 0, 32, nullptr, 0},

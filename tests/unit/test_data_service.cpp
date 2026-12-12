@@ -38,9 +38,14 @@ TEST_CASE(DataServiceSamplesOnlyForActiveOwners) {
     return snapshot;
   });
   std::atomic<int> callbacks{0};
+  std::atomic<size_t> points{0};
   std::string error;
   CHECK(service.Start(
-      [&callbacks](std::shared_ptr<const data::Snapshot>) { callbacks.fetch_add(1); }, 40,
+      [&](std::shared_ptr<const data::Snapshot> sample) {
+        const auto it = sample->history.find(data::Key::kCpuUsage);
+        points.store(it == sample->history.end() ? 0 : it->second.size());
+        callbacks.fetch_add(1);
+      }, 40,
       &error));
 
   // 零订阅时线程等待事件，不按 interval 空转采样。
@@ -57,6 +62,7 @@ TEST_CASE(DataServiceSamplesOnlyForActiveOwners) {
   CHECK_EQ(service.subscriber_count(), static_cast<size_t>(2));
   CHECK(WaitUntil([&] { return service.sample_count() > after_first; }, 1000));
 
+  CHECK(WaitUntil([&] { return points.load() >= 2; }, 1000));
   // 取消一个 owner 不影响另一个；最后一个 owner 释放后停止采样。
   service.Release("owner-a");
   CHECK_EQ(service.subscriber_count(), static_cast<size_t>(1));

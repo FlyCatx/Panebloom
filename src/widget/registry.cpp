@@ -31,26 +31,26 @@ std::vector<WidgetDefinition> BuildDefinitions() {
 
   // 旧版基础组件：保留兼容读取；支持的尺寸覆盖常用档位。
   add(WidgetType::kClock, "clock", i18n::S::kTypeClock, Category::kTime,
-      {{1, 1}, {1, 2}, {2, 1}, {2, 2}, {4, 2}}, {2, 2});
+      {{1, 1}, {1, 2}, {2, 1}, {2, 2}, {2, 4}, {4, 2}, {4, 4}}, {2, 2});
   add(WidgetType::kAnalogClock, "analog-clock", i18n::S::kTypeAnalogClock, Category::kTime,
-      {{1, 1}, {2, 2}, {4, 4}}, {2, 2});
+      {{1, 1}, {1, 2}, {2, 1}, {2, 2}, {2, 4}, {4, 2}, {4, 4}}, {2, 2});
   add(WidgetType::kDate, "date", i18n::S::kTypeDate, Category::kTime,
       {{1, 1}, {2, 1}, {2, 2}}, {2, 1});
   add(WidgetType::kCalendar, "calendar", i18n::S::kTypeCalendar, Category::kTime,
       {{2, 2}, {4, 2}, {4, 4}}, {4, 4});
   add(WidgetType::kSchedule, "schedule", i18n::S::kTypeSchedule, Category::kTime,
-      {{2, 2}, {2, 4}, {4, 2}, {4, 4}}, {2, 4});
+      {{1, 1}, {1, 2}, {2, 1}, {2, 2}, {2, 4}, {4, 2}, {4, 4}}, {2, 4});
   add(WidgetType::kCountdown, "countdown", i18n::S::kTypeCountdown, Category::kTime,
       {{1, 1}, {2, 1}, {2, 2}, {4, 2}}, {2, 2});
   add(WidgetType::kStopwatch, "stopwatch", i18n::S::kTypeStopwatch, Category::kTime,
       {{2, 1}, {2, 2}, {4, 2}}, {2, 2});
   add(WidgetType::kPomodoro, "pomodoro", i18n::S::kTypePomodoro, Category::kTime,
-      {{1, 1}, {2, 1}, {2, 2}, {4, 2}}, {2, 2});
+      {{1, 1}, {1, 2}, {2, 1}, {2, 2}, {2, 4}, {4, 2}, {4, 4}}, {2, 2});
 
   add(WidgetType::kNote, "note", i18n::S::kTypeNote, Category::kProductivity,
-      {{1, 1}, {2, 2}, {2, 4}, {4, 2}, {4, 4}}, {2, 2});
+      {{1, 1}, {1, 2}, {2, 1}, {2, 2}, {2, 4}, {4, 2}, {4, 4}}, {2, 2});
   add(WidgetType::kTodo, "todo", i18n::S::kTypeTodo, Category::kProductivity,
-      {{1, 1}, {2, 1}, {2, 2}, {2, 4}, {4, 4}}, {2, 4});
+      {{1, 1}, {1, 2}, {2, 1}, {2, 2}, {2, 4}, {4, 2}, {4, 4}}, {2, 4});
   add(WidgetType::kHabit, "habit", i18n::S::kTypeHabit, Category::kProductivity,
       {{1, 1}, {2, 2}, {2, 4}, {4, 4}}, {2, 2});
   add(WidgetType::kGoal, "goal", i18n::S::kTypeGoal, Category::kProductivity,
@@ -59,9 +59,9 @@ std::vector<WidgetDefinition> BuildDefinitions() {
       {{2, 2}, {2, 4}, {4, 2}, {4, 4}}, {4, 4});
 
   add(WidgetType::kData, "data", i18n::S::kTypeData, Category::kSystem,
-      {{1, 1}, {1, 2}, {2, 1}, {2, 2}, {4, 2}, {4, 4}}, {2, 2});
+      {{1, 1}, {1, 2}, {2, 1}, {2, 2}, {2, 4}, {4, 2}, {4, 4}}, {2, 2});
   add(WidgetType::kBattery, "battery", i18n::S::kTypeBattery, Category::kSystem,
-      {{1, 1}, {2, 1}, {2, 2}}, {2, 1});
+      {{1, 1}, {1, 2}, {2, 1}, {2, 2}, {2, 4}, {4, 2}, {4, 4}}, {2, 1});
   add(WidgetType::kControlCenter, "control-center", i18n::S::kTypeControlCenter,
       Category::kSystem, {{2, 2}, {4, 2}, {4, 4}}, {4, 2});
   add(WidgetType::kToggle, "toggle", i18n::S::kTypeToggle, Category::kSystem,

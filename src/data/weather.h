@@ -26,6 +26,7 @@ struct WeatherDay {
   double minimum = 0;
   double maximum = 0;
   int code = 0;
+  int weekday = -1;
 };
 
 // 功能：不可变天气快照。UI 只读；status 为 stale 时必须同时展示 error 与时间。
@@ -38,6 +39,7 @@ struct WeatherSnapshot {
   std::string timezone;
   double temperature = 0;
   double wind_speed = 0;
+  int daylight = -1;
   int code = 0;
   double daily_minimum = 0;
   double daily_maximum = 0;

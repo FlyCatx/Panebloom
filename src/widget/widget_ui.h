@@ -47,6 +47,7 @@ struct UiContext {
   // 宿主维护的共享快照（可为空）；组件不得在构建中触发刷新。
   const void* folder_snapshot = nullptr;
   const void* media_snapshot = nullptr;
+  const std::vector<std::string>* recent_tracks = nullptr;
   const void* clipboard_snapshot = nullptr;
   const void* audio_snapshot = nullptr;
   const void* brightness_snapshot = nullptr;
@@ -115,6 +116,14 @@ bool ChangePomodoro(config::Widget& widget, const std::string& action, int64_t n
                     std::string* error);
 bool AdvancePomodoro(config::Widget& widget, int64_t now);
 
+// 轮播计时只改变显示索引，定时器与绘制使用相同的缓存键。
+inline size_t SlideIndex(const Settings& settings, int64_t now, size_t count) {
+  const auto start = static_cast<int64_t>(settings.GetNumber("started", 0, 0, 4102444800000.0));
+  const auto interval = settings.GetInt("interval_seconds", 10, 5, 600) * 1000;
+  const auto steps = start > 0 && now > start ? (now - start) / interval : 0;
+  return count ? static_cast<size_t>(settings.GetInt("index", 0, 0, 100000) + steps) % count : 0;
+}
+
 // 功能：显示名称（本地化），用于命中区域与无障碍标签。
 std::string Label(const config::Widget& widget);
 
@@ -144,6 +153,8 @@ void AddRoundRect(scene::Scene* scene, double x, double y, double width, double 
                   double radius, const scene::Color& color);
 void AddRect(scene::Scene* scene, double x, double y, double width, double height,
              const scene::Color& color);
+void AddProgressRing(scene::Scene* scene, double cx, double cy, double radius, double stroke,
+                     double fraction, scene::Color track, scene::Color ink);
 void AddCircle(scene::Scene* scene, double center_x, double center_y, double radius,
                const scene::Color& color);
 void AddLine(scene::Scene* scene, double x1, double y1, double x2, double y2,

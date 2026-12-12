@@ -84,6 +84,7 @@ constexpr int kDataLayoutSelect = 333;
 constexpr int kClockFaceSelect = 334;
 constexpr int kDataMetricSelect = 335;
 constexpr int kShowcaseDefaults = 336;
+constexpr int kStyleToggle = 3391;
 constexpr int kClockNumbersToggle = 337;
 constexpr int kDataRowUpBase = 13000;
 constexpr int kDataRowDownBase = 13020;
@@ -242,6 +243,8 @@ std::wstring AccessibleFieldName(int id) {
     case kOpacitySlider: return WF(S::kAppearanceOpacity);
     case kGlassBlurSlider: return WF(S::kGlassBlur);
     case kGlassTransparencySlider: return WF(S::kGlassTransparency);
+    case kGlassModeBase + 2:
+    case kGlassModeBase + 3:
     case kGlassModeBase:
     case kGlassModeBase + 1: return WF(S::kGlassSettingsTitle);
     case kDraggable + 100: return WF(S::kClockShowDate);
@@ -1695,10 +1698,25 @@ float ManagementWindow::RenderPropertiesForTab(ui::Canvas& canvas, const RectF& 
       break;
     }
     case 1: {
+      // 外观选项独立于材质，切换时不改动绑定的内容。
+      using Type = config::WidgetType;
+      const bool en = i18n::CurrentLocale() == i18n::Locale::kEnUS;
+      const wchar_t* style =
+          widget.type == Type::kMedia         ? (en ? L"Vinyl" : L"黑胶唱片")
+          : widget.type == Type::kQuickLaunch ? (en ? L"Icon grid" : L"图标宫格")
+          : widget.type == Type::kSlideshow   ? (en ? L"Album captions" : L"相册回忆")
+          : widget.type == Type::kBattery     ? (en ? L"Ring on large cards" : L"大卡使用电量环")
+                                              : nullptr;
+      if (style) {
+        DrawToggleRow(canvas, kStyleToggle, RectF{area.left, y, area.right, y + 38}, style, L"",
+                      widget.alternate_style);
+        y += 40;
+      }
       field(WF(S::kPropFontFamily), kFontFamilyEdit, widget.font_family);
       field(WF(S::kPropFontSize), kFontSizeEdit,
             widget.font_size > 0 ? FormatDouble(widget.font_size, 2) : std::string());
       field(WF(S::kPropTextColor), kTextColorEdit, widget.text_color);
+      if (config::UsesNativeSurface(widget.type)) break;
       field(WF(S::kPropBgColor), kBgColorEdit, widget.background_color);
       field(WF(S::kPropBgOpacity), kBgOpacityEdit,
             widget.background_opacity >= 0 ? FormatDouble(widget.background_opacity, 2)
@@ -1870,11 +1888,14 @@ float ManagementWindow::RenderAppearancePage(ui::Canvas& canvas, const RectF& vi
   const config::GlassPreferences& glass = host_->Settings().glass;
   const float controls_left = preview_rect.right + 20.0f;
   const float controls_right = glass_card.right - 16.0f;
-  const int glass_mode = glass.mode == "plain" ? 1 : 0;
+  const bool english_material = i18n::CurrentLocale() == i18n::Locale::kEnUS;
+  const int glass_mode = glass.mode == "plain" ? 1 : glass.mode == "auto" ? 2 : glass.mode == "solid" ? 3 : 0;
   DrawChoiceRow(canvas, kGlassModeBase,
                 RectF{controls_left, glass_card.top + 48.0f, controls_right,
                       glass_card.top + 92.0f},
-                WF(S::kGlassMode), {WF(S::kGlassMaterial), WF(S::kGlassPlain)}, glass_mode);
+                WF(S::kGlassMode), {WF(S::kGlassMaterial), WF(S::kGlassPlain),
+                    english_material ? L"Auto" : L"\u81ea\u52a8",
+                    english_material ? L"Solid" : L"\u5b9e\u8272"}, glass_mode);
   const float blur_pct = static_cast<float>(glass.blur / 48.0);
   canvas.DrawText(WF(S::kGlassBlur),
                   RectF{controls_left, glass_card.top + 102.0f, controls_left + 110.0f,
@@ -1975,7 +1996,7 @@ float ManagementWindow::RenderAppearancePage(ui::Canvas& canvas, const RectF& vi
                   caption, selected ? palette.secondary : palette.disabled);
   const RectF slider_track{control_left + 96.0f, widget_card.top + 76.0f,
                            control_right - 62.0f, widget_card.top + 92.0f};
-  if (selected) {
+  if (selected && DraftWidget() && !config::UsesNativeSurface(DraftWidget()->type)) {
     DrawSlider(canvas, kOpacitySlider, slider_track, opacity_value_);
   } else {
     canvas.FillRoundRect(RectF{slider_track.left, slider_track.Center().y - 2.0f,
@@ -3173,9 +3194,10 @@ void ManagementWindow::Activate(int id) {
     AddWidget(types[id - kAddTypeBase]);
     return;
   }
-  if (id >= kGlassModeBase && id < kGlassModeBase + 2) {
+  if (id >= kGlassModeBase && id < kGlassModeBase + 4) {
     if (!host_) return;
-    host_->Settings().glass.mode = id == kGlassModeBase ? "glass" : "plain";
+    constexpr const char* modes[] = {"glass", "plain", "auto", "solid"};
+    host_->Settings().glass.mode = modes[id - kGlassModeBase];
     glass_settings_dirty_ = true;
     CommitGlassSettings();
     return;
@@ -3329,6 +3351,7 @@ void ManagementWindow::Activate(int id) {
       Invalidate();
       return;
     }
+    case kStyleToggle:
     case kClockNumbersToggle:
     case kDraggable + 100:
     case kDraggable + 101:
@@ -3336,6 +3359,7 @@ void ManagementWindow::Activate(int id) {
     case kDraggable + 103: {
       config::Widget* widget = DraftWidget();
       if (!widget) return;
+      if (id == kStyleToggle) widget->alternate_style = !widget->alternate_style;
       if (id == kClockNumbersToggle) widget->clock_hide_numbers = !widget->clock_hide_numbers;
       if (id == kDraggable + 100) widget->clock_show_date = !widget->clock_show_date;
       if (id == kDraggable + 101) widget->clock_show_weekday = !widget->clock_show_weekday;
@@ -4940,8 +4964,9 @@ bool ManagementWindow::AccessibleChild(int index, ui::AccessibleNode* node) cons
     node->selected = (hit.id == kLibCategoryBase && library_category_ < 0) ||
                      (hit.id > kLibCategoryBase &&
                       library_category_ == hit.id - kLibCategoryBase - 1);
-  } else if (hit.id >= kGlassModeBase && hit.id < kGlassModeBase + 2) {
-    const int selected = host_ && host_->Settings().glass.mode == "plain" ? 1 : 0;
+  } else if (hit.id >= kGlassModeBase && hit.id < kGlassModeBase + 4) {
+    const auto mode = host_ ? host_->Settings().glass.mode : "auto";
+    const int selected = mode == "plain" ? 1 : mode == "auto" ? 2 : mode == "solid" ? 3 : 0;
     node->selected = hit.id - kGlassModeBase == selected;
   } else if (hit.id == kGlassBlurSlider && host_) {
     node->value = std::to_wstring(static_cast<int>(std::lround(host_->Settings().glass.blur)));

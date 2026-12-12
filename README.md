@@ -1,10 +1,16 @@
-# 桌面组件 0.7.0
+# 桌面组件 0.8.3
+
+[0.8.3 更新说明](docs/RELEASE_NOTES_0.8.3.md) · 修复右键菜单和组件预览，恢复专属底色，更新控制中心、媒体、课程表等组件。
+
+0.8.1 增加分时天气背景、日历左右分栏、红色日期标记和系统采样趋势。点击天气打开详情，右键可更新。点击系统指标查看当前值和近期范围。变化量相对于本轮最近 32 次有效采样中的首个值，采样不足时保留占用条。
+
+0.8.0 更新日程、天气与系统数据，支持全部七档占格。4×4 日程展示今天和明天，天气支持六列逐时与五行多日预报。新增系统数据组件默认展示 CPU、内存和下载速率。已有组件保留指标配置。
 
 解压后运行 `desktop_widget.exe`。新配置默认提供时钟、系统状态、控制中心和液态玻璃，以及便签、待办和日历。时钟可在组件设置中切换为模拟表盘。已有配置可通过组件库添加这些组件。
 通过右键“组件设置”切换数字钟表盘、选定系统状态主指标，并选择控制中心显示的功能。
 组件布局与设置保存在主程序的数据目录。位置页以屏幕、网格行列和占格尺寸为准。
 
-0.7.0 用GlassClone 材质替换所有组件和设置页的液态玻璃：旧的 C#
+0.7.0 用当前调试版 GlassClone 材质替换所有组件和设置页的液态玻璃：旧的 C#
 NativeAOT `GlassMaterial.dll`、`glass_effect`/`glass_shape_map` 原生线路和旧形状贴图
 全部删除，只保留 `LiquidGlassMaterial`（裁块 → 高斯 → GlassClone ps_5_0）。
 外观页预览改为“白色大底 + 黑色文字铺满 + 较小的液态玻璃”，模糊强度和背景透明度
@@ -180,7 +186,7 @@ CMake 3.25+（VS 自带即可）和 PowerShell 5.1+。不再需要 .NET SDK 或 
 .\scripts\build.ps1 -Configuration Release
 .\scripts\test.ps1 -Configuration Debug
 .\scripts\test.ps1 -Configuration Release -SkipBuild
-.\scripts\package.ps1 -Version 0.7.0 -OutputRoot ..\Desktop-widget-local\dist
+.\scripts\package.ps1 -Version 0.8.3 -OutputRoot ..\Desktop-widget-local\dist
 ```
 
 构建产物在相邻的 `Desktop-widget-local`：

@@ -267,7 +267,7 @@ scene::Color Mix(const scene::Color& a, const scene::Color& b, double t) {
 }
 
 const ui::WidgetCardTokens& CardTokens(const UiContext& context) {
-  static constexpr ui::WidgetCardTokens defaults;
+  static const ui::WidgetCardTokens defaults;
   return context.card_tokens ? *context.card_tokens : defaults;
 }
 
@@ -351,6 +351,20 @@ void AddRect(scene::Scene* scene_value, double x, double y, double width, double
   scene_value->commands.push_back(std::move(command));
 }
 
+void AddProgressRing(scene::Scene* scene, double cx, double cy, double radius, double stroke,
+                     double fraction, scene::Color track, scene::Color ink) {
+  if (!scene || radius <= stroke || stroke <= 0) return;
+  auto ring = [&](double progress, scene::Color color) {
+    if (progress <= 0) return;
+    AddCircle(scene, cx, cy, radius, color);
+    auto& command = scene->commands.back();
+    command.ring_fraction = std::min(1.0, progress);
+    command.line_width = stroke;
+  };
+  ring(1.0, track);
+  ring(fraction, ink);
+}
+
 void AddCircle(scene::Scene* scene_value, double center_x, double center_y, double radius,
                const scene::Color& color) {
   if (!scene_value || radius <= 0) return;
@@ -397,8 +411,9 @@ void AddPanel(const UiContext& context, BuildResult* result) {
   if (!widget.panel) return;
   double radius = widget.panel_radius >= 0 ? widget.panel_radius
                                            : (context.theme ? context.theme->corner_radius : 10.0);
+  if (widget.panel_radius < 0) radius = CardTokens(context).radius;
   scene::Color color{0.0f, 0.0f, 0.0f, 0.0f};
-  if (!widget.background_color.empty()) {
+  if (!config::UsesNativeSurface(widget.type) && !widget.background_color.empty()) {
     config::Color parsed;
     if (config::ParseColorHex(widget.background_color, &parsed)) {
       color = ToSceneColor(parsed, widget.background_opacity >= 0 ? widget.background_opacity : 1.0);
@@ -407,21 +422,37 @@ void AddPanel(const UiContext& context, BuildResult* result) {
   if (color.a <= 0.0f) {
     config::Color base = context.theme ? context.theme->surface
                                        : config::Color{0.09f, 0.106f, 0.133f, 0.85f};
-    const double opacity = widget.background_opacity >= 0 ? widget.background_opacity : 1.0;
-    color = ToSceneColor(base, context.wallpaper_backdrop ? opacity * 0.72 : opacity);
+    const double opacity = !config::UsesNativeSurface(widget.type) && widget.background_opacity >= 0
+                               ? widget.background_opacity
+                               : 1.0;
+    const bool paper = widget.type == config::WidgetType::kSchedule || widget.type == config::WidgetType::kDate;
+    color = ToSceneColor(base, context.wallpaper_backdrop && !paper ? opacity * 0.72 : opacity);
   }
   AddRoundRect(&result->scene, 0, 0, context.width, context.height, radius, color);
+  using Type = config::WidgetType;
+  if ((widget.type == Type::kHabit || widget.type == Type::kGoal || widget.type == Type::kQuote) &&
+      widget.background_color.empty() && !result->scene.commands.empty()) {
+    const auto& colors = CardTokens(context).surfaces;
+    const auto tone = widget.type == Type::kHabit   ? colors.mint
+                      : widget.type == Type::kQuote ? colors.orange
+                                                    : colors.sky;
+    auto& panel = result->scene.commands.back();
+    panel.gradient = true;
+    panel.gradient_end = Mix(color, {tone.r, tone.g, tone.b, color.a}, .26);
+  }
 }
 
 double AddHeader(const UiContext& context, BuildResult* result, const std::string& title,
                  const std::string& trailing) {
   const double padding = 12.0;
   const double size = context.width < 220 ? 12.0 : 14.0;
-  AddText(&result->scene, padding, padding - 2, context.width - 2 * padding, 24, title,
-          size, 600, ThemeText(context));
+  const double width = context.width - 2 * padding;
+  const double trailing_width = trailing.empty() ? 0 : width * .37;
+  AddCardText(result, context, padding, padding - 2, width - trailing_width, 24, title, size, 600,
+              ThemeText(context));
   if (!trailing.empty()) {
-    AddText(&result->scene, padding, padding - 2, context.width - 2 * padding, 24, trailing,
-            11, 400, ThemeMuted(context), "right");
+    AddCardText(result, context, padding + width - trailing_width, padding - 2, trailing_width, 24,
+                trailing, 11, 400, ThemeMuted(context), "right");
   }
   return padding + 24 + 4;
 }

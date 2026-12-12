@@ -8,6 +8,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -130,6 +131,9 @@ struct Widget {
   double padding = -1;       // negative: inherit theme
   std::string color;  // empty: type-specific theme default
   // Optional #RRGGBBAA overrides. Empty/inherit means the theme color is used.
+  std::string material = "follow";
+  bool alternate_style = false;
+  bool recent_notes = false;
   std::string background_color;
   double background_opacity = -1;  // negative: inherit
   std::string text_color;
@@ -204,6 +208,58 @@ struct Widget {
   // 0.2.0 新组件的类型化设置 JSON：有界、逐键校验；旧组件继续使用强类型字段。
   std::string settings_json = "{}";
 };
+
+// 窗口、预览和场景使用同一策略。专用玻璃卡的模式由自身设置控制。
+inline bool UsesNativeSurface(WidgetType type) {
+  using T = WidgetType;
+  switch (type) {
+    case T::kWeather:
+    case T::kDate:
+    case T::kCalendar:
+    case T::kSchedule:
+    case T::kNote:
+    case T::kTodo:
+    case T::kTimetable:
+    case T::kData:
+    case T::kImage:
+    case T::kSlideshow:
+    case T::kMedia:
+    case T::kColorPicker:
+    case T::kDice:
+    case T::kGame2048:
+    case T::kMinesweeper:
+    case T::kTicTacToe:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// 专属底板忽略旧材质覆盖，但不丢弃用户保存值。
+inline std::string_view ResolveMaterial(const Widget& widget, std::string_view global) {
+  using T = WidgetType;
+  if (UsesNativeSurface(widget.type)) return "solid";
+  if (widget.type == T::kGlass) return "glass";
+  if (widget.material != "follow" && widget.material != "auto") return widget.material;
+  if (widget.material == "follow" && global != "auto") return global;
+  switch (widget.type) {
+    case T::kCountdown:
+    case T::kPomodoro:
+    case T::kGoal:
+    case T::kHabit:
+    case T::kClock:
+    case T::kAnalogClock:
+    case T::kStopwatch:
+    case T::kClipboard:
+    case T::kQuote:
+    case T::kCalculator:
+    case T::kConverter:
+    case T::kTranslate:
+    case T::kAiChat:
+      return "solid";
+    default: return "glass";
+  }
+}
 
 struct Theme {
   std::string id = "dark";

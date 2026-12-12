@@ -99,6 +99,20 @@ BuildResult BuildLinks(const UiContext& context) {
            context.height - header - padding, "links.manage", label);
     return result;
   }
+  if (context.columns >= 4) {
+    const double w = (context.width - 2 * padding - 6) / 2,
+                 h = (context.height - header - padding - 6) / 2;
+    for (size_t i = 0; i < std::min<size_t>(4, links.size()); ++i) {
+      const double x = padding + static_cast<double>(i % 2) * (w + 6),
+                   y = header + static_cast<double>(i / 2) * (h + 6);
+      AddRoundRect(&result.scene, x, y, w, h, 11, RGBA(0x77889940));
+      AddSvgIcon(&result.scene, x + 6, y + h / 2 - 7, 14, 14, "globe", ThemeAccent(context));
+      AddCardText(&result, context, x + 24, y, w - 28, h, links[i].name, 11, 550,
+                  ThemeText(context));
+      AddHit(&result, x, y, w, h, "links.open:" + std::to_string(i), links[i].name);
+    }
+    return result;
+  }
   const bool list = context.columns == 2 && context.rows >= 4;
   const int count = std::min<int>(static_cast<int>(links.size()), list ? 8 : 6);
   const double row_height = list ? 28.0
@@ -130,11 +144,13 @@ BuildResult BuildSearch(const UiContext& context) {
     AddHit(&result, 0, 0, context.width, context.height, "search.open", i18n::T(i18n::S::kSearchHint));
     return result;
   }
-  AddRoundRect(&result.scene, padding, padding, context.width - 2 * padding, 32, 9,
-               RGBA(0xFFFFFF14));
-  AddText(&result.scene, padding + 10, padding + 6, context.width - 2 * padding - 20, 20,
-          query.empty() ? i18n::T(i18n::S::kSearchHint) : query, 11.5, 400,
-          query.empty() ? ThemeMuted(context) : ThemeText(context));
+  AddRoundRect(&result.scene, padding, padding, context.width - 2 * padding, 32, 16,
+               RGBA(0x88888838));
+  AddSvgIcon(&result.scene, padding + 8, padding + 8, 16, 16, "search", ThemeAccent(context));
+  const auto hint = context.columns < 4 ? i18n::S::kTypeSearch : i18n::S::kSearchHint;
+  AddCardText(&result, context, padding + 30, padding + 6, context.width - 2 * padding - 36, 20,
+              query.empty() ? i18n::T(hint) : query, 11.5, 400,
+              query.empty() ? ThemeMuted(context) : ThemeText(context));
   AddHit(&result, padding, padding, context.width - 2 * padding, 32, "search.open",
          i18n::T(i18n::S::kSearchHint));
   if (context.height < 76) return result;
@@ -183,8 +199,7 @@ BuildResult BuildSlideshow(const UiContext& context) {
   AddPanel(context, &result);
   const Settings settings(*context.widget);
   const std::string directory = settings.GetString("directory", "", 1024);
-  const std::string fit = settings.GetString("fit", "contain", 12);
-  const int index = settings.GetInt("index", 0, 0, 100000);
+  const std::string fit = settings.GetString("fit", "cover", 12);
   const system::FolderSnapshot* folder = Folder(context);
   std::vector<std::string> images;
   if (folder && folder->path == directory) {
@@ -200,13 +215,21 @@ BuildResult BuildSlideshow(const UiContext& context) {
     }
   }
   if (images.empty()) {
+    if (context.columns == 1) {
+      AddSvgIcon(&result.scene, context.width * .29, context.height * .29, context.width * .42,
+                 context.height * .42, "picture", ThemeMuted(context));
+      AddHit(&result, 0, 0, context.width, context.height, "slideshow.choose",
+             i18n::T(i18n::S::kSlideshowChoose));
+      return result;
+    }
     AddText(&result.scene, 12, 12, context.width - 24, context.height - 24,
             i18n::T(i18n::S::kSlideshowEmpty), 12, 400, ThemeMuted(context), "center");
     AddHit(&result, 12, context.height - 44, context.width - 24, 32, "slideshow.choose",
            i18n::T(i18n::S::kSlideshowChoose));
     return result;
   }
-  const size_t selected = static_cast<size_t>(index) % images.size();
+  const size_t selected =
+      SlideIndex(settings, context.widget->alternate_style ? context.now_ms : 0, images.size());
   scene::Command image;
   image.op = scene::Op::kImage;
   image.x = 0;
@@ -223,18 +246,38 @@ BuildResult BuildSlideshow(const UiContext& context) {
     }
   }
   image.fit = fit;
-  result.scene.commands.push_back(std::move(image));
-  AddRoundRect(&result.scene, 8, context.height - 34, context.width - 16, 26, 8,
-               RGBA(0x00000066));
-  AddText(&result.scene, 14, context.height - 30, context.width - 28, 18,
-          std::to_string(selected + 1) + " / " + std::to_string(images.size()), 10, 400,
-          RGBA(0xFFFFFFFF), "center");
+  image.radius = std::min({26.0, context.width * .5, context.height * .5});
+  if (image.image_data || !context.image_cache) result.scene.commands.push_back(std::move(image));
+  const bool running =
+      context.widget->alternate_style && settings.GetNumber("started", 0, 0, 4102444800000.0) > 0;
+  if (context.widget->alternate_style && context.width >= 96) {
+    const double h = context.height, w = context.width;
+    const double d = std::min(38.0, w * .22);
+    const double x = w - d - 12, y = h - d - 12;
+    AddRoundRect(&result.scene, 0, 0, w, h, std::min({26.0, w * .5, h * .5}), RGBA(0x00000000));
+    result.scene.commands.back().gradient = true;
+    result.scene.commands.back().gradient_end = RGBA(0x000000A0);
+    const auto title = directory.substr(directory.find_last_of("/\\") + 1);
+    AddCardText(&result, context, 11, h - 51, x - 14, 23, title, 17, 650, RGBA(0xFFFFFFFF));
+    AddText(&result.scene, 11, h - 29, x - 14, 17,
+            std::to_string(selected + 1) + " / " + std::to_string(images.size()), 11, 500,
+            RGBA(0xFFFFFFFF));
+    AddCircle(&result.scene, x + d / 2, y + d / 2, d / 2, RGBA(0xFFFFFF60));
+    AddSvgIcon(&result.scene, x + d * .24, y + d * .24, d * .52, d * .52,
+               running ? "pause" : "play", RGBA(0xFFFFFFFF));
+  }
   AddHit(&result, 0, 0, context.width * 0.4, context.height, "slideshow.prev", "prev");
   AddHit(&result, context.width * 0.6, 0, context.width * 0.4, context.height, "slideshow.next",
          "next");
   AddHit(&result, context.width * 0.4, 0, context.width * 0.2, context.height,
          "slideshow.choose", i18n::T(i18n::S::kSlideshowChoose));
-  result.next_update_ms = 1000;
+  if (context.widget->alternate_style && context.width >= 96) {
+    const double d = std::min(38.0, context.width * .22);
+    AddHit(&result, context.width - d - 12, context.height - d - 12, d, d,
+           "slideshow.toggle:" + std::to_string(selected),
+           i18n::T(running ? i18n::S::kMediaPause : i18n::S::kMediaPlay));
+  }
+  result.next_update_ms = running ? 1000 : 0;
   return result;
 }
 
@@ -269,9 +312,14 @@ BuildResult BuildQuote(const UiContext& context) {
   const int index = QuoteIndexFor(context.now_ms, offset);
   const Quote& quote = kQuotes[index];
   const double padding = 14.0;
-  const double text_height = context.height * (context.rows == 1 ? 0.56 : 0.62);
-  AddText(&result.scene, padding, padding, context.width - 2 * padding, text_height,
-          quote.text, context.rows == 1 ? 15.0 : 17.0, 600, ThemeText(context), "center");
+  const double text_height = context.height - padding * 2 - (context.rows == 1 ? 0 : 22);
+  AddText(&result.scene, padding, padding, context.width - 2 * padding, text_height, quote.text,
+          context.rows == 1 ? 12.0 : 16.0, 550, ThemeText(context),
+          context.columns >= 4 ? "left" : "center");
+  if (context.rows == 1) {
+    AddHit(&result, 0, 0, context.width, context.height, "quote.next", quote.text);
+    return result;
+  }
   AddText(&result.scene, padding, context.height - padding - 20, context.width - 2 * padding,
           20, std::string("— ") + quote.source, 10.5, 400, ThemeMuted(context), "center");
   AddHit(&result, 0, 0, context.width, context.height, "quote.next",
@@ -435,8 +483,10 @@ BuildResult BuildCalculator(const UiContext& context) {
       const double x = inset + column * (cell_width + gap);
       const double y = grid_top + row * (cell_height + gap);
       const double button_width = key == "=" ? cell_width * 2 + gap : cell_width;
-      AddRoundRect(&result.scene, x, y, button_width, cell_height, 5,
-                   key == "=" ? RGBA(0x3B82F65A) : RGBA(0xFFFFFF15));
+      AddRoundRect(&result.scene, x, y, button_width, cell_height, cell_height * .48,
+                   key == "=" || column == 3 ? RGBA(0xF7922780)
+                   : row == 0                ? RGBA(0x99999965)
+                                             : RGBA(0x88888830));
       AddCardText(&result, context, x, y, button_width, cell_height, key, 14, 600,
                   ThemeText(context), "center");
       const std::string action = key == "C" ? "calc.clear"
@@ -525,6 +575,9 @@ BuildResult BuildConverter(const UiContext& context) {
   const double copy_width = 38;
   const std::string result_text = FormatNumber(converted) + " " + to->id;
   const std::string source_text = FormatNumber(value) + " " + from->id;
+  AddRoundRect(&result.scene, inset - 3, top, width + 6, row_height, 7, RGBA(0x87878728));
+  AddRoundRect(&result.scene, inset - 3, top + row_height + gap, width + 6, row_height, 7,
+               RGBA(0x4488EE22));
   AddCardText(&result, context, inset, top, width, row_height, source_text,
               13, 500, ThemeText(context));
   AddHit(&result, inset, top, width, row_height, "conv.edit.from", source_text);
@@ -564,8 +617,7 @@ BuildResult BuildColorPicker(const UiContext& context) {
   const scene::Color swatch = ToSceneColor(color);
   const double padding = 12.0;
   if (context.columns == 1 && context.rows == 1) {
-    AddRoundRect(&result.scene, padding, padding, context.width - 2 * padding,
-                 context.height - 2 * padding, 10, swatch);
+    AddRoundRect(&result.scene, 0, 0, context.width, context.height, context.width * .4, swatch);
     AddHit(&result, 0, 0, context.width, context.height, "color.pick", hex);
     return result;
   }
@@ -613,14 +665,15 @@ BuildResult BuildTranslate(const UiContext& context) {
   const bool configured = view && view->configured;
   const double padding = 12.0;
   AddHeader(context, &result, i18n::T(i18n::S::kTypeTranslate), language);
-  AddRoundRect(&result.scene, padding, padding + 30, context.width - 2 * padding, 58, 9,
-               RGBA(0xFFFFFF12));
-  AddText(&result.scene, padding + 8, padding + 36, context.width - 2 * padding - 16, 46,
-          input.empty() ? i18n::T(i18n::S::kTranslateInput) : input, 11.5, 400,
-          input.empty() ? ThemeMuted(context) : ThemeText(context));
-  AddHit(&result, padding, padding + 30, context.width - 2 * padding, 58, "translate.open",
+  const double input_h = std::clamp((context.height - 2 * padding - 68) * .48, 16.0, 65.0);
+  AddRoundRect(&result.scene, padding, padding + 26, context.width - 2 * padding, input_h, 9,
+               RGBA(0x8888882A));
+  AddCardText(&result, context, padding + 8, padding + 26, context.width - 2 * padding - 16,
+              input_h, input.empty() ? i18n::T(i18n::S::kTranslateInput) : input, 11.5, 400,
+              input.empty() ? ThemeMuted(context) : ThemeText(context));
+  AddHit(&result, padding, padding + 26, context.width - 2 * padding, input_h, "translate.open",
          i18n::T(i18n::S::kTranslateInput));
-  const double output_top = padding + 96;
+  const double output_top = padding + 29 + input_h;
   std::string shown_output = output;
   scene::Color output_color = output.empty() ? ThemeMuted(context) : ThemeText(context);
   if (!configured) {
@@ -634,10 +687,15 @@ BuildResult BuildTranslate(const UiContext& context) {
     shown_output = view->error.empty() ? i18n::T(i18n::S::kAiStateFailed) : view->error;
     output_color = RGBA(0xE05A5AFF);
   }
-  AddText(&result.scene, padding, output_top, context.width - 2 * padding,
-          context.height - output_top - 48,
-          shown_output.empty() ? i18n::T(i18n::S::kTranslateResult) : shown_output, 12, 400,
-          output_color);
+  const auto text = shown_output.empty() ? i18n::T(i18n::S::kTranslateResult) : shown_output;
+  const double output_height = context.height - output_top - 48;
+  if (output_height < 36) {
+    AddCardText(&result, context, padding, output_top, context.width - 2 * padding, output_height,
+                text, 12, 400, output_color);
+  } else {
+    AddText(&result.scene, padding, output_top, context.width - 2 * padding, output_height, text,
+            12, 400, output_color, "left", true);
+  }
   const double button_y = context.height - padding - 28;
   AddRoundRect(&result.scene, padding, button_y, context.width - 2 * padding, 26, 8,
                busy ? RGBA(0xE0555530) : RGBA(0x3B82F63A));
@@ -658,9 +716,63 @@ BuildResult BuildTranslate(const UiContext& context) {
 BuildResult BuildAiChat(const UiContext& context) {
   BuildResult result;
   AddPanel(context, &result);
+  if (context.columns == 4 && context.rows == 2) {
+    const auto* chat = static_cast<const ai::ChatView*>(context.ai_snapshot);
+    const bool ready = chat && chat->configured;
+    const bool busy = ready && (chat->status == ai::ChatStatus::kConnecting ||
+                                chat->status == ai::ChatStatus::kStreaming);
+    const bool en = i18n::CurrentLocale() == i18n::Locale::kEnUS;
+    const double w = context.width - 24;
+    AddRoundRect(&result.scene, 10, 9, w + 4, 44, 17, RGBA(0x88888832));
+    AddCardText(&result, context, 18, 10, w - 16, 42,
+                i18n::T(ready ? i18n::S::kAiPlaceholder : i18n::S::kAiConnectFirst), 13, 500,
+                ThemeMuted(context));
+    AddHit(&result, 12, 10, w, 42, ready ? "ai.input" : "ai.open",
+           i18n::T(i18n::S::kAiPlaceholder));
+    const char* actions[] = {ready ? "ai.new" : "ai.open", "ai.window", "ai.settings",
+                             !ready ? "ai.open"
+                             : busy ? "ai.stop"
+                                    : "ai.send_inline"};
+    const char* labels[] = {en ? "New" : "新建", en ? "Open" : "展开", en ? "Settings" : "设置",
+                            !ready ? (en ? "Connect" : "连接")
+                            : busy ? (en ? "Stop" : "停止")
+                                   : (en ? "Send" : "发送")};
+    const char* icons[] = {"+", "↗", "⚙", busy ? "■" : "➤"};
+    for (int i = 0; i < 4; ++i) {
+      const double x = 12 + i * w / 4, h = context.height - 60;
+      AddText(&result.scene, x, 54, w / 4, h * .58, icons[i], 20, 550, ThemeText(context),
+              "center");
+      AddCardText(&result, context, x, 54 + h * .58, w / 4, h * .42, labels[i], 11, 500,
+                  ThemeText(context), "center");
+      AddHit(&result, x, 54, w / 4, h, actions[i], labels[i]);
+    }
+    return result;
+  }
   const bool chat = (context.columns == 4) && (context.rows == 2 || context.rows == 4);
   if (!chat) {
-    AddGlyph(context, &result, "AI", "AI");
+    if (context.columns == 1 && context.rows == 1) {
+      AddGlyph(context, &result, "AI", "AI");
+      return result;
+    }
+    const double w = context.width, h = context.height;
+    const bool tall = context.rows > 1;
+    const double y = tall ? h * .28 : h * .5;
+    const bool en = i18n::CurrentLocale() == i18n::Locale::kEnUS;
+    AddCardText(&result, context, 4, y - 17, w - 8, 34,
+                tall ? "AI" : i18n::T(i18n::S::kAiPlaceholder), tall ? 22 : 12, 650,
+                ThemeText(context), "center");
+    AddHit(&result, 0, 0, w, tall ? h * .58 : h, "ai.click", "AI");
+    if (tall) {
+      const auto* view = static_cast<const ai::ChatView*>(context.ai_snapshot);
+      if (context.rows >= 4 && view && !view->messages.empty()) {
+        AddCardText(&result, context, 8, h * .4, w - 16, h * .17, view->messages.back().second, 11,
+                    450, ThemeMuted(context));
+      }
+      AddRoundRect(&result.scene, 6, h * .62, w - 12, h * .23, h * .115, RGBA(0x5482F64A));
+      AddCardText(&result, context, 6, h * .62, w - 12, h * .23, en ? "Ask" : "提问", 12, 600,
+                  ThemeText(context), "center");
+      AddHit(&result, 0, h * .58, w, h * .42, "ai.open", i18n::T(i18n::S::kAiOpenWindow));
+    }
     return result;
   }
   const ai::ChatView* view = static_cast<const ai::ChatView*>(context.ai_snapshot);
@@ -963,6 +1075,18 @@ bool ApplyToolAction(config::Widget* widget, const std::string& action, std::str
     ++value;
     cJSON_DeleteItemFromObjectCaseSensitive(root, "offset");
     cJSON_AddNumberToObject(root, "offset", value);
+    widget->settings_json = json::PrintUnformatted(root);
+    return true;
+  }
+  if (slideshow && action.starts_with("slideshow.toggle:")) {
+    const auto n = action.substr(17);
+    if (n.empty() || n.size() > 5 || n.find_first_not_of("0123456789") != std::string::npos)
+      return false;
+    const bool playing = Settings(*widget).GetNumber("started", 0, 0, 4102444800000.0) > 0;
+    cJSON_DeleteItemFromObjectCaseSensitive(root, "started");
+    cJSON_DeleteItemFromObjectCaseSensitive(root, "index");
+    cJSON_AddNumberToObject(root, "index", std::stoi(n));
+    if (!playing) cJSON_AddNumberToObject(root, "started", static_cast<double>(NowUnixMs()));
     widget->settings_json = json::PrintUnformatted(root);
     return true;
   }

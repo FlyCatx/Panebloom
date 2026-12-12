@@ -164,6 +164,38 @@ bool ParseDocument(const cJSON* root, Tokens* tokens, std::string* error) {
   const cJSON* card = cJSON_GetObjectItemCaseSensitive(root, "widget_card");
   if (cJSON_IsObject(card)) {
     auto& style = tokens->widget_card;
+    style.typography = tokens->typography;
+    ReadNumber(card, "glass_dark", 0.0f, 1.0f, &style.glass_dark);
+    ReadNumber(card, "glass_light", 0.0f, 1.0f, &style.glass_light);
+    ReadNumber(card, "glass_tinted", 0.0f, 1.0f, &style.glass_tinted);
+    ReadNumber(card, "glass_weather", 0.0f, 1.0f, &style.glass_weather);
+    ReadNumber(card, "glass_plain", 0.0f, 1.0f, &style.glass_plain);
+    ReadNumber(card, "phase_tint", 0.0f, 1.0f, &style.phase_tint);
+    ReadNumber(card, "date_size", 32, 120, &style.date_size);
+    ReadNumber(card, "temperature_size", 24, 96, &style.temperature_size);
+    const auto* surfaces = cJSON_GetObjectItemCaseSensitive(card, "surfaces");
+    if (cJSON_IsObject(surfaces)) {
+      ReadColorObject(surfaces, "paper", &style.surfaces.paper, nullptr);
+      ReadColorObject(surfaces, "charcoal", &style.surfaces.charcoal, nullptr);
+      ReadColorObject(surfaces, "red", &style.surfaces.red, nullptr);
+      ReadColorObject(surfaces, "night", &style.surfaces.night, nullptr);
+      ReadColorObject(surfaces, "blue", &style.surfaces.blue, nullptr);
+      ReadColorObject(surfaces, "sky", &style.surfaces.sky, nullptr);
+      ReadColorObject(surfaces, "rain", &style.surfaces.rain, nullptr);
+      ReadColorObject(surfaces, "storm", &style.surfaces.storm, nullptr);
+      ReadColorObject(surfaces, "orange", &style.surfaces.orange, nullptr);
+      ReadColorObject(surfaces, "sun", &style.surfaces.sun, nullptr);
+      ReadColorObject(surfaces, "ice", &style.surfaces.ice, nullptr);
+      ReadColorObject(surfaces, "mint", &style.surfaces.mint, nullptr);
+      ReadColorObject(surfaces, "up", &style.surfaces.up, nullptr);
+      ReadColorObject(surfaces, "down", &style.surfaces.down, nullptr);
+      ReadColorObject(surfaces, "white", &style.surfaces.white, nullptr);
+      ReadColorObject(surfaces, "mist", &style.surfaces.mist, nullptr);
+      ReadColorObject(surfaces, "graph", &style.surfaces.graph, nullptr);
+      ReadColorObject(surfaces, "ink", &style.surfaces.ink, nullptr);
+      ReadColorObject(surfaces, "gray", &style.surfaces.gray, nullptr);
+    }
+    ReadNumber(card, "radius", 0.0f, 64.0f, &style.radius);
     ReadNumber(card, "inset", 4.0f, 24.0f, &style.inset);
     ReadNumber(card, "compact_inset", 2.0f, style.inset, &style.compact_inset);
     ReadNumber(card, "gap", 2.0f, 16.0f, &style.gap);
@@ -185,6 +217,8 @@ bool ParseDocument(const cJSON* root, Tokens* tokens, std::string* error) {
     return false;
   }
 
+  tokens->widget_card.dark = {tokens->dark.text, tokens->dark.secondary, tokens->dark.focus};
+  tokens->widget_card.light = {tokens->light.text, tokens->light.secondary, tokens->light.accent};
   const cJSON* traffic = cJSON_GetObjectItemCaseSensitive(root, "traffic");
   if (cJSON_IsObject(traffic)) {
     ReadColorObject(traffic, "close", &tokens->traffic.close, nullptr);
@@ -256,6 +290,8 @@ Tokens Tokens::Defaults() {
   tokens.traffic.minimize = Color{254 / 255.0f, 188 / 255.0f, 46 / 255.0f, 1.0f};
   tokens.traffic.maximize = Color{40 / 255.0f, 200 / 255.0f, 64 / 255.0f, 1.0f};
   tokens.traffic.inactive = Color{102 / 255.0f, 102 / 255.0f, 102 / 255.0f, 1.0f};
+  tokens.widget_card.dark = {tokens.dark.text, tokens.dark.secondary, tokens.dark.focus};
+  tokens.widget_card.light = {tokens.light.text, tokens.light.secondary, tokens.light.accent};
   return tokens;
 }
 

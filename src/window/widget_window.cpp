@@ -227,6 +227,23 @@ void WidgetWindow::SetSceneProvider(SceneProvider provider) {
   RequestRender(0);
 }
 
+// 按 DIP 换算绝对值，限制系统调用频率，松开时保证写入最终值。
+void WidgetWindow::UpdateSlider(double x, bool final) {
+  if (slider_.action.empty() || !callbacks_.on_action) return;
+  const auto now = GetTickCount64();
+  if (!final && now - slider_tick_ < 80) return;
+  slider_tick_ = now;
+  // 两端都是半圆；指针位于滑块中心时往返换算不改变当前值。
+  const double diameter = std::max(0.0, slider_.height - 3);
+  const double t = (x - slider_.x - diameter * .5) / std::max(1.0, slider_.width - diameter);
+  const auto action = slider_.action + std::to_string(std::lround(std::clamp(t, 0.0, 1.0) * 100));
+  if (final) {
+    slider_ = {};
+    if (GetCapture() == hwnd_) ReleaseCapture();
+  }
+  callbacks_.on_action(this, action);
+}
+
 std::string WidgetWindow::SceneActionAt(double x, double y) const {
   for (auto it = scene_hits_.rbegin(); it != scene_hits_.rend(); ++it) {
     if (x >= it->x && x < it->x + it->width && y >= it->y && y < it->y + it->height) {
@@ -291,7 +308,8 @@ void WidgetWindow::FocusControls() {
 
 void WidgetWindow::ApplyWidget(const config::Widget& widget, const config::Theme& theme) {
   if (!hwnd_) return;
-  const bool material_changed = widget_.type != widget.type ||
+  const bool material_changed = widget_.type != widget.type || widget_.material != widget.material ||
+                                widget_.background_opacity != widget.background_opacity ||
                                 widget_.settings_json != widget.settings_json;
   const bool shape_changed = widget_.panel != widget.panel ||
                              theme_.corner_radius != theme.corner_radius;
@@ -427,7 +445,8 @@ void WidgetWindow::RenderNow() {
     // 位图在贝塞尔圆角遮罩内绘制，再叠加半透明底色与前景。
     std::string error;
     RECT screen_rect{};
-    const bool has_background = wallpaper_ && widget_.panel && wallpaper_->available() &&
+    const bool has_background = config::ResolveMaterial(widget_, global_glass_.mode) != "solid" &&
+                                wallpaper_ && widget_.panel && wallpaper_->available() &&
                                 GetWindowRect(hwnd_, &screen_rect) != FALSE;
     const double width_dip = static_cast<double>(width_px_) / DpiScale();
     const double height_dip = static_cast<double>(height_px_) / DpiScale();
@@ -565,7 +584,7 @@ gfx::WallpaperBackdrop::GlassParams WidgetWindow::GlassSettings(
   params.light_angle = static_cast<float>(base.light_angle);
   params.exposure = static_cast<float>(base.exposure);
   params.background_opacity = static_cast<float>(base.background_opacity);
-  params.plain = base.mode == "plain";
+  params.plain = config::ResolveMaterial(widget, base.mode) == "plain";
 
   if (widget.background_opacity >= 0) {
     params.background_opacity = static_cast<float>(widget.background_opacity);
@@ -574,7 +593,8 @@ gfx::WallpaperBackdrop::GlassParams WidgetWindow::GlassSettings(
   if (widget.type == config::WidgetType::kGlass) {
     const widget::Settings settings(widget);
     // 液态玻璃预览组件的 mode 是独立开关；不读取全局 mode。
-    params.plain = settings.GetString("mode", "glass", 12) == "plain";
+    if (widget.material == "auto" || widget.material == "follow")
+      params.plain = settings.GetString("mode", "glass", 12) == "plain";
     params.blur = static_cast<float>(settings.GetNumber("blur", base.blur, 0, 48));
     params.tint = static_cast<float>(settings.GetNumber("tint", base.tint, 0, 0.9));
     params.refraction =
@@ -809,6 +829,20 @@ LRESULT WidgetWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPAR
       if (inline_editing_) return 0;
       desktop_release_polled_ = false;
       const POINT hit_point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+      if (!edit_mode_ && !touch_id_ && callbacks_.on_action &&
+          widget_.type == config::WidgetType::kControlCenter) {
+        const double x = hit_point.x / DpiScale(), y = hit_point.y / DpiScale();
+        for (const auto& hit : scene_hits_) {
+          if ((hit.action == "control.volume:" || hit.action == "brightness.set:") && x >= hit.x &&
+              x < hit.x + hit.width && y >= hit.y && y < hit.y + hit.height) {
+            slider_ = hit;
+            slider_tick_ = 0;
+            SetCapture(hwnd);
+            UpdateSlider(x, false);
+            return 0;
+          }
+        }
+      }
       const bool compact_card = widget_.span_columns <= 2 && widget_.span_rows <= 2 &&
                                 widget_.type != config::WidgetType::kRect;
       if (!edit_mode_) {
@@ -855,6 +889,11 @@ LRESULT WidgetWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPAR
       return 0;
     }
     case WM_MOUSEMOVE: {
+      if (!slider_.action.empty()) {
+        UpdateSlider(GET_X_LPARAM(lparam) / DpiScale(), !(wparam & MK_LBUTTON));
+        return 0;
+      }
+      // 拖动滑块时不触发整个窗口的位置调整。
       if (dragging_ && !touch_id_) {
         POINT cursor{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
         if (ClientToScreen(hwnd, &cursor)) MoveDrag(cursor);
@@ -862,6 +901,10 @@ LRESULT WidgetWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPAR
       return 0;
     }
     case WM_LBUTTONUP: {
+      if (!slider_.action.empty()) {
+        UpdateSlider(GET_X_LPARAM(lparam) / DpiScale(), true);
+        return 0;
+      }
       if (desktop_release_polled_) {
         desktop_release_polled_ = false;
         return 0;
@@ -871,9 +914,14 @@ LRESULT WidgetWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPAR
       return 0;
     }
     case WM_CANCELMODE:
+      if (!slider_.action.empty()) {
+        slider_ = {};
+        if (GetCapture() == hwnd) ReleaseCapture();
+      }
       if (dragging_ || touch_id_) EndDrag(true);
       return 0;
     case WM_CAPTURECHANGED:
+      slider_ = {};
       if (dragging_ && !touch_id_ && !desktop_mouse_drag_) EndDrag(true);
       return 0;
     case WM_RBUTTONUP: {
@@ -941,6 +989,19 @@ LRESULT WidgetWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPAR
       RequestRender(0);
       return 0;
     case WM_MOUSEWHEEL:
+      if (!edit_mode_ && callbacks_.on_action &&
+          widget_.type == config::WidgetType::kControlCenter) {
+        POINT pt{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+        ScreenToClient(hwnd, &pt);
+        const auto id = SceneActionAt(pt.x / DpiScale(), pt.y / DpiScale());
+        const bool up = GET_WHEEL_DELTA_WPARAM(wparam) > 0;
+        if (id == "control.volume:" || id == "brightness.set:") {
+          callbacks_.on_action(this, id == "control.volume:"
+                                         ? (up ? "control.volume_up" : "control.volume_down")
+                                         : (up ? "brightness.up" : "brightness.down"));
+          return 0;
+        }
+      }
       if (widget_.type == config::WidgetType::kStack && !edit_mode_ && callbacks_.on_action) {
         callbacks_.on_action(this, GET_WHEEL_DELTA_WPARAM(wparam) > 0 ? "stack.prev" : "stack.next");
         return 0;

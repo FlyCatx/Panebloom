@@ -103,14 +103,34 @@ BuildResult BuildDice(const UiContext& context) {
     const double x = padding + column * (cell + 8) +
                      (context.width - 2 * padding - columns * (cell + 8) + 8) / 2;
     const double y = header + row * (cell + 8) + 4;
-    AddRoundRect(&result.scene, x, y, cell, cell, cell * 0.18, RGBA(0xFFFFFF18));
+    AddRoundRect(&result.scene, x, y, cell, cell, cell * 0.24, RGBA(0xEEEEF4EC));
     std::string face = "?";
     if (i < static_cast<int>(last.size()) && last[static_cast<size_t>(i)] > 0) {
       face = std::to_string(last[static_cast<size_t>(i)]);
       sum += last[static_cast<size_t>(i)];
     }
-    AddText(&result.scene, x, y + cell * 0.24, cell, cell * 0.5, face,
-            std::clamp(cell * 0.44, 12.0, 36.0), 600, ThemeText(context), "center");
+    if (sides == 6 && face != "?") {
+      const int n = last[static_cast<size_t>(i)];
+      const auto dot = [&](int col, int line) {
+        AddCircle(&result.scene, x + cell * (.5 + col * .265), y + cell * (.5 + line * .265),
+                  cell * .075, n == 1 ? RGBA(0xE8484AFF) : RGBA(0x222635FF));
+      };
+      if (n % 2) dot(0, 0);
+      if (n >= 2) {
+        dot(-1, -1);
+        dot(1, 1);
+      }
+      if (n >= 4) {
+        dot(-1, 1);
+        dot(1, -1);
+      }
+      if (n == 6) {
+        dot(-1, 0);
+        dot(1, 0);
+      }
+    } else {
+      AddText(&result.scene, x, y, cell, cell, face, cell * .44, 650, RGBA(0x222635FF), "center");
+    }
   }
   if (count > 1 && last.front() > 0) {
     AddText(&result.scene, padding, context.height - 52, context.width - 2 * padding, 16,
@@ -232,12 +252,12 @@ BuildResult Build2048(const UiContext& context) {
   const double tile = (board_size - 5 * 4.0) / 4.0;
   const double left = (context.width - board_size) / 2.0;
   const double top = header;
-  AddRoundRect(&result.scene, left, top, board_size, board_size, 8, RGBA(0x1E1B18B0));
+  AddRoundRect(&result.scene, left, top, board_size, board_size, 12, RGBA(0x88786670));
   for (int i = 0; i < 16; ++i) {
     const int value = board[static_cast<size_t>(i)];
     const double x = left + 4 + (i % 4) * (tile + 4);
     const double y = top + 4 + (i / 4) * (tile + 4);
-    AddRoundRect(&result.scene, x, y, tile, tile, 5,
+    AddRoundRect(&result.scene, x, y, tile, tile, tile * .19,
                  value > 0 ? TileColor(value) : RGBA(0xFFFFFF10));
     if (value > 0) {
       AddText(&result.scene, x, y + tile * 0.26, tile, tile * 0.5, std::to_string(value),
@@ -354,8 +374,8 @@ BuildResult BuildMinesweeper(const UiContext& context) {
       const double cy = header + y * cell_size;
       const bool revealed = state.revealed[index] != 0;
       const bool flagged = state.flags[index] != 0;
-      AddRect(&result.scene, cx + 0.5, cy + 0.5, cell_size - 1, cell_size - 1,
-              RGBA(revealed ? 0x00000030 : 0xFFFFFF18));
+      AddRoundRect(&result.scene, cx + .6, cy + .6, cell_size - 1.2, cell_size - 1.2,
+                   cell_size * .17, RGBA(revealed ? 0x80808015 : 0x8799B268));
       const bool mine = revealed && state.mines[index];
       if (mine || (!revealed && flagged)) {
         AddSvgIcon(&result.scene, cx + cell_size * 0.2, cy + cell_size * 0.2,
@@ -457,7 +477,8 @@ BuildResult BuildTicTacToe(const UiContext& context) {
   for (int i = 0; i < 9; ++i) {
     const double x = left + (i % 3) * (cell + 4);
     const double y = header + (i / 3) * (cell + 4);
-    AddRoundRect(&result.scene, x, y, cell, cell, 8, RGBA(0xFFFFFF10));
+    if (i % 3) AddLine(&result.scene, x - 2, y, x - 2, y + cell, 1.5, ThemeMuted(context));
+    if (i >= 3) AddLine(&result.scene, x, y - 2, x + cell, y - 2, 1.5, ThemeMuted(context));
     const int value = board[static_cast<size_t>(i)];
     if (value != 0) {
       AddText(&result.scene, x, y + cell * 0.16, cell, cell * 0.68,

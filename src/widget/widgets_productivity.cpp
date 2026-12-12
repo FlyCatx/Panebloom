@@ -129,25 +129,23 @@ BuildResult BuildHabit(const UiContext& context) {
     AddHit(&result, 0, 0, context.width, context.height, "habit.toggle:0", name);
     return result;
   }
-  const double header = AddHeader(context, &result, name,
-                                  std::to_string(streak) + "d");
-  const double box = std::min(context.width - 2 * padding, context.height - header - padding);
-  const double size = std::max(40.0, std::min(box, 96.0));
-  const double x = (context.width - size) / 2.0;
-  const double y = header + 6;
-  AddRoundRect(&result.scene, x, y, size, size, size * 0.24,
-               checked ? ThemeAccent(context) : RGBA(0xFFFFFF16));
-  AddSvgIcon(&result.scene, x + size * 0.25, y + size * 0.25, size * 0.5, size * 0.5,
-             checked ? "check" : "circle",
-             checked ? RGBA(0xFFFFFFFF) : ThemeMuted(context));
-  AddHit(&result, x, y, size, size, "habit.toggle:0", name);
-  AddText(&result.scene, padding, context.height - 30, context.width - 2 * padding, 20,
-          i18n::T(i18n::S::kHabitToday), 10.5, 400, ThemeMuted(context), "center");
-  if (context.rows >= 4 && context.columns >= 4) {
-    AddText(&result.scene, padding, y + size + 8, context.width - 2 * padding, 18,
-            std::string(i18n::T(i18n::S::kCommonToday)) + " " + today, 10, 400,
-            ThemeMuted(context), "center");
-  }
+  const double w = context.width - 2 * padding;
+  const double button = std::min(32.0, context.height * .24);
+  const double bottom = context.height - padding - button;
+  const double icon = std::min(32.0, context.height * .18);
+  AddSvgIcon(&result.scene, padding, padding, icon, icon, checked ? "check" : "circle",
+             ThemeAccent(context));
+  AddCardText(&result, context, padding + icon, padding, w - icon, icon,
+              std::to_string(streak) + "d", 13, 600, ThemeMuted(context), "right");
+  AddCardText(&result, context, padding, padding + icon, w, bottom - padding - icon, name, 16, 650,
+              ThemeText(context));
+  AddRoundRect(&result.scene, padding, bottom, w, button, button / 2,
+               Mix(ThemeAccent(context), RGBA(0xFFFFFF00), checked ? .63 : .84));
+  const bool en = i18n::CurrentLocale() == i18n::Locale::kEnUS;
+  const auto label = checked ? (en ? "Done today" : "今日已完成") : (en ? "Check in" : "立即打卡");
+  AddCardText(&result, context, padding, bottom, w, button, label, 13, 600, ThemeAccent(context),
+              "center");
+  AddHit(&result, padding, bottom, w, button, "habit.toggle:0", label);
   return result;
 }
 
@@ -209,40 +207,35 @@ BuildResult BuildTimetable(const UiContext& context) {
       next = course;
     }
   }
-  const double padding = 12.0;
-  const double header = AddHeader(context, &result, i18n::T(i18n::S::kTypeTimetable),
-                                  i18n::WeekdayShort(weekday - 1));
+  // 左侧为时间列，课程块显示教室与名称；从当前或下一节课开始取可见行。
+  const bool narrow = context.columns < 4;
+  const int rows = context.rows == 4 ? 4 : narrow ? 1 : 2;
+  const double p = CardInset(context);
+  const double gap = 6;
+  const double slot = (context.height - 2 * p + gap) / rows;
+  const double time = narrow ? 34 : 44;
+  const double x = p + time, w = context.width - x - p;
   if (today.empty()) {
-    AddText(&result.scene, padding, header, context.width - 2 * padding,
-            context.height - header - padding, i18n::T(i18n::S::kTimetableEmpty), 12, 400,
-            ThemeMuted(context), "center");
-    return result;
+    AddCardText(&result, context, p, p, context.width - p * 2, context.height - p * 2,
+                i18n::T(i18n::S::kTimetableEmpty), 13, 500, ThemeMuted(context), "center");
   }
-  const Course* focus = current ? current : next;
-  if (focus) {
-    AddText(&result.scene, padding, header, context.width - 2 * padding, 18,
-            std::string(i18n::T(current ? i18n::S::kTimetableNow : i18n::S::kTimetableNext)) +
-                "  " + focus->start + (focus->end.empty() ? "" : "-" + focus->end),
-            10.5, 600, ThemeAccent(context));
-    AddText(&result.scene, padding, header + 20, context.width - 2 * padding, 24,
-            focus->name, 15, 600, ThemeText(context));
-    if (!focus->room.empty()) {
-      AddText(&result.scene, padding, header + 46, context.width - 2 * padding, 16,
-              focus->room, 10, 400, ThemeMuted(context));
-    }
-  }
-  if (context.columns >= 4 && context.rows >= 2) {
-    const double list_top = header + (focus ? 70 : 0);
-    const double row_height = std::max(16.0, (context.height - list_top - padding) /
-                                                 std::max<size_t>(today.size(), 1));
-    for (size_t i = 0; i < today.size(); ++i) {
-      const double y = list_top + static_cast<double>(i) * row_height;
-      if (y + row_height > context.height - padding) break;
-      AddText(&result.scene, padding, y, 42, row_height, today[i]->start, 10, 600,
-              ThemeMuted(context));
-      AddText(&result.scene, padding + 44, y, context.width - padding * 2 - 44, row_height,
-              today[i]->name, 11, 400, ThemeText(context));
-    }
+  const auto focus = current ? current : next;
+  const int end = static_cast<int>(today.size());
+  const int first =
+      std::min(std::max(0, end - rows),
+               static_cast<int>(std::find(today.begin(), today.end(), focus) - today.begin()));
+  for (int i = 0; i < rows && first + i < end; ++i) {
+    const auto* course = today[static_cast<size_t>(first + i)];
+    const double y = p + i * slot, h = slot - gap;
+    const auto tone = i % 2 == 0 ? RGBA(0xA34923FF) : RGBA(0x27568DFF);
+    const auto label = context.widget_light_mode ? tone : Mix(tone, RGBA(0xFFFFFFFF), .52);
+    AddRoundRect(&result.scene, x, y, w, h, 10, Mix(tone, RGBA(0xFFFFFFFF), .89));
+    AddCardText(&result, context, p, y, time - 2, h / 2, course->start, 11, 600, label);
+    AddCardText(&result, context, p, y + h / 2, time - 2, h / 2, course->end, 11, 600, label);
+    const double split = course->room.empty() ? 0 : h * .5;
+    if (split) AddCardText(&result, context, x + 5, y, w - 10, split, course->room, 13, 650, tone);
+    AddCardText(&result, context, x + 5, y + split, w - 10, h - split, course->name, 12, 500, tone);
+    if (course == current) AddCircle(&result.scene, x + w - 5, y + 6, 3, RGBA(0x30BD67FF));
   }
   result.next_update_ms = 60000;
   return result;
@@ -286,6 +279,30 @@ BuildResult BuildGoal(const UiContext& context) {
                 ThemeText(context), "center");
     AddHit(&result, context.width - padding - 21, 15, 21, 24, "goal.inc",
            i18n::T(i18n::S::kGoalIncrease));
+    return result;
+  }
+  if (context.width >= 210) {
+    const double r = std::min(context.height * .32, context.width * .17);
+    const double cx = padding + 1.12 * r, cy = context.height / 2;
+    AddProgressRing(&result.scene, cx, cy, r, r * .14, progress, RGBA(0x88888840),
+                    ThemeAccent(context));
+    AddText(&result.scene, cx - r, cy - r * .5, 2 * r, r,
+            std::to_string(static_cast<int>(std::lround(progress * 100))) + "%", r * .43, 650,
+            ThemeText(context), "center");
+    const double x = cx + 1.4 * r, w = context.width - padding - x;
+    AddCardText(&result, context, x, padding, w, cy - padding, title, 16, 650, ThemeText(context));
+    AddCardText(&result, context, x, cy - 4, w, 20,
+                std::to_string(static_cast<int>(std::lround(current))) + " / " +
+                    std::to_string(static_cast<int>(std::lround(target))) + " " + unit,
+                12, 500, ThemeMuted(context));
+    for (int i = 0; i < 2; ++i) {
+      const double left = x + i * w / 2, y = context.height - padding - 24;
+      const auto label = i ? i18n::T(i18n::S::kGoalReset) : "+";
+      AddRoundRect(&result.scene, left, y, w / 2 - 3, 24, 12, RGBA(0x88888830));
+      AddCardText(&result, context, left, y, w / 2 - 3, 24, label, 12, 600, ThemeText(context),
+                  "center");
+      AddHit(&result, left, y, w / 2 - 3, 24, i ? "goal.reset" : "goal.inc", label);
+    }
     return result;
   }
   const double header = AddHeader(context, &result, title,

@@ -171,6 +171,10 @@ class WidgetWindow : private ui::AccessibleHost {
   std::wstring AccessibleWindowName() const override;
   HWND AccessibleHwnd() const override { return hwnd_; }
   std::string focused_action_;
+  // 仅持有滑块手势的几何副本，刷新场景时不引用旧命中列表。
+  widget::HitRegion slider_{};
+  ULONGLONG slider_tick_ = 0;
+  void UpdateSlider(double x, bool final);
   std::string pressed_action_;
 
   std::vector<widget::HitRegion> scene_hits_;

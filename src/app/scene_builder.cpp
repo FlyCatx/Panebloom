@@ -15,6 +15,7 @@
 #include "common/time_util.h"
 #include "i18n/localization.h"
 #include "ui/geometry.h"
+#include "ui/tokens.h"
 #include "widget/registry.h"
 #include "widget/widget_ui.h"
 
@@ -61,6 +62,7 @@ config::Color ParseHexOr(const std::string& text, const config::Color& fallback)
 }
 
 scene::Color PanelColor(const config::Widget& widget, const config::Theme& theme) {
+  if (config::UsesNativeSurface(widget.type)) return ToScene(theme.surface, 1.0);
   config::Color base = ParseHexOr(widget.background_color, theme.surface);
   const double opacity = widget.background_opacity >= 0 ? widget.background_opacity : 1.0;
   return ToScene(base, opacity);
@@ -260,86 +262,80 @@ scene::Color DueColor(const Task& task, const std::string& today, const config::
 // ---------------------------------------------------------------------------
 // Note
 
-struct NoteLayout {
-  double header_height = 30;
-  double body_top = 0;
-  double chip_x = 0;
-  double chip_y = 0;
-  double chip_w = 54;
-  double chip_h = 22;
-};
-
-NoteLayout MakeNoteLayout(const Frame& frame) {
-  NoteLayout layout;
-  layout.header_height = std::clamp(frame.base + 14, 26.0, 40.0);
-  layout.chip_w = std::clamp(frame.base * 3.4, 44.0, 68.0);
-  layout.chip_h = std::clamp(frame.base + 6, 20.0, 26.0);
-  layout.chip_x = frame.width - frame.padding - layout.chip_w;
-  layout.chip_y = frame.padding + (layout.header_height - layout.chip_h) / 2;
-  layout.body_top = frame.padding + layout.header_height + 6;
-  return layout;
-}
-
 void BuildNote(scene::Scene* output, const SceneContext& context, const Frame& frame,
                std::vector<widget::HitRegion>* hits) {
   const config::Widget& widget = *context.widget;
   const Store& store = *context.content;
   const Note* note = store.FindNote(widget.note_id);
-  const NoteLayout layout = MakeNoteLayout(frame);
-  const std::string title = note && !note->title.empty()
-                                ? note->title
-                                : DefaultWidgetName(widget);
-  if (frame.width < 110 || frame.height < 90) {
-    const auto primary = PrimaryText(widget, *context.theme);
-    const auto muted = MutedText(widget, *context.theme);
-    const double width = frame.width - frame.padding * 2;
-    AddText(output, frame.padding, frame.padding, width, 18, title, 12, 600,
-            "left", primary, frame.family, false);
-    AddText(output, frame.padding, frame.padding + 19, width,
-            frame.height - frame.padding * 2 - 19,
-            note && !note->body.empty() ? note->body : T(S::kPropNotePreviewEmpty),
-            10, 400, "left", muted, frame.family);
-    if (!widget.note_id.empty() && hits) {
-      hits->push_back({0, 0, frame.width, frame.height, "note.edit", title});
+  static const ui::WidgetCardTokens fallback;
+  const auto& tokens = context.card_tokens ? *context.card_tokens : fallback;
+  const auto ink = PrimaryText(widget, *context.theme);
+  const auto muted = MutedText(widget, *context.theme);
+  const auto title = note && !note->title.empty() ? note->title : DefaultWidgetName(widget);
+  const double p = std::min<double>(tokens.inset, std::min(frame.width,frame.height)*0.11);
+  const double width = frame.width - 2*p;
+  if (frame.height < 96 || frame.width < 104) {
+    const Note* compact_note = note;
+    if (widget.recent_notes && !store.notes().empty())
+      compact_note = &*std::max_element(store.notes().begin(), store.notes().end(),
+          [](const Note& a, const Note& b) { return a.updated_at < b.updated_at; });
+    const auto label = compact_note && !compact_note->title.empty() ? compact_note->title : T(S::kTypeNote);
+    AddText(output, p, p, width, 18, label, 12, 600, "left", ink, frame.family, false);
+    AddText(output, p, p+20, width, frame.height-2*p-20,
+            compact_note && !compact_note->body.empty() ? compact_note->body : T(S::kPropNotePreviewEmpty),
+            11, 400, "left", muted, frame.family);
+    if (hits && compact_note) hits->push_back({0,0,frame.width,frame.height,
+        widget.recent_notes ? "note.open:"+compact_note->id : "note.edit", label});
+    return;
+  }
+  const double band = std::clamp(frame.height*0.22, 30.0, 40.0);
+  const auto yellow = tokens.surfaces.sun;
+  const auto dark = tokens.surfaces.ink;
+  const bool highlight = widget.panel && widget.background_color.empty() && !context.high_contrast &&
+                         widget.background_opacity != 0;
+  if (highlight) {
+    const scene::Color fill{yellow.r,yellow.g,yellow.b,
+        widget.background_opacity >= 0 ? static_cast<float>(widget.background_opacity) : yellow.a};
+    AddRoundRect(output, 0, 0, frame.width, band, band/2, fill);
+    widget::AddRect(output, 0, band/2, frame.width, band/2, fill);
+  }
+  const auto heading = highlight ? scene::Color{dark.r,dark.g,dark.b,1} : ink;
+  widget::AddSvgIcon(output,p,(band-16)/2,16,16,"folder",heading);
+  const double badge = widget.content_readonly && width > 110 ? 58 : 0;
+  AddText(output,p+22,0,width-22-badge,band,T(S::kTypeNote),14,600,"left",heading,frame.family,false);
+  if (badge > 0) AddText(output,frame.width-p-badge,0,badge,band,T(S::kPropNoteReadOnly),
+                         10,400,"right",heading,frame.family,false);
+  auto divider = muted;
+  divider.a *= 0.36f;
+  for (double x = p; x < frame.width-p; x += 5)
+    widget::AddCircle(output,x,band+4,0.9,divider);
+  const double top = band + 9;
+  if (widget.recent_notes && !store.notes().empty()) {
+    std::vector<const Note*> notes;
+    for (const auto& n : store.notes()) notes.push_back(&n);
+    const bool detail = frame.height >= 180;
+    const double row = detail ? 44 : 25;
+    const auto count = std::min(notes.size(), static_cast<size_t>((frame.height-top-6)/row));
+    std::partial_sort(notes.begin(),notes.begin()+count,notes.end(),
+        [](const Note* a, const Note* b) { return a->updated_at > b->updated_at; });
+    for (size_t i=0; i<count; ++i) {
+      const auto& n = *notes[i];
+      const auto label = n.title.empty() ? T(S::kTypeNote) : n.title;
+      const double y = top + i*row;
+      AddText(output,p,y,width,detail ? 21 : row,label,13,600,"left",ink,frame.family,false);
+      if (detail) AddText(output,p,y+20,width,20,n.body,12,400,"left",muted,frame.family,false);
+      widget::AddLine(output,p,y+row-1,frame.width-p,y+row-1,1,divider);
+      if (hits) hits->push_back({p,y,width,row,"note.open:"+n.id,label});
     }
     return;
   }
-  if (!widget.note_id.empty() && hits) {
-    hits->push_back({layout.chip_x, layout.chip_y, layout.chip_w, layout.chip_h,
-                     "note.edit", T(S::kBtnEdit)});
-    hits->push_back({frame.padding, layout.body_top, frame.width - 2 * frame.padding,
-                     frame.height - layout.body_top - frame.padding, "note.edit", title});
-  }
-  AddText(output, frame.padding, frame.padding,
-          std::max(10.0, layout.chip_x - frame.padding - 8), layout.header_height, title,
-          std::min(frame.base + 1, 18.0), 600, "left", PrimaryText(widget, *context.theme),
-          frame.family, false);
-  AddRoundRect(output, layout.chip_x, layout.chip_y, layout.chip_w, layout.chip_h, 6,
-               ToScene(context.theme->accent, 0.18));
-  AddText(output, layout.chip_x, layout.chip_y, layout.chip_w, layout.chip_h,
-          T(S::kBtnEdit), std::min(frame.base - 1, 12.0), 600, "center", Accent(*context.theme),
-          frame.family, false);
-  const double body_height = frame.height - layout.body_top - frame.padding;
-  if (!note) {
-    AddText(output, frame.padding, layout.body_top, frame.width - frame.padding * 2,
-            body_height, i18n::F(S::kErrNoteMissing, widget.note_id), frame.base, 400,
-            "left", MutedText(widget, *context.theme), frame.family);
-    return;
-  }
-  if (note->body.empty()) {
-    AddText(output, frame.padding, layout.body_top, frame.width - frame.padding * 2,
-            body_height, T(S::kPropNotePreviewEmpty), frame.base, 400, "left",
-            MutedText(widget, *context.theme), frame.family);
-  } else {
-    AddText(output, frame.padding, layout.body_top, frame.width - frame.padding * 2,
-            body_height, note->body, frame.base, 400, "left",
-            PrimaryText(widget, *context.theme), frame.family);
-  }
-  if (widget.content_readonly && body_height > 28) {
-    AddText(output, frame.padding, frame.height - frame.padding - 14,
-            frame.width - frame.padding * 2, 14, T(S::kPropNoteReadOnly), 10, 400, "right",
-            MutedText(widget, *context.theme), frame.family, false);
-  }
+  AddText(output,p,top,width,20,title,14,600,"left",ink,frame.family,false);
+  AddText(output,p,top+22,width,frame.height-top-22-p,
+          !note ? i18n::F(S::kErrNoteMissing,widget.note_id) :
+          note->body.empty() ? T(S::kPropNotePreviewEmpty) : note->body,
+          12,400,"left",muted,frame.family);
+  if (!output->commands.empty()) output->commands.back().top_aligned = true;
+  if (hits && !widget.note_id.empty()) hits->push_back({0,0,frame.width,frame.height,"note.edit",title});
 }
 
 // ---------------------------------------------------------------------------
@@ -366,8 +362,10 @@ void AddCardButton(scene::Scene* output, std::vector<widget::HitRegion>* hits,
                    double width, double height, S label, const char* action) {
   const std::string title = T(label);
   AddRoundRect(output, x, y, width, height, 6, ToScene(context.theme->accent, 0.16));
-  AddCardLine(output, frame, x + 1, y, width - 2, height, title, 11, 600, "center",
-              Accent(*context.theme));
+  const auto color = context.widget->type == config::WidgetType::kPomodoro ||
+                     context.widget->type == config::WidgetType::kTodo
+                         ? PrimaryText(*context.widget, *context.theme) : Accent(*context.theme);
+  AddCardLine(output, frame, x + 1, y, width - 2, height, title, 11, 600, "center", color);
   AddCardHit(hits, x, y, width, height, action, title);
 }
 
@@ -387,28 +385,50 @@ void BuildTodo(scene::Scene* output, const SceneContext& context, const Frame& f
   const double width = frame.width - 2 * inset;
   const double bottom = frame.height - inset;
   if (width < 28 || bottom - inset < 32) return;
-  const double header = width < 82 ? 18 : 22;
+  const bool split = widget.span_columns == 4 && widget.span_rows == 2 && width >= 180;
+  const bool large = widget.span_columns == 4 && widget.span_rows == 4;
   const bool expanded = width >= 106 && (widget.span_rows >= 4 || widget.span_columns >= 4);
   const bool show_add = expanded;
-  const double button = std::min(width, width < 82 ? 34.0 : 52.0);
-  const double add_space = show_add ? 22 : 0;
-  const std::string title = list && !list->name.empty() ? list->name : T(S::kTypeTodo);
-  if (width - button - add_space >= 24) {
-    AddCardLine(output, frame, inset, inset, width - button - add_space - 4, header, title,
-                std::min(frame.base, 15.0), 600, "left", primary);
+  const auto orange = widget::RGBA(context.widget_light_mode ? 0xAF5300FF : 0xFFA433FF);
+  const auto title = list && !list->name.empty() ? list->name : T(S::kTypeTodo);
+  const auto count = std::to_string(list ? store.OpenCountForList(list->id) : 0);
+  const double section = split ? width * .30 : 0;
+  const double header = large ? 50 : 22;
+  const double icon_x = split ? inset : inset + width - 46;
+  if (large || split) {
+    widget::AddCircle(output, icon_x + 11, inset + 11, 11, orange);
+    for (int i = 0; i < 3; ++i) {
+      widget::AddCircle(output, icon_x + 5, inset + 7 + 4 * i, 1, widget::RGBA(0xFFFFFFFF));
+      widget::AddLine(output, icon_x + 8, inset + 7 + 4 * i, icon_x + 17, inset + 7 + 4 * i, 1.5,
+                      widget::RGBA(0xFFFFFFFF));
+    }
+    const double y = split ? bottom - 47 : inset;
+    AddCardLine(output, frame, inset, y, split ? section : width - 55, 28, count, 25, 650, "left",
+                primary);
+    AddCardLine(output, frame, inset, y + 28, split ? section : width - 55, 18, title, 13, 600,
+                "left", orange);
+    if (large)
+      widget::AddLine(output, inset, inset + header, inset + width, inset + header, 1,
+                      widget::RGBA(0x87878750));
+  } else {
+    AddCardLine(output, frame, inset, inset, width - 23 - (show_add ? 20 : 0), header, title, 13,
+                600, "left", orange);
+    AddCardLine(output, frame, inset + width - 23 - (show_add ? 20 : 0), inset, 23, header, count,
+                16, 600, "right", primary);
   }
-  AddCardButton(output, hits, context, frame, inset + width - button - add_space, inset, button,
-                header, S::kTodoDetails, "todo.details");
-
-  const double rows_top = inset + header + 3;
+  AddCardHit(hits, inset, inset, split ? section : width - (show_add ? 20 : 0),
+             split ? bottom - inset : header, "todo.details", T(S::kTodoDetails));
+  const double rows_top = split ? inset : inset + header + 3;
   const bool spacious = expanded && bottom - rows_top >= 60;
   const bool show_footer = spacious && list &&
       store.TasksForList(list->id, true).size() >
           static_cast<size_t>(store.OpenCountForList(list->id));
   const double rows_bottom = bottom - (show_footer ? 20 : 0);
-  const double row_height = width < 82 ? 19 : 24;
+  const double row_height =
+      std::min(width < 82 ? 19.0 : 24.0, std::max(14.0, rows_bottom - rows_top));
+  const double list_x = inset + section, list_w = width - section;
   if (tasks.empty() && rows_bottom > rows_top) {
-    AddCardLine(output, frame, inset, rows_top, width, rows_bottom - rows_top,
+    AddCardLine(output, frame, list_x, rows_top, list_w, rows_bottom - rows_top,
                 T(list ? S::kTodoEmpty : S::kTodoNoLists), 12, 400, "left", muted);
   }
   const std::string today = calendar::FormatDate(calendar::LocalDateFromUnixMs(context.now_unix_ms));
@@ -418,26 +438,26 @@ void BuildTodo(scene::Scene* output, const SceneContext& context, const Frame& f
     if (y + row_height > rows_bottom + kEpsilon) break;
     const double box = 12;
     const double box_y = y + (row_height - box) / 2;
-    AddRoundRect(output, inset, box_y, box, box, 4,
-                 task->done ? Accent(*context.theme) : muted);
+    widget::AddCircle(output, list_x + box / 2, box_y + box / 2, box / 2,
+                      task->done ? Accent(*context.theme) : muted);
     if (task->done) {
-      widget::AddSvgIcon(output, inset + 1, box_y + 1, box - 2, box - 2, "check",
+      widget::AddSvgIcon(output, list_x + 1, box_y + 1, box - 2, box - 2, "check",
                          ToScene(context.theme->surface, 1.0));
     } else {
-      AddRoundRect(output, inset + 1, box_y + 1, box - 2, box - 2, 3,
-                   ToScene(context.theme->surface, 1.0));
+      widget::AddCircle(output, list_x + box / 2, box_y + box / 2, box / 2 - 1.5,
+                        ToScene(context.theme->surface, 1.0));
     }
-    const std::string due = spacious && width >= 155 ? DueLabel(*task, today) : std::string();
+    const std::string due = spacious && list_w >= 155 ? DueLabel(*task, today) : std::string();
     const double due_width = due.empty() ? 0 : 58;
     const double sort_width = spacious ? 18 : 0;
-    AddCardLine(output, frame, inset + box + 5, y,
-                width - box - 5 - due_width - sort_width, row_height, task->title,
-                std::min(frame.base, 14.0), 500, "left", task->done ? muted : primary);
-    if (hits && width > sort_width) {
-      hits->push_back({inset, y, width - sort_width, row_height,
-                       "todo.toggle:" + task->id, task->title, task->done});
+    AddCardLine(output, frame, list_x + box + 5, y, list_w - box - 5 - due_width - sort_width,
+                row_height, task->title, std::min(frame.base, 14.0), 500, "left",
+                task->done ? muted : primary);
+    if (hits && list_w > sort_width) {
+      hits->push_back({list_x, y, list_w - sort_width, row_height, "todo.toggle:" + task->id,
+                       task->title, task->done});
     }
-    const double right = inset + width - sort_width;
+    const double right = list_x + list_w - sort_width;
     if (!due.empty()) {
       AddCardLine(output, frame, right - due_width, y, due_width - 4, row_height, due,
                   10, 500, "right", DueColor(*task, today, *context.theme));
@@ -452,18 +472,18 @@ void BuildTodo(scene::Scene* output, const SceneContext& context, const Frame& f
   }
   const double summary_y = rows_top + row_height * static_cast<double>(visible);
   if (visible < tasks.size() && rows_bottom - summary_y >= 11) {
-    AddCardLine(output, frame, inset, summary_y, width, rows_bottom - summary_y,
-                i18n::F(S::kTodoMore, std::to_string(tasks.size() - visible)),
-                10, 400, "left", muted);
+    AddCardLine(output, frame, list_x, summary_y, list_w, rows_bottom - summary_y,
+                i18n::F(S::kTodoMore, std::to_string(tasks.size() - visible)), 10, 400, "left",
+                muted);
   }
   if (show_add) {
-    const double x = inset + width - 18;
+    const double x = split ? inset + section - 21 : inset + width - 18;
     AddCardLine(output, frame, x, inset, 18, header, "+", 14, 600, "center", primary);
     AddCardHit(hits, x, inset, 18, header, "todo.add", T(S::kTodoTaskTitle));
   }
   if (show_footer) {
     const S label = widget.hide_done ? S::kTodoShowDone : S::kTodoHideDone;
-    AddCardButton(output, hits, context, frame, inset, bottom - 18, width, 18, label,
+    AddCardButton(output, hits, context, frame, list_x, bottom - 18, list_w, 18, label,
                   "todo.toggle_hide");
   }
 }
@@ -529,11 +549,47 @@ void BuildCalendar(scene::Scene* output, const SceneContext& context, const Fram
   Date selected = context.calendar.selected.valid() ? context.calendar.selected : today;
   const int year = context.calendar.year > 0 ? context.calendar.year : today.year;
   const int month = context.calendar.month >= 1 ? context.calendar.month : today.month;
-  const CalendarLayout layout = MakeCalendarLayout(context, frame);
+  CalendarLayout layout = MakeCalendarLayout(context, frame);
   const calendar::MonthGrid grid =
       calendar::BuildMonthGrid(year, month, week_start, today, selected,
                                store.OpenCountsByDate());
 
+  // 横卡左侧绑定所选日期的真实待办，右侧保留月历和切月命中区。
+  const bool horizontal = frame.width >= 196 && frame.width > frame.height * 1.45;
+  const double p = std::round(std::min(frame.width, frame.height) * 0.08);
+  if (horizontal || !layout.show_details) {
+    layout.show_details = false;
+    layout.header = 18;
+    layout.week_header = 14;
+    layout.grid_left = horizontal ? std::round(frame.width * 0.51) : p;
+    layout.cell_w = (frame.width - p - layout.grid_left) / 7;
+    layout.grid_top = p + layout.header + layout.week_header;
+    const int weeks = grid.cells[35].in_month ? 6 : 5;
+    layout.cell_h = std::max(1.0, (frame.height - p - layout.grid_top) / weeks);
+    const double right = frame.width - p;
+    const auto title = i18n::CurrentLocale() == i18n::Locale::kZhCN ?
+        std::to_string(month) + "月" : i18n::MonthTitle(year, month);
+    AddCardLine(output, frame, layout.grid_left, p, right-layout.grid_left-32, 18, title,
+                13, 600, "left", Accent(*context.theme));
+    AddCardHit(hits, layout.grid_left, p, right-layout.grid_left-32, 18, "cal.today", T(S::kCalToday));
+    for (int i = 0; i < 2; ++i) {
+      const double x = right - 32 + i * 16;
+      AddCardLine(output, frame, x, p, 16, 18, i ? "›" : "‹", 14, 500, "center", MutedText(widget,*context.theme));
+      AddCardHit(hits, x, p, 16, 18, i ? "cal.next" : "cal.prev", i ? ">" : "<");
+    }
+    if (horizontal) {
+      const double width = layout.grid_left - 2*p;
+      const double header = std::min(46.0, std::floor(frame.height * 0.38));
+      AddCardLine(output, frame, p, p, width * 0.55, header, std::to_string(selected.day),
+                  header * 0.84, 400, "left", PrimaryText(widget,*context.theme));
+      AddCardLine(output, frame, p + width * 0.55, p, width * 0.45, header,
+                  i18n::WeekdayLong(calendar::DayOfWeekMonday(selected)), 13, 600, "left", Accent(*context.theme));
+      AddCardLine(output, frame, p, p+header, width, frame.height-2*p-header,
+                  layout.detail_tasks.empty() ? T(S::kCalNoTasks) : layout.detail_tasks.front()->title,
+                  14, 400, "left", MutedText(widget,*context.theme));
+      AddCardHit(hits,p,p,width,frame.height-2*p,"cal.select:"+calendar::FormatDate(selected),title);
+    }
+  } else {
   AddText(output, layout.prev_x, frame.padding, layout.nav_w, layout.header, "<", 14, 500,
           "center", MutedText(widget, *context.theme), frame.family, false);
   AddText(output, layout.next_x, frame.padding, layout.nav_w, layout.header, ">", 14, 500,
@@ -548,11 +604,12 @@ void BuildCalendar(scene::Scene* output, const SceneContext& context, const Fram
   AddCardHit(hits, layout.prev_x, frame.padding, layout.nav_w, layout.header, "cal.prev", "<");
   AddCardHit(hits, layout.next_x, frame.padding, layout.nav_w, layout.header, "cal.next", ">");
 
+  }
   // Weekday header.
   for (int i = 0; i < 7; ++i) {
     const int monday_index =
         week_start == calendar::WeekStart::kMonday ? i : (i + 6) % 7;
-    AddText(output, layout.grid_left + layout.cell_w * i, frame.padding + layout.header,
+    AddText(output, layout.grid_left + layout.cell_w * i, layout.grid_top - layout.week_header,
             layout.cell_w, layout.week_header, i18n::WeekdayShort(monday_index), 10, 500,
             "center", MutedText(widget, *context.theme), frame.family, false);
   }
@@ -564,22 +621,22 @@ void BuildCalendar(scene::Scene* output, const SceneContext& context, const Fram
     const int row = index / 7;
     const double x = layout.grid_left + layout.cell_w * column;
     const double y = layout.grid_top + layout.cell_h * row;
-    const scene::Color number_color =
-        cell.in_month ? PrimaryText(widget, *context.theme)
-                      : ToScene(context.theme->muted, 0.55);
-    if (cell.is_selected) {
-      AddRoundRect(output, x + 2, y + 1, layout.cell_w - 4, layout.cell_h - 2, 5,
-                   ToScene(context.theme->accent, 0.85));
-    } else if (cell.is_today) {
-      AddRoundRect(output, x + 2, y + 1, layout.cell_w - 4, layout.cell_h - 2, 5,
-                   ToScene(context.theme->accent, 0.16));
+    if (!cell.in_month) continue;
+    const auto weekend = calendar::DayOfWeekMonday(cell.date) >= 5;
+    const auto number_color = weekend ? MutedText(widget,*context.theme) : PrimaryText(widget,*context.theme);
+    if (cell.is_today) {
+      AddCircle(output, x + layout.cell_w / 2, y + layout.cell_h / 2,
+                std::min(layout.cell_h,layout.cell_w) * 0.5, Accent(*context.theme));
+    } else if (cell.is_selected) {
+      widget::AddLine(output, x + 2, y + layout.cell_h - 1, x + layout.cell_w - 2,
+                      y + layout.cell_h - 1, 1, Accent(*context.theme));
     }
     const double number_height = std::max(1.0, layout.cell_h - 1.0);
-    const double number_size = std::clamp(layout.cell_h * 0.8, 7.0, 14.0);
+    const double number_size = std::clamp(std::min(layout.cell_w * 0.70,layout.cell_h * 0.76), 7.0, 14.0);
     AddText(output, x, y + 1, layout.cell_w, number_height,
             std::to_string(cell.date.day), number_size,
             cell.is_selected || cell.is_today ? 700 : 400, "center",
-            cell.is_selected ? scene::Color{0.06f, 0.08f, 0.11f, 1.0f} : number_color,
+            cell.is_today ? scene::Color{1,1,1,1} : number_color,
             frame.family, false);
     if (cell.open_tasks > 0 && layout.cell_h >= 8) {
       AddRoundRect(output, x + layout.cell_w - 5, y + layout.cell_h - 4, 3, 3,
@@ -593,11 +650,10 @@ void BuildCalendar(scene::Scene* output, const SceneContext& context, const Fram
   // Selected-date summary and details.
   const std::string selected_date = calendar::FormatDate(selected);
   const int open_count = store.OpenCountForDate(selected_date);
-  const std::string summary =
-      i18n::F(S::kCalSelected, i18n::LongDate(selected.year, selected.month, selected.day)) +
-      " · " + i18n::F(S::kCalOpenCount, std::to_string(open_count));
-  AddText(output, frame.padding, layout.detail_top, layout.add_x - frame.padding - 6, 16,
-          summary, 10, 500, "left", MutedText(widget, *context.theme), frame.family, false);
+  const auto summary = i18n::ShortDate(selected.year, selected.month, selected.day) +
+      "  ·  " + i18n::F(S::kCalOpenCount, std::to_string(open_count));
+  AddCardLine(output, frame, frame.padding, layout.detail_top, frame.width-2*frame.padding, 16,
+              summary, 12, 600, "left", PrimaryText(widget, *context.theme));
   const double detail_row = 18;
   double y = layout.detail_top + 18;
   for (const Task* task : layout.detail_tasks) {
@@ -614,7 +670,7 @@ void BuildCalendar(scene::Scene* output, const SceneContext& context, const Fram
   }
   if (layout.detail_tasks.empty() && layout.detail_top + 36 <= layout.add_y) {
     AddText(output, frame.padding, layout.detail_top + 18,
-            layout.add_x - frame.padding - 6, 18,
+            frame.width - 2*frame.padding, 18,
             store.lists().empty() ? T(S::kCalNoLists) : T(S::kCalNoTasks), 10, 400, "left",
             MutedText(widget, *context.theme), frame.family, false);
   }
@@ -733,6 +789,16 @@ void BuildCountdown(scene::Scene* output, const SceneContext& context, const Fra
     const std::string value = widget.countdown_target_unix_ms > 0
         ? CompactDurationText(widget.countdown_target_unix_ms - context.now_unix_ms)
         : T(S::kCountdownIdle);
+    if (widget.span_columns == 2 && widget.span_rows == 2 && frame.height >= 94) {
+      const double p = frame.padding, w = frame.width - 2 * p;
+      AddCardLine(output, frame, p, p, w, 18, CountdownTitle(widget), 13, 600, "left",
+                  PrimaryText(widget, *context.theme));
+      AddCardLine(output, frame, p, p + 21, w, frame.height - 2 * p - 43, value, 25, 650, "center",
+                  Accent(*context.theme));
+      AddCardButton(output, hits, context, frame, p, frame.height - p - 20, w, 20,
+                    S::kCountdownReset, "countdown.reset");
+      return;
+    }
     AddCompactActionCard(output, context, frame, value, {}, S::kCountdownReset, hits, "countdown.reset");
     return;
   }
@@ -751,9 +817,14 @@ void BuildCountdown(scene::Scene* output, const SceneContext& context, const Fra
     return;
   }
   const int64_t remaining = widget.countdown_target_unix_ms - context.now_unix_ms;
-  const std::string big = remaining > 0 ? FormatDurationHms(remaining) : T(S::kCountdownEnded);
+  const bool days = remaining >= 86400000;
+  const auto big = days ? std::to_string(remaining / 86400000) +
+                              (i18n::CurrentLocale() == i18n::Locale::kEnUS ? " d" : " 天")
+                   : remaining > 0 ? FormatDurationHms(remaining)
+                                   : T(S::kCountdownEnded);
   AddText(output, frame.padding, layout.time_top, frame.width - frame.padding * 2,
-          layout.time_height, big, std::clamp(frame.base * 1.8, 22.0, 46.0), 600, "center",
+          layout.time_height, big,
+          std::min(layout.time_height * .85, frame.width * (days ? .19 : .12)), 600, "center",
           remaining > 0 ? PrimaryText(widget, *context.theme) : MutedText(widget, *context.theme),
           frame.family, false);
   const std::string target = FormatLocalDateTimeMs(widget.countdown_target_unix_ms, false);
@@ -772,29 +843,6 @@ void BuildCountdown(scene::Scene* output, const SceneContext& context, const Fra
 
 // ---------------------------------------------------------------------------
 // Pomodoro
-
-struct PomodoroLayout {
-  double header = 30;
-  double time_top = 0;
-  double time_height = 0;
-  double rounds_top = 0;
-  double button_top = 0;
-  double button_height = 28;
-  double button_gap = 6;
-  double button_width = 0;
-};
-
-PomodoroLayout MakePomodoroLayout(const Frame& frame) {
-  PomodoroLayout layout;
-  layout.header = std::clamp(frame.base + 12, 26.0, 36.0);
-  layout.button_height = std::clamp(frame.base + 8, 24.0, 30.0);
-  layout.button_top = frame.height - frame.padding - layout.button_height;
-  layout.rounds_top = layout.button_top - 22;
-  layout.time_top = frame.padding + layout.header + 2;
-  layout.time_height = std::max(24.0, layout.rounds_top - layout.time_top - 4);
-  layout.button_width = (frame.width - frame.padding * 2 - layout.button_gap * 2) / 3;
-  return layout;
-}
 
 const char* PomodoroPhaseName(const std::string& phase, i18n::S* id) {
   if (phase == "short") {
@@ -830,61 +878,48 @@ void BuildPomodoro(scene::Scene* output, const SceneContext& context, const Fram
   i18n::S phase_id = S::kPomodoroFocus;
   PomodoroPhaseName(widget.pomodoro_phase, &phase_id);
   const int64_t remaining = PomodoroRemainingMs(widget, context.now_unix_ms);
-  if (IsCompactActionCard(widget)) {
+  if (frame.width < 108 || frame.height < 104) {
     AddCompactActionCard(output, context, frame, CompactTimerText(remaining), T(phase_id),
                          widget.pomodoro_running ? S::kPomodoroPause : S::kPomodoroStart,
                          hits, "pomodoro.toggle");
     return;
   }
-  const PomodoroLayout layout = MakePomodoroLayout(frame);
-  AddText(output, frame.padding, frame.padding, frame.width - frame.padding * 2, layout.header,
-          T(phase_id), std::min(frame.base + 1, 18.0), 600, "left",
-          PrimaryText(widget, *context.theme), frame.family, false);
-  AddText(output, frame.padding, layout.time_top, frame.width - frame.padding * 2,
-          layout.time_height, FormatDurationHms(remaining),
-          std::clamp(frame.base * 1.9, 24.0, 48.0), 600, "center",
-          widget.pomodoro_running ? Accent(*context.theme)
-                                  : PrimaryText(widget, *context.theme),
-          frame.family, false);
-  const int round = widget.pomodoro_completed_rounds + 1;
-  AddText(output, frame.padding, layout.rounds_top, frame.width - frame.padding * 2, 20,
-          i18n::F(S::kPomodoroRounds, std::to_string(round)) + "  ·  " +
-              std::to_string(widget.pomodoro_completed_rounds % std::max(2, widget.pomodoro_rounds_before_long)) +
-              "/" + std::to_string(std::max(2, widget.pomodoro_rounds_before_long)),
-          std::min(frame.base - 2, 11.0), 500, "center", MutedText(widget, *context.theme),
-          frame.family, false);
+  const double inset = std::min(12.0, frame.height * 0.065);
+  const double button_y = frame.height - inset - 23;
+  const double button_width = (frame.width - inset * 2 - 8) / 3;
+  const bool wide = frame.width > frame.height * 1.5;
+  const double cx = wide ? frame.width * 0.25 : frame.width / 2;
+  const double cy = (inset + button_y - 4) / 2;
+  const double r = std::min(cx - inset, cy - inset) * 0.91;
+  auto track = MutedText(widget, *context.theme);
+  track.a *= 0.22f;
+  const auto duration = PomodoroPhaseDurationMs(widget, widget.pomodoro_phase);
+  widget::AddProgressRing(output, cx, cy, r, std::max(3.0, r*0.092),
+                          static_cast<double>(remaining) / std::max<int64_t>(1, duration),
+                          track, Accent(*context.theme));
+  const auto value = CompactTimerText(remaining);
+  const double size = std::min(42.0, r * (value.size() > 5 ? 0.30 : 0.46));
+  AddCardLine(output, frame, cx-r, cy-size*0.7, 2*r, size*1.4, value, size, 600, "center",
+              PrimaryText(widget, *context.theme));
+  const double label_x = wide ? frame.width/2 : cx-r*0.8;
+  const double label_width = wide ? frame.width/2-inset : 1.6*r;
+  AddCardLine(output, frame, label_x, cy-(wide ? 23 : r*0.78), label_width, wide ? 22 : r*0.46,
+              T(phase_id), wide ? 16 : std::min(14.0, r*0.29), 600, "center", PrimaryText(widget,*context.theme));
+  if (wide || r > 46)
+    AddCardLine(output, frame, label_x, cy+(wide ? 3 : r*0.35), label_width, 18,
+                i18n::F(S::kPomodoroRounds, std::to_string(widget.pomodoro_completed_rounds + 1)),
+                12, 400, "center", MutedText(widget,*context.theme));
   const S labels[] = {widget.pomodoro_running ? S::kPomodoroPause : S::kPomodoroStart,
                       S::kPomodoroSkip, S::kPomodoroReset};
   const char* actions[] = {"pomodoro.toggle", "pomodoro.skip", "pomodoro.reset"};
   for (int i = 0; i < 3; ++i) {
-    const double left = frame.padding + i * (layout.button_width + layout.button_gap);
-    AddCardButton(output, hits, context, frame, left, layout.button_top, layout.button_width,
-                  layout.button_height, labels[i], actions[i]);
+    AddCardButton(output, hits, context, frame, inset + i*(button_width+4), button_y,
+                  button_width, 23, labels[i], actions[i]);
   }
 }
 
 // ---------------------------------------------------------------------------
 // Quick launch
-
-struct LaunchLayout {
-  double header = 30;
-  int columns = 2;
-  double cell_height = 38;
-  double cell_gap = 6;
-  int visible = 0;
-};
-
-LaunchLayout MakeLaunchLayout(const Frame& frame, size_t count) {
-  LaunchLayout layout;
-  layout.header = std::clamp(frame.base + 12, 26.0, 36.0);
-  layout.columns = frame.width >= 280.0 ? 2 : 1;
-  layout.cell_height = std::clamp(frame.base * 2.4, 30.0, 44.0);
-  const double available = frame.height - frame.padding * 2 - layout.header - 4;
-  const double row_height = layout.cell_height + layout.cell_gap;
-  const int rows = static_cast<int>(std::max(0.0, available - layout.cell_gap) / row_height);
-  layout.visible = std::min(static_cast<int>(count), rows * layout.columns);
-  return layout;
-}
 
 std::string_view LaunchIcon(std::string_view icon) {
   if (icon == "web") return "globe";
@@ -892,68 +927,48 @@ std::string_view LaunchIcon(std::string_view icon) {
   return "launch";
 }
 
+// 快捷指令与图标宫格共用绘制、点击和无障碍区域。
 void BuildQuickLaunch(scene::Scene* output, const SceneContext& context, const Frame& frame,
                       std::vector<widget::HitRegion>* hits) {
-  const config::Widget& widget = *context.widget;
-  if (frame.width < 110 || frame.height < 96) {
-    const double width = frame.width - 2 * frame.padding;
-    if (widget.launches.empty()) {
-      AddCardLine(output, frame, frame.padding, frame.padding, width,
-                  frame.height - 2 * frame.padding, T(S::kLaunchEmpty),
-                  11, 500, "center", MutedText(widget, *context.theme));
-      return;
-    }
-    const auto& item = widget.launches.front();
-    const double icon = std::clamp(frame.height * 0.31, 12.0, 26.0);
-    widget::AddSvgIcon(output, (frame.width - icon) / 2, frame.padding, icon, icon,
-                       LaunchIcon(item.icon), Accent(*context.theme));
-    AddCardLine(output, frame, frame.padding, frame.padding + icon + 2, width, 18,
-                item.name, 11, 600, "center", PrimaryText(widget, *context.theme));
-    AddCardHit(hits, 0, 0, frame.width, frame.height, "launch:" + item.id, item.name);
+  const auto& card = *context.widget;
+  const double w = frame.width, h = frame.height;
+  const auto ink = PrimaryText(card, *context.theme);
+  if (card.launches.empty()) {
+    const double d = std::min(w, h) * .30;
+    widget::AddSvgIcon(output, (w - d) / 2, h * .43 - d / 2, d, d, "launch", ink);
+    AddCardLine(output, frame, 4, h * .64, w - 8, h * .26, T(S::kLaunchEmpty), 12, 550, "center",
+                ink);
+    AddCardHit(hits, 0, 0, w, h, "launch.configure", T(S::kLaunchEmpty));
     return;
   }
-  const LaunchLayout layout = MakeLaunchLayout(frame, widget.launches.size());
-  AddText(output, frame.padding, frame.padding, frame.width - frame.padding * 2, layout.header,
-          T(S::kTypeQuickLaunch), std::min(frame.base + 1, 17.0), 600, "left",
-          PrimaryText(widget, *context.theme), frame.family, false);
-  if (widget.launches.empty()) {
-    AddText(output, frame.padding, frame.padding + layout.header + 4,
-            frame.width - frame.padding * 2,
-            std::max(20.0, frame.height - frame.padding * 2 - layout.header - 4),
-            T(S::kLaunchEmpty), frame.base - 1, 400, "left",
-            MutedText(widget, *context.theme), frame.family);
-    return;
-  }
-  const double available = frame.width - frame.padding * 2;
-  const double cell_width =
-      (available - layout.cell_gap * (layout.columns - 1)) / layout.columns;
-  for (int index = 0; index < layout.visible; ++index) {
-    const int column = index % layout.columns;
-    const int row = index / layout.columns;
-    const double left = frame.padding + column * (cell_width + layout.cell_gap);
-    const double top =
-        frame.padding + layout.header + 4 + row * (layout.cell_height + layout.cell_gap);
-    const auto& item = widget.launches[static_cast<size_t>(index)];
-    AddCardHit(hits, left, top, cell_width, layout.cell_height,
-               "launch:" + item.id, item.name);
-    AddRoundRect(output, left, top, cell_width, layout.cell_height, 7,
-                 ToScene(context.theme->accent, 0.10));
-    const double icon_size = std::min(18.0, layout.cell_height - 12);
-    widget::AddSvgIcon(output, left + 8, top + (layout.cell_height - icon_size) / 2,
-                       icon_size, icon_size,
-                       LaunchIcon(widget.launches[static_cast<size_t>(index)].icon),
-                       Accent(*context.theme));
-    AddText(output, left + 8 + icon_size + 7, top,
-            std::max(10.0, cell_width - icon_size - 23), layout.cell_height,
-            widget.launches[static_cast<size_t>(index)].name, frame.base - 2, 500, "left",
-            PrimaryText(widget, *context.theme), frame.family, false);
-  }
-  if (static_cast<int>(widget.launches.size()) > layout.visible) {
-    AddText(output, frame.padding, frame.height - frame.padding - 14,
-            frame.width - frame.padding * 2, 14,
-            i18n::F(S::kTodoMore,
-                    std::to_string(widget.launches.size() - layout.visible)),
-            9, 400, "right", MutedText(widget, *context.theme), frame.family, false);
+  const bool icons = card.alternate_style || card.span_columns == 1;
+  const int cols = icons ? card.span_columns : std::max(1, card.span_columns / 2);
+  const int rows = card.span_rows;
+  const double gap = std::min(6.0, std::min(w, h) * .07);
+  const double cw = (w - gap) / cols - gap, ch = (h - gap) / rows - gap;
+  static const ui::WidgetCardTokens defaults;
+  const auto& tokens = context.card_tokens ? *context.card_tokens : defaults;
+  const auto& c = tokens.surfaces;
+  const ui::Color colors[] = {c.orange, c.blue, c.down, c.red, c.mint, c.rain, c.up, c.sky};
+  for (int i = 0; i < cols * rows; ++i) {
+    const double x = gap + (i % cols) * (cw + gap), y = gap + (i / cols) * (ch + gap);
+    const bool filled = static_cast<size_t>(i) < card.launches.size();
+    const auto tone = colors[i % 8];
+    if (!icons)
+      AddRoundRect(output, x, y, cw, ch, std::min(16.0, ch * .31),
+                   filled ? scene::Color{tone.r, tone.g, tone.b, 1} : widget::RGBA(0x00000024));
+    if (!filled) continue;
+    const auto& item = card.launches[static_cast<size_t>(i)];
+    const double size = std::min(cw, ch) * (icons ? .50 : .32);
+    const auto fg =
+        icons ? ink
+              : widget::RGBA((i % 8 == 0 || i % 8 == 2 || i % 8 == 4 || i % 8 == 7) ? 0x162235FF
+                                                                                    : 0xFFFFFFFF);
+    widget::AddSvgIcon(output, x + (icons ? (cw - size) / 2 : 9), y + ch * .12, size, size,
+                       LaunchIcon(item.icon), fg);
+    AddCardLine(output, frame, x + 4, y + ch * .60, cw - 8, ch * .36, item.name, icons ? 10 : 12,
+                600, icons ? "center" : "left", fg);
+    AddCardHit(hits, x, y, cw, ch, "launch:" + item.id, item.name);
   }
 }
 
@@ -1057,114 +1072,303 @@ std::string FormatDataValue(const data::Value& value, data::Key key) {
 // Weather
 
 // 功能：按实际卡片比例选择预报。方形突出当前天气，横卡展开小时，竖卡展开日期。
-void BuildWeather(scene::Scene* output, const SceneContext& context, const Frame& frame,
-                  std::vector<widget::HitRegion>* hits) {
-  using widget_layout::CompactShape;
-  const auto shape = widget_layout::CompactShapeFor(frame.width, frame.height);
-  const bool wide = shape == CompactShape::kWide;
-  const bool tall = shape == CompactShape::kTall;
-  const config::Widget& widget = *context.widget;
-  const auto* weather = context.weather;
-  const auto primary = PrimaryText(widget, *context.theme);
-  const auto secondary = MutedText(widget, *context.theme);
-  const double inset = std::clamp(frame.padding, 4.0,
-      std::max(4.0, std::min(frame.width, frame.height) * 0.10));
-  const double width = frame.width - inset * 2;
-  const double height = frame.height - inset * 2;
-  if (width < 26 || height < 36) return;
-  const double action_height = height < 66 ? 16 : 22;
-  const double action_y = inset + height - action_height;
-  const bool refresh = width >= 84;
-  const double action_width = refresh ? (width - 4) / 2 : width;
-  AddCardButton(output, hits, context, frame, inset, action_y, action_width,
-                action_height, S::kWeatherDetails, "weather.details");
-  if (refresh) {
-    AddCardButton(output, hits, context, frame, inset + action_width + 4, action_y,
-                  action_width, action_height, S::kWeatherRefresh, "weather.refresh");
-  }
-
-  const double header = height < 66 ? 11 : 16;
-  const double body_top = inset + header;
-  const double body_height = action_y - body_top - 3;
-  const bool ready = weather && (weather->status == data::WeatherStatus::kReady ||
-                                 weather->status == data::WeatherStatus::kStale);
-  const bool stale = ready && weather->status == data::WeatherStatus::kStale;
-  const bool hourly = ready && wide && width >= 90 && !weather->hourly.empty();
-  const double current_width = hourly ? std::clamp(width * 0.43, 48.0, 120.0) : width;
-  std::string title = widget.weather_location;
-  if (stale) {
-    const std::string updated = FormatLocalDateTimeMs(weather->fetched_at_unix_ms, false);
-    title = updated.size() >= 16 ? std::string(T(S::kWeatherCached)) + " " + updated.substr(11)
-                                 : T(S::kWeatherCached);
-  }
-  AddCardLine(output, frame, inset, inset, width, header, title, height < 66 ? 10 : 13,
-              550, wide || tall ? "left" : "center", secondary);
-  if (!ready) {
-    const S state = weather && weather->status == data::WeatherStatus::kError
-                        ? S::kWeatherUnavailable : S::kWeatherLoading;
-    AddCardLine(output, frame, inset, body_top, width, body_height, T(state), 12, 500,
-                "center", primary);
-    return;
-  }
-
-  const bool daily = tall && body_height >= 58 && !weather->daily.empty();
-  const bool condition = !daily && !hourly && body_height >= 45;
-  const bool range = condition && body_height >= 64;
-  const double detail_height = (condition ? 18.0 : 0.0) + (range ? 15.0 : 0.0);
-  const double value_height = daily ? std::min(30.0, body_height * 0.40)
-                                    : body_height - detail_height;
-  const char* suffix = weather->unit == "fahrenheit" ? "°F" : "°C";
-  AddCardLine(output, frame, inset, body_top, current_width, value_height,
-              Format("%.0f%s", weather->temperature, suffix),
-              std::clamp(value_height * 0.86, 10.0, 48.0), 650,
-              hourly ? "left" : "center", primary);
-  if (condition) {
-    const bool chinese = i18n::CurrentLocale() == i18n::Locale::kZhCN;
-    AddCardLine(output, frame, inset, body_top + value_height, width, 18,
-                data::WeatherProvider::CodeText(weather->code, chinese), 12, 500,
-                "center", secondary);
-  }
-  if (range) {
-    AddCardLine(output, frame, inset, body_top + value_height + 18, width, 15,
-                Format("%.0f° / %.0f°", weather->daily_minimum, weather->daily_maximum),
-                11, 500, "center", secondary);
-  }
-  if (hourly && body_height >= 16) {
-    const double available = width - current_width - 4;
-    const int count = std::min({4, static_cast<int>(available / 26),
-                               static_cast<int>(weather->hourly.size())});
-    if (count <= 0) return;
-    const double column = available / count;
-    const double row = std::min(24.0, body_height / 2);
-    const double top = body_top + (body_height - row * 2) / 2;
-    for (int i = 0; i < count; ++i) {
-      const auto& hour = weather->hourly[static_cast<size_t>(i)];
-      const double x = inset + current_width + 4 + i * column;
-      AddCardLine(output, frame, x, top, column, row, hour.time, 10, 400, "center", secondary);
-      AddCardLine(output, frame, x, top + row, column, row, Format("%.0f°", hour.temperature),
-                  14, 600, "center", primary);
+// 功能：按已配置的指标顺序排版。百分比使用定标条，瞬时速率不推算趋势。
+void BuildSystemRows(scene::Scene* out, const SceneContext& context, const Frame& frame,
+                     std::vector<widget::HitRegion>* hits) {
+  using Key = data::Key;
+  const auto& spec = *context.widget;
+  static const ui::WidgetCardTokens defaults;
+  const auto& card = context.card_tokens ? *context.card_tokens : defaults;
+  const auto& fonts = card.typography;
+  const auto ink = PrimaryText(spec, *context.theme), dim = MutedText(spec, *context.theme);
+  const auto accent = Accent(*context.theme);
+  auto track = dim;
+  track.a *= 0.26f;
+  const double p = card.inset, w = frame.width - 2 * p, h = frame.height - 2 * p;
+  if (w < 20 || h < 16) return;
+  const std::vector<std::string> standard{"cpu.usage", "memory.usage", "net.rx"};
+  const auto& keys = spec.rows.empty() ? standard : spec.rows;
+  const bool narrow = w < 150;
+  const double header = (!spec.text.empty() || spec.span_rows == 4) && h >= 124 ? 24 : 0;
+  const int total = static_cast<int>(keys.size());
+  const int limit = std::max(1, static_cast<int>((h - header) / (narrow ? 44 : 30)));
+  const int count = std::min({total, limit, spec.span_rows == 4 ? 6 : 3});
+  const double summary = total > count && h - header >= count * 24 + 16 ? 16 : 0;
+  const double row = (h - header - summary) / count;
+  if (header > 0)
+    AddCardLine(out, frame, p, p, w, header, spec.text.empty() ? T(S::kDataSystemTitle) : spec.text,
+                fonts.section.size, fonts.section.weight, "left", ink);
+  for (int i = 0; i < count; ++i) {
+    const auto& name = keys[static_cast<size_t>(i)];
+    Key key{};
+    const bool valid = data::ParseKey(name, &key);
+    const auto* sample = valid && context.data_snapshot ? context.data_snapshot->Get(key) : nullptr;
+    const bool percent = sample && sample->valid && sample->unit == "%";
+    const auto title = valid ? DataLabel(key) : name;
+    const auto value = valid ? FormatDataRow(context.data_snapshot, key,
+        spec.data_layout == "detailed" && w >= 300) : "--";
+    const double y = p + header + i * row, center = y + row / 2;
+    if (i) widget::AddLine(out, p, y, p + w, y, 1, track);
+    const bool zh = i18n::CurrentLocale() == i18n::Locale::kZhCN;
+    const auto description = [&]() -> std::string {
+      if (!valid) return {};
+      switch (key) {
+        case Key::kCpuUsage: return zh ? "处理器占用" : "Processor";
+        case Key::kMemoryUsage: return zh ? "内存占用" : "Memory";
+        case Key::kMemoryUsed: return T(S::kDataUsed);
+        case Key::kMemoryTotal: return T(S::kDataTotal);
+        case Key::kNetRx: return zh ? "下行速率" : "Inbound";
+        case Key::kNetTx: return zh ? "上行速率" : "Outbound";
+        case Key::kProcessCount: return zh ? "进程数" : "Count";
+        case Key::kProcessIoRead: return zh ? "读取速率" : "Read";
+        case Key::kProcessIoWrite: return zh ? "写入速率" : "Write";
+        case Key::kProcessWorkingSet: return zh ? "工作集" : "Working set";
+        case Key::kProcessPrivateBytes: return zh ? "专用内存" : "Private";
+        case Key::kBatteryCharging: return zh ? "充电状态" : "Charging";
+        default: return {};
+      }
+    }();
+    if (valid) AddCardHit(hits, p, y, w, row, "metric:" + name, title);
+    const bool sub = row >= 32 && !narrow && !description.empty();
+    const double line = sub ? std::min(22.0, std::floor((row - 4) / 2)) : row;
+    const double label_width = narrow ? w : std::floor(w * 0.34);
+    AddCardLine(out, frame, p, narrow ? y : sub ? center - line : y, label_width,
+                narrow ? row * 0.4 : line, title, fonts.body.size, fonts.section.weight,
+                "left", narrow ? dim : ink);
+    if (sub)
+      AddCardLine(out, frame, p, center, label_width, line, description, fonts.caption.size,
+                  fonts.caption.weight, "left", dim);
+    const double right = narrow ? w : std::floor(w * 0.4);
+    const bool chart = sample && sample->valid && !narrow && row >= 32 && !context.high_contrast &&
+        context.data_snapshot->history.count(key) && context.data_snapshot->history.at(key).size() >= 2;
+    AddCardLine(out, frame, p + w - right, narrow ? y + row * 0.4 : y, right,
+                narrow || chart ? row * 0.5 : row, value, row >= 54 ? fonts.title.size : chart ? fonts.body.size : fonts.section.size,
+                fonts.section.weight, "right", sample && sample->valid ? ink : dim);
+    const double x = narrow ? p : p + label_width + 4;
+    const double length = narrow ? w : w - label_width - right - 8;
+    if (chart) {
+      // 以首个可见样本为基线；等值序列保持水平，零变化不加方向符号。
+      const auto& points = context.data_snapshot->history.at(key);
+      const auto [lo, hi] = std::minmax_element(points.begin(), points.end());
+      const double delta = points.back() - points.front();
+      const auto& tone = delta > 0 ? card.surfaces.up : card.surfaces.down;
+      const auto stroke = delta == 0 ? dim : scene::Color{tone.r,tone.g,tone.b,tone.a};
+      const double amplitude = std::min(24.0, row * 0.52);
+      auto ordinate = [&](double v) {
+        return *hi == *lo ? center : center + amplitude * (0.5 - (v - *lo) / (*hi - *lo));
+      };
+      const double baseline = ordinate(points.front());
+      for (double dx=0; dx+3 < length; dx+=6)
+        widget::AddLine(out,x+dx,baseline,x+dx+3,baseline,1,track);
+      const double step = length / static_cast<double>(points.size()-1);
+      const double strip = std::max(1.0, std::ceil(length / 64.0));
+      for (size_t n=1; n<points.size(); ++n) {
+        const double end = x + step * static_cast<double>(n);
+        const double a = ordinate(points[n-1]), b = ordinate(points[n]);
+        // 短竖线淡出，随后绘制连续轮廓。
+        auto wash = stroke;
+        wash.a = 0.25f;
+        const double bottom = center + amplitude * 0.7;
+        for (double dx=0; dx<step; dx+=strip) {
+          const double top = a + (b-a)*dx/step;
+          AddRoundRect(out,end-step+dx,top,std::min(strip,step-dx),bottom-top,0,wash);
+          out->commands.back().gradient = true;
+          out->commands.back().gradient_end = {stroke.r,stroke.g,stroke.b,0};
+        }
+        widget::AddLine(out,end-step,a,end,b,1.5,stroke);
+      }
+      const auto change = std::string(delta > 0 ? "+" : delta < 0 ? "−" : "") +
+          (percent ? Format(zh ? "%.1f 个百分点" : "%.1f pp",std::abs(delta)) :
+           sample->unit == "B/s" ? HumanRate(std::abs(delta)) :
+           sample->unit == "bytes" ? HumanBytes(std::abs(delta)) : Format("%.1f",std::abs(delta)));
+      AddCardLine(out, frame, p+w-right, center, right, row/2, change,
+                  fonts.caption.size, fonts.caption.weight, "right", stroke);
+    } else if (percent) {
+      const double top = narrow ? y + row - 5 : center - 2;
+      AddRoundRect(out, x, top, length, 4, 2, track);
+      const double fill = std::round(length * std::clamp(sample->value / 100.0, 0.0, 1.0));
+      if (fill > 0) AddRoundRect(out, x, top, fill, 4, 2, accent);
+    } else if (!narrow && valid && (key == Key::kNetRx || key == Key::kNetTx)) {
+      AddCardLine(out, frame, x, y, length, row, key == Key::kNetRx ? "↓" : "↑",
+                  fonts.section.size, fonts.section.weight, "center", accent);
     }
   }
-  if (daily) {
-    const double top = body_top + value_height + 2;
-    const bool stacked = width < 82;
-    const double row = stacked ? 21 : 20;
-    const int count = std::min({4, static_cast<int>((action_y - top - 2) / row),
-                               static_cast<int>(weather->daily.size())});
-    const double date_width = stacked ? width : width * 0.40;
-    for (int i = 0; i < count; ++i) {
-      const auto& day = weather->daily[static_cast<size_t>(i)];
-      const double y = top + i * row;
-      AddCardLine(output, frame, inset, y, date_width, stacked ? 10 : row, day.date, 10, 500,
-                  stacked ? "center" : "left", secondary);
-      AddCardLine(output, frame, stacked ? inset : inset + date_width, stacked ? y + 10 : y,
-                  stacked ? width : width - date_width, stacked ? 11 : row,
-                  Format("%.0f/%.0f°", day.minimum, day.maximum), stacked ? 10 : 13,
-                  550, stacked ? "center" : "right", primary);
+  if (summary)
+    AddCardLine(out, frame, p, p + h - summary, w, summary,
+                i18n::F(S::kTodoMore, std::to_string(total - count)), fonts.caption.size,
+                fonts.caption.weight, "right", dim);
+}
+
+// 功能：按天气代码构建矢量图标，不加载外部位图或字体图标。
+void ForecastIcon(scene::Scene* out, double x, double y, double size, int code,
+                  scene::Color ink, scene::Color accent) {
+  const double u = size / 20;
+  if (code == 0 || code == 1) {
+    widget::AddCircle(out, x, y, 5 * u, accent);
+    for (int i = 0; i < 8; ++i) {
+      const double a = i * 0.7853981634;
+      widget::AddLine(out, x + 7 * u * std::cos(a), y + 7 * u * std::sin(a),
+                      x + 9 * u * std::cos(a), y + 9 * u * std::sin(a), 1, ink);
+    }
+    return;
+  }
+  widget::AddCircle(out, x - 5 * u, y, 4 * u, ink);
+  widget::AddCircle(out, x, y - 3 * u, 6 * u, ink);
+  widget::AddCircle(out, x + 5 * u, y, 4 * u, ink);
+  widget::AddRect(out, x - 5 * u, y, 10 * u, 4 * u, ink);
+  if (code == 45 || code == 48) {
+    widget::AddLine(out, x - 7 * u, y + 7 * u, x + 7 * u, y + 7 * u, 1, ink);
+  } else if (code >= 51) {
+    for (int i = -1; i <= 1; ++i) {
+      const double dx = x + i * 5 * u;
+      if ((code >= 71 && code <= 77) || code == 85 || code == 86)
+        widget::AddCircle(out, dx, y + 7 * u, u, ink);
+      else
+        widget::AddLine(out, dx, y + 6 * u, dx - 2 * u, y + 9 * u, 1, accent);
     }
   }
 }
 
+// 功能：按真实可用高度分配实况、逐时与共用温标的多日预报。
+void BuildWeather(scene::Scene* output, const SceneContext& context, const Frame& frame,
+                  std::vector<widget::HitRegion>* hits) {
+  static const ui::WidgetCardTokens fallback;
+  const auto& card = context.card_tokens ? *context.card_tokens : fallback;
+  const auto& fonts = card.typography;
+  const auto& spec = *context.widget;
+  const auto* weather = context.weather;
+  const auto ink = PrimaryText(spec, *context.theme), dim = MutedText(spec, *context.theme);
+  const auto accent = Accent(*context.theme);
+  auto rule = dim;
+  rule.a *= 0.32f;
+  const double p = std::min(frame.width, frame.height) >= 112 ? card.inset : card.compact_inset;
+  const double w = frame.width - 2 * p, h = frame.height - 2 * p;
+  if (w < 12 || h < 12) return;
+  auto label = [&](double x, double y, double width, double height, const std::string& value,
+                   ui::TypeStyle font, scene::Color color, const char* align = "left") {
+    if (width < 4 || height < 8) return;
+    AddCardLine(output, frame, x, y, width, height, value, std::min<double>(font.size, height * 0.8),
+                font.weight, align, color);
+  };
+  const bool ready = weather && (weather->status == data::WeatherStatus::kReady ||
+                                  weather->status == data::WeatherStatus::kStale);
+  const bool stale = ready && weather->status == data::WeatherStatus::kStale;
+  // 整卡进入详情，手动更新放在右键菜单。
+  AddCardHit(hits, 0, 0, frame.width, frame.height, "weather.details", T(S::kWeatherDetails));
+  const double body = h;
+  if (!ready) {
+    const bool failed = weather && weather->status == data::WeatherStatus::kError;
+    label(p, p, w, body, T(failed ? S::kWeatherUnavailable : S::kWeatherLoading),
+          fonts.body, dim, "center");
+    return;
+  }
+  const auto& wx = *weather;
+  const bool big = spec.span_columns >= 4 && spec.span_rows >= 4 && w >= 180 && body >= 172;
+  const bool wide = w > body * 1.45;
+  const bool tall = body > w * 1.45;
+  const bool hourly = (wide || big) && !wx.hourly.empty() && w >= 90 && body >= 40;
+  const bool daily = (tall || big) && !wx.daily.empty() && body >= 80;
+  const bool side = hourly && body < 72;
+  const double head = side ? body : big ? std::round(body * 0.27) :
+                      hourly ? std::floor(body / 2) : daily ? std::min(76.0, body * 0.45) : body;
+  const double left = side ? std::floor(w * 0.42) : w;
+  const double cap = head >= 36 || stale ? 16 : 0;
+  const bool pair = left >= 134 && head >= 40;
+  const bool detail = !pair && head >= 64;
+  std::string name = wx.location.empty() ? spec.weather_location : wx.location;
+  if (stale) {
+    const auto updated = FormatLocalDateTimeMs(wx.fetched_at_unix_ms, false);
+    name = std::string(T(S::kWeatherCached)) + " " + (updated.size() >= 16 ? updated.substr(11) : "--");
+    if (left >= 160 && !wx.error.empty()) name += " · " + wx.error;
+  }
+  const auto temp = Format("%.0f%s", wx.temperature, wx.unit == "fahrenheit" ? "°F" : "°C");
+  const auto& sun = card.surfaces.sun;
+  auto icon = [&](double x, double y, double size, int code) {
+    ForecastIcon(output, x, y, size, code, ink,
+        code <= 1 ? scene::Color{sun.r,sun.g,sun.b,sun.a} : accent);
+  };
+  const auto range = Format("%.0f° / %.0f°", wx.daily_maximum, wx.daily_minimum);
+  const auto condition = data::WeatherProvider::CodeText(wx.code,
+      i18n::CurrentLocale() == i18n::Locale::kZhCN);
+  const bool square = !hourly && !daily && left >= 88 && head >= 94;
+  const auto place = fonts.section;
+  label(p, p, pair && !stale ? left - 72 : left, cap, name, place, stale ? accent : ink);
+  const double main_h = head - cap - (square ? 42 : detail ? 18 : 0);
+  label(p, p + cap, pair ? left / 2 : detail && !square ? left - 26 : left, main_h, temp,
+        {card.temperature_size, 300}, ink, left < 70 ? "center" : "left");
+  const bool zh = i18n::CurrentLocale() == i18n::Locale::kZhCN;
+  const auto limits = Format(zh ? "高%.0f°  低%.0f°" : "H %.0f°  L %.0f°", wx.daily_maximum, wx.daily_minimum);
+  if (square) {
+    icon(p + 10, p + head - 32, 20, wx.code);
+    label(p + 26, p + head - 42, w - 26, 20, condition, fonts.body, ink);
+    label(p, p + head - 20, w, 20, limits, fonts.body, ink);
+  } else if (pair) {
+    const double y = p + (stale ? cap : 0);
+    const double high = head - (y - p);
+    const bool room = high >= 58;
+    icon(p + left - 10, y + 10, 20, wx.code);
+    label(p + left / 2, y + (room ? 20 : 0), left / 2 - (room ? 0 : 24), 18, condition,
+          fonts.caption, ink, "right");
+    label(p + left / 2, y + (room ? 38 : 18), left / 2, high - (room ? 38 : 18),
+          limits, fonts.body, ink, "right");
+  } else if (detail) {
+    icon(p + left - 12, p + cap + main_h / 2, 22, wx.code);
+    if (left >= 96) label(p, p + head - 18, 38, 18, condition, fonts.caption, ink);
+    label(p, p + head - 18, left, 18, range, fonts.caption, dim, "right");
+  }
+  const double end = big && daily ? std::round(body * 0.51) : body;
+  if (hourly) {
+    const double x = p + (side ? left : 0), y = p + (side ? 0 : head);
+    const double width = w - (side ? left : 0), height = end - (side ? 0 : head);
+    if (!side) widget::AddLine(output, p, y, p + w, y, 1, rule);
+    const int count = std::min({6, static_cast<int>(wx.hourly.size()),
+                                std::max(1, static_cast<int>(width / 30))});
+    for (int i = 0; i < count; ++i) {
+      const auto& hour = wx.hourly[static_cast<size_t>(i)];
+      const double cell = width / count, start = x + cell * i;
+      label(start, y + 1, cell, 15, hour.time, fonts.caption, dim, "center");
+      if (height >= 38) icon(start + cell / 2, y + height / 2,
+                                    std::min(18.0, height - 30), hour.code);
+      label(start, y + height - 15, cell, 15, Format("%.0f°", hour.temperature),
+            fonts.caption, ink, "center");
+    }
+  }
+  if (!daily) return;
+  const double top = hourly ? end : head;
+  const int count = std::min({5, static_cast<int>(wx.daily.size()),
+                              static_cast<int>((body - top) / (w < 80 ? 32 : 18))});
+  if (!count) return;
+  double low = wx.daily.front().minimum, high = wx.daily.front().maximum;
+  for (int i = 0; i < count; ++i) {
+    const auto& d = wx.daily[static_cast<size_t>(i)];
+    low = std::min(low, d.minimum);
+    high = std::max(high, d.maximum);
+  }
+  widget::AddLine(output, p, p + top, p + w, p + top, 1, rule);
+  const double row = (body - top) / count;
+  for (int i = 0; i < count; ++i) {
+    const auto& d = wx.daily[static_cast<size_t>(i)];
+    const double y = p + top + i * row, mid = y + row / 2;
+    const auto date = d.weekday >= 0 ? std::string(zh ? "周" : "") + i18n::WeekdayShort(d.weekday) : d.date;
+    label(p, y, std::min(40.0, w), w < 80 ? row / 2 : row, date, fonts.caption, ink);
+    if (w < 154) {
+      label(p, w < 80 ? mid : y, w, w < 80 ? row / 2 : row,
+            Format("%.0f/%.0f°", d.minimum, d.maximum), fonts.caption, dim, "right");
+      continue;
+    }
+    icon(p + 52, mid, 16, d.code);
+    label(p + 62, y, 32, row, Format("%.0f°", d.minimum), fonts.caption, dim, "right");
+    label(p + w - 32, y, 32, row, Format("%.0f°", d.maximum), fonts.caption, ink, "right");
+    const double start = p + 100, track = w - 138;
+    const double scale = high > low ? (track - 4) / (high - low) : 0;
+    AddRoundRect(output, start, mid - 2, track, 4, 2, rule);
+    AddRoundRect(output, start + (high > low ? (d.minimum - low) * scale : (track - 4) / 2),
+                 mid - 2, 4 + (d.maximum - d.minimum) * scale, 4, 2, accent);
+    const auto& mint = card.surfaces.mint;
+    output->commands.back().gradient = true;
+    output->commands.back().gradient_end = {mint.r,mint.g,mint.b,mint.a};
+  }
+}
 // ---------------------------------------------------------------------------
 // Compact legacy widget cards
 //
@@ -1335,6 +1539,7 @@ void BuildClock(scene::Scene* output, const SceneContext& context, const Frame& 
         (widget.clock_hide_numbers ? "true}" : "false}");
     widget::UiContext clock;
     clock.widget = &analog;
+    clock.card_tokens = context.card_tokens;
     clock.theme = context.theme;
     clock.width = frame.width;
     clock.height = frame.height;
@@ -1347,7 +1552,7 @@ void BuildClock(scene::Scene* output, const SceneContext& context, const Frame& 
     return;
   }
 
-  const bool ticks = widget.clock_face == "ticks" && widget.span_columns >= 2 &&
+  const bool ticks = (widget.clock_face == "ticks" || widget.clock_face == "auto") && widget.span_columns >= 2 &&
                      widget.span_rows >= 2;
   const double padding = ticks ? std::max(14.0, frame.padding) : frame.padding;
   const double width = std::max(1.0, frame.width - 2 * padding);
@@ -1361,16 +1566,15 @@ void BuildClock(scene::Scene* output, const SceneContext& context, const Frame& 
   const auto time_color = PrimaryText(widget, *context.theme);
   const auto secondary = MutedText(widget, *context.theme);
   if (ticks) {
-    const auto ink = ToScene(context.theme->accent, 0.62);
-    const double run = std::max(2.0, std::min(frame.width, frame.height) * 0.035);
-    for (int i = 1; i <= 7; ++i) {
-      const double x = padding + width * i / 8.0;
-      const double y = padding + height * i / 8.0;
-      const double length = i == 4 ? run * 1.55 : run;
-      widget::AddLine(output, x, 6, x, 6 + length, 1.2, ink);
-      widget::AddLine(output, x, frame.height - 6, x, frame.height - 6 - length, 1.2, ink);
-      widget::AddLine(output, 6, y, 6 + length, y, 1.2, ink);
-      widget::AddLine(output, frame.width - 6, y, frame.width - 6 - length, y, 1.2, ink);
+    for (int i = 0; i < 60; ++i) {
+      const double a = i * 6.283185307179586 / 60;
+      const double dx = std::sin(a), dy = -std::cos(a);
+      const double scale = std::pow(std::pow(dx, 6) + std::pow(dy, 6), -1.0 / 6);
+      const double x = frame.width/2 + dx * (frame.width/2 - 8) * scale;
+      const double y = frame.height/2 + dy * (frame.height/2 - 8) * scale;
+      const double run = i % 5 == 0 ? 6 : 4;
+      widget::AddLine(output, x, y, x-dx*run, y-dy*run, i % 5 == 0 ? 2 : 1.4,
+                      i <= local.tm_min ? time_color : secondary);
     }
   }
   if (widget.span_columns == 1) {
@@ -1412,13 +1616,21 @@ void BuildClock(scene::Scene* output, const SceneContext& context, const Frame& 
                    detail, 12, 500, secondary, "center", 8);
     return;
   }
-  const double size = std::min(frame.base, main_height * 0.72);
+  const double size = (ticks || widget.font_size <= 0) ? main_height*0.72 : std::min(frame.base, main_height * 0.72);
   std::string value = full && valid ? ClockTimeText(widget, local) : short_time;
   const double min_time_size = std::min(17.0, size);
   if (widget_layout::EstimateTextWidthDip(value, min_time_size) > width) value = short_time;
-  const std::string clock_align = AlignNameForClock(widget.align);
+  const std::string clock_align = ticks || widget.clock_face == "auto" || widget.clock_face == "ticks" ? "center" : AlignNameForClock(widget.align);
+  if (ticks && widget.clock_show_seconds && valid && widget.clock_24h &&
+      (widget.clock_format.empty() || widget.clock_format == "%H:%M:%S")) {
+    AddCompactLine(output, frame, padding, padding + main_height*0.08, width, main_height*0.66,
+                   short_time, size, 700, time_color, "center", 6);
+    AddCompactLine(output, frame, padding, padding + main_height*0.72, width, main_height*0.2,
+                   Format(":%02d", local.tm_sec), 18, 600, secondary, "center", 6);
+    value.clear();
+  }
   AddCompactLine(output, frame, padding, padding, width, main_height,
-                 value, size, widget.font_weight, time_color, clock_align.c_str(), 6);
+                 value, size, ticks ? 700 : widget.font_weight, time_color, clock_align.c_str(), 6);
   AddCompactLine(output, frame, padding, padding + main_height, width, label_height,
                  detail, 12, 500, secondary, clock_align.c_str(), 8);
 }
@@ -1486,7 +1698,7 @@ void BuildCompactCard(scene::Scene* output, const SceneContext& context, const F
       return;
     }
   }
-  const bool data_rows = widget.data_layout == "detailed" && content.use_rows &&
+  const bool data_rows = content.use_rows &&
                          shape == widget_layout::CompactShape::kSquare &&
                          content_h >= 45.0 && !content.row_value[1].empty();
   if (data_rows) {
@@ -1497,6 +1709,8 @@ void BuildCompactCard(scene::Scene* output, const SceneContext& context, const F
     const double rows_h = content_h - header_h;
     const double row_h = rows_h / 2.0;
     const double label_w = content_w * 0.44;
+    AddRoundRect(output, inset, inset + header_h + row_h, content_w, 1, 0,
+                 ToScene(context.theme->muted, 0.28));
     for (int index = 0; index < 2; ++index) {
       const double top = inset + header_h + row_h * static_cast<double>(index);
       AddCompactLine(output, frame, inset, top, label_w, row_h,
@@ -1607,6 +1821,80 @@ scene::Scene BuildWidgetScene(const SceneContext& context,
       backdrop_theme.surface.a = context.widget_light_mode ? 0.56f : 0.50f;
     }
   }
+  // 组件专属纸面、环境色和深色监控面板。壁纸仍由宿主在背后独立采样。
+  static const ui::WidgetCardTokens defaults;
+  const auto& card = context.card_tokens ? *context.card_tokens : defaults;
+  const auto& palette = card.surfaces;
+  const auto material = config::ResolveMaterial(widget, context.settings ? context.settings->glass.mode : "auto");
+  const bool solid = material == "solid" || context.high_contrast;
+  if (solid) local.wallpaper_backdrop = false;
+  const bool paper =
+      widget.type == config::WidgetType::kClock ||
+      widget.type == config::WidgetType::kAnalogClock || widget.type == config::WidgetType::kNote ||
+      widget.type == config::WidgetType::kTodo || widget.type == config::WidgetType::kTimetable ||
+      widget.type == config::WidgetType::kDate || widget.type == config::WidgetType::kSchedule ||
+      widget.type == config::WidgetType::kCalendar;
+  const bool forecast = widget.type == config::WidgetType::kWeather;
+  const bool monitor = widget.type == config::WidgetType::kData;
+  const bool styled = !context.high_contrast && (paper || forecast || monitor);
+  ui::Color end_color{};
+  if (styled) {
+    auto color = [](ui::Color c) { return config::Color{c.r, c.g, c.b, c.a}; };
+    const bool light = paper && context.widget_light_mode;
+    backdrop_theme.text = color(light ? palette.ink : palette.white);
+    backdrop_theme.muted = color(forecast ? palette.mist : light ? palette.gray : card.dark.secondary);
+    backdrop_theme.accent = color(paper ? palette.red : palette.ice);
+    backdrop_theme.corner_radius = card.radius;
+    backdrop_theme.surface = color(light ? palette.paper : palette.charcoal);
+    if (forecast) {
+      const int code = context.weather ? context.weather->code : 3;
+      const bool dark_sky = context.weather && context.weather->daylight == 0;
+      backdrop_theme.surface = color(dark_sky ? palette.night : code >= 3 ? palette.rain : palette.blue);
+      end_color = dark_sky ? palette.storm : code >= 3 ? palette.storm : palette.sky;
+    } else if (monitor) {
+      backdrop_theme.surface = color(palette.graph);
+      end_color = palette.charcoal;
+    }
+  }
+  if (!context.high_contrast && (widget.type != config::WidgetType::kGlass || solid)) {
+    // 天气保留 0.8.1 天空色的原始透明度。
+    if (!forecast) {
+      if (solid || !local.wallpaper_backdrop)
+        backdrop_theme.surface.a = 1;
+      else if (material == "tinted")
+        backdrop_theme.surface.a = card.glass_tinted;
+      else
+        backdrop_theme.surface.a = material == "plain"         ? card.glass_plain
+                                   : context.widget_light_mode ? card.glass_light
+                                                               : card.glass_dark;
+    }
+    if (widget.type == config::WidgetType::kPomodoro) {
+      const auto phase = widget.pomodoro_phase == "short" ? palette.down :
+                         widget.pomodoro_phase == "long" ? palette.blue : palette.red;
+      backdrop_theme.accent = {phase.r, phase.g, phase.b, phase.a};
+    }
+    if (material == "tinted" || (solid && widget.type == config::WidgetType::kPomodoro)) {
+      const auto& phase = backdrop_theme.accent;
+      auto& bg = backdrop_theme.surface;
+      bg.r += (phase.r - bg.r) * card.phase_tint;
+      bg.g += (phase.g - bg.g) * card.phase_tint;
+      bg.b += (phase.b - bg.b) * card.phase_tint;
+    }
+  }
+  auto tint = [&](scene::Scene& scene) {
+    if (scene.commands.empty() || context.high_contrast) return;
+    if (widget.type == config::WidgetType::kCountdown && widget.background_color.empty()) {
+      auto& panel = scene.commands.back();
+      panel.gradient = true;
+      panel.gradient_end = widget::Mix(panel.color, Accent(backdrop_theme), .24);
+      panel.gradient_end.a = panel.color.a;
+      return;
+    }
+    if (!styled || paper) return;
+    auto& panel = scene.commands.back();
+    panel.gradient = true;
+    panel.gradient_end = {end_color.r, end_color.g, end_color.b, panel.color.a};
+  };
   if (widget.type == config::WidgetType::kDate) {
     backdrop_theme.text = ParseHexOr(widget.text_color, ThemeColor(backdrop_theme, widget.color, "text"));
     if (!widget.text_color.empty()) {
@@ -1631,7 +1919,19 @@ scene::Scene BuildWidgetScene(const SceneContext& context,
       AddRoundRect(&output, 0, 0, frame.width, frame.height, frame.radius,
                    PanelColor(widget, theme));
     }
+    if (widget.panel) tint(output);
     BuildCompactCard(&output, local, frame, MakeCompactCardContent(local));
+    if (widget.type == config::WidgetType::kData) {
+      const bool single = (widget.span_columns == 1 && widget.span_rows == 1) || widget.rows.size() == 1;
+      const bool horizontal = widget.span_rows == 1 && !single;
+      const double dx = horizontal ? frame.width/2 : frame.width;
+      const double dy = horizontal || single ? frame.height : frame.height/2;
+      for (size_t i=0; i<(single ? 1u : 2u); ++i) {
+        const std::string name = widget.rows.empty() ? (i ? "memory.usage" : "cpu.usage") : widget.rows[i];
+        AddCardHit(hits, horizontal && i ? dx : 0, !horizontal && i ? dy : 0,
+                   dx, dy, "metric:"+name, name);
+      }
+    }
     return output;
   }
   if (widget::Handles(widget.type)) {
@@ -1659,6 +1959,7 @@ scene::Scene BuildWidgetScene(const SceneContext& context,
     ui.desktop_icons_visible = context.desktop_icons_visible;
     ui.folder_snapshot = context.folder_snapshot;
     ui.media_snapshot = context.media_snapshot;
+    ui.recent_tracks = context.recent_tracks;
     ui.clipboard_snapshot = context.clipboard_snapshot;
     ui.glass_material_ok = context.glass_material_ok;
     ui.glass_material_error = context.glass_material_error;
@@ -1673,6 +1974,7 @@ scene::Scene BuildWidgetScene(const SceneContext& context,
   if (panel) {
     AddRoundRect(&output, 0, 0, frame.width, frame.height, frame.radius,
                  PanelColor(widget, theme));
+    tint(output);
   }
 
   switch (widget.type) {
@@ -1693,10 +1995,9 @@ scene::Scene BuildWidgetScene(const SceneContext& context,
       if (!widget.image.empty()) {
         scene::Command command;
         command.op = scene::Op::kImage;
-        command.x = frame.padding;
-        command.y = frame.padding;
-        command.width = frame.width - frame.padding * 2;
-        command.height = frame.height - frame.padding * 2;
+        command.width = frame.width;
+        command.height = frame.height;
+        command.radius = frame.radius;
         command.image = widget.image;
         command.opacity = widget.image_opacity;
         command.fit = widget.image_fit;
@@ -1708,52 +2009,9 @@ scene::Scene BuildWidgetScene(const SceneContext& context,
       }
       break;
     }
-    case config::WidgetType::kData: {
-      const bool detailed = widget.data_layout == "detailed";
-      const double title_height = 22;
-      AddText(&output, frame.padding, frame.padding,
-              frame.width - frame.padding * 2, title_height,
-              widget.text.empty() ? T(S::kDataSystemTitle) : widget.text,
-              std::min(12.0, frame.base * 0.9), 600, "left", MutedText(widget, theme),
-              frame.family, false);
-      const int available_rows = static_cast<int>(widget.rows.size());
-      // 小/中尺寸显示重点行，其余行用汇总说明，不把全部行等比压到不可读。
-      const int row_count = widget_layout::DataRowLimit(frame.tier, available_rows);
-      const int hidden_rows = available_rows - row_count;
-      if (row_count > 0) {
-        const double summary_height = hidden_rows > 0 ? 16.0 : 0.0;
-        const double rows_height =
-            frame.height - frame.padding * 2 - title_height - summary_height;
-        const double row_height = std::max(16.0, rows_height / row_count);
-        for (int index = 0; index < row_count; ++index) {
-          const std::string& key_name = widget.rows[static_cast<size_t>(index)];
-          data::Key key = data::Key::kCpuUsage;
-          const bool known = data::ParseKey(key_name, &key);
-          const std::string label = known ? DataLabel(key) : key_name;
-          const std::string formatted =
-              known ? FormatDataRow(context.data_snapshot, key, detailed) : "--";
-          const bool valid = known && context.data_snapshot &&
-                             context.data_snapshot->Get(key) &&
-                             context.data_snapshot->Get(key)->valid;
-          const double y = frame.padding + title_height + row_height * index;
-          AddText(&output, frame.padding, y, (frame.width - frame.padding * 2) * 0.34,
-                  row_height, label, std::min(12.0, frame.base * 0.9), 500, "left",
-                  MutedText(widget, theme), frame.family, false);
-          AddText(&output, frame.padding + (frame.width - frame.padding * 2) * 0.34, y,
-                  (frame.width - frame.padding * 2) * 0.66, row_height, formatted,
-                  frame.base, valid ? 600 : 400, "right",
-                  valid ? PrimaryText(widget, theme) : MutedText(widget, theme),
-                  frame.family, false);
-        }
-        if (hidden_rows > 0) {
-          AddText(&output, frame.padding, frame.height - frame.padding - 14.0,
-                  frame.width - frame.padding * 2, 14.0,
-                  "+" + std::to_string(hidden_rows), 10.0, 400, "right",
-                  MutedText(widget, theme), frame.family, false);
-        }
-      }
+    case config::WidgetType::kData:
+      BuildSystemRows(&output, local, frame, hits);
       break;
-    }
     case config::WidgetType::kPlugin: {
       if (context.plugin_scene) {
         output.commands.insert(output.commands.end(), context.plugin_scene->commands.begin(),
@@ -1797,7 +2055,8 @@ scene::Scene BuildWidgetScene(const SceneContext& context,
               MutedText(widget, theme), frame.family, false);
       break;
   }
-  if (!context.content && widget.type != config::WidgetType::kWeather) {
+  if (!context.content && widget.type != config::WidgetType::kWeather &&
+      widget.type != config::WidgetType::kData) {
     AddText(&output, frame.padding, frame.height / 2 - 10, frame.width - frame.padding * 2,
             20, T(S::kStatusUnavailable), 11, 400, "center", MutedText(widget, theme),
             frame.family, false);
@@ -1814,7 +2073,12 @@ int64_t NextWidgetDeadlineMs(const config::Widget& widget, int64_t now_unix_ms) 
       case config::WidgetType::kDate: return 0;
       case config::WidgetType::kSchedule: return 60000;
       case config::WidgetType::kQuote:
-      case config::WidgetType::kSlideshow: return 1000;
+        return 60000;
+      case config::WidgetType::kSlideshow:
+        return widget.alternate_style &&
+                       widget::Settings(widget).GetNumber("started", 0, 0, 4102444800000.0) > 0
+                   ? 1000
+                   : 0;
       default: return 0;
     }
   }

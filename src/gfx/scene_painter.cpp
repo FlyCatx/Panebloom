@@ -103,7 +103,7 @@ Microsoft::WRL::ComPtr<IDWriteTextLayout> ScenePainter::Layout(const scene::Comm
       FormatDouble(command.font_size, 3) + "|" + std::to_string(command.font_weight);
   const std::string key = format_key + "|" + FormatDouble(command.width, 2) + "x" +
                           FormatDouble(command.height, 2) + "|" + command.align + "|" +
-                          (command.wrap ? "wrap" : "nowrap") + "|" + command.text;
+                          (command.wrap ? "wrap" : "nowrap") + (command.top_aligned ? "|top|" : "|middle|") + command.text;
   auto it = layouts_.find(key);
   if (it != layouts_.end()) return it->second;
   auto format = Format(command.font_family, static_cast<float>(command.font_size),
@@ -123,7 +123,8 @@ Microsoft::WRL::ComPtr<IDWriteTextLayout> ScenePainter::Layout(const scene::Comm
   } else {
     layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
   }
-  layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  layout->SetParagraphAlignment(command.top_aligned ? DWRITE_PARAGRAPH_ALIGNMENT_NEAR :
+                                                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
   if (command.wrap) {
     layout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
   } else {
@@ -333,7 +334,19 @@ bool ScenePainter::DrawCommands(const scene::Scene& scene_value, std::string* er
         target_->GetTransform(&transform);
         target_->SetTransform(D2D1::Matrix3x2F::Translation(
             static_cast<float>(command.x), static_cast<float>(command.y)) * transform);
-        target_->FillGeometry(geometry.Get(), brush.Get());
+        // 渐变复用贝塞尔轮廓；创建失败退回首色。
+        Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> gradient;
+        if (command.gradient) {
+          D2D1_GRADIENT_STOP stops[] = {{0, ToD2D(command.color)}, {1, ToD2D(command.gradient_end)}};
+          Microsoft::WRL::ComPtr<ID2D1GradientStopCollection> collection;
+          if (SUCCEEDED(target_->CreateGradientStopCollection(stops, 2, &collection))) {
+            target_->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(
+                D2D1::Point2F(0, 0), D2D1::Point2F(0, static_cast<float>(command.height))),
+                collection.Get(), &gradient);
+          }
+        }
+        if (gradient) target_->FillGeometry(geometry.Get(), gradient.Get());
+        else target_->FillGeometry(geometry.Get(), brush.Get());
         target_->SetTransform(transform);
         break;
       }
@@ -366,9 +379,35 @@ bool ScenePainter::DrawCommands(const scene::Scene& scene_value, std::string* er
         const D2D1_RECT_F destination =
             FitImageRect(command.x, command.y, command.width, command.height, command.fit,
                          pixel_size.width, pixel_size.height);
-        target_->DrawBitmap(bitmap.Get(), destination,
+        // 封面在源图上居中裁切，目标坐标仍与组件和预览的变换一致。
+        auto source = D2D1::RectF(0, 0, bitmap->GetSize().width, bitmap->GetSize().height);
+        auto box = destination;
+        if (command.fit == "cover") {
+          box = ToRect(command);
+          const double scale =
+              std::min(source.right / command.width, source.bottom / command.height);
+          source.left = static_cast<float>((source.right - command.width * scale) * 0.5);
+          source.top = static_cast<float>((source.bottom - command.height * scale) * 0.5);
+          source.right -= source.left;
+          source.bottom -= source.top;
+        }
+        const bool mask = command.radius > 0;
+        if (mask) {
+          auto clip = geometry_cache_.Get(static_cast<float>(command.width),
+                                          static_cast<float>(command.height),
+                                          static_cast<float>(command.radius));
+          if (!clip) return false;
+          target_->PushLayer(
+              D2D1::LayerParameters(D2D1::InfiniteRect(), clip.Get(),
+                                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                    D2D1::Matrix3x2F::Translation(static_cast<float>(command.x),
+                                                                  static_cast<float>(command.y))),
+              nullptr);
+        }
+        target_->DrawBitmap(bitmap.Get(), box,
                             static_cast<float>(std::clamp(command.opacity, 0.0, 1.0)),
-                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, source);
+        if (mask) target_->PopLayer();
         break;
       }
       case scene::Op::kLine: {
@@ -389,6 +428,40 @@ bool ScenePainter::DrawCommands(const scene::Scene& scene_value, std::string* er
         if (!brush) {
           if (error) *error = "cannot create circle brush";
           return false;
+        }
+        if (command.ring_fraction >= 0) {
+          const float x = static_cast<float>(command.center_x);
+          const float y = static_cast<float>(command.center_y);
+          const float r = static_cast<float>(command.radius);
+          const float width = static_cast<float>(command.line_width);
+          if (command.ring_fraction >= 1) {
+            target_->DrawEllipse(D2D1::Ellipse({x, y}, r, r), brush.Get(), width);
+          } else if (command.ring_fraction > 0) {
+            Microsoft::WRL::ComPtr<ID2D1Factory> factory;
+            Microsoft::WRL::ComPtr<ID2D1PathGeometry> path;
+            Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
+            target_->GetFactory(&factory);
+            if (FAILED(factory->CreatePathGeometry(&path)) || FAILED(path->Open(&sink))) {
+              if (error) *error = "cannot create progress arc";
+              return false;
+            }
+            const double angle = command.ring_fraction * 6.283185307179586;
+            const auto start = D2D1::Point2F(x, y-r);
+            const auto end = D2D1::Point2F(x+r*static_cast<float>(std::sin(angle)),
+                                            y-r*static_cast<float>(std::cos(angle)));
+            sink->BeginFigure(start, D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddArc(D2D1::ArcSegment(end, D2D1::SizeF(r,r), 0, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                command.ring_fraction > 0.5 ? D2D1_ARC_SIZE_LARGE : D2D1_ARC_SIZE_SMALL));
+            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+            if (FAILED(sink->Close())) {
+              if (error) *error = "cannot close progress arc";
+              return false;
+            }
+            target_->DrawGeometry(path.Get(), brush.Get(), width);
+            for (const auto point : {start, end})
+              target_->FillEllipse(D2D1::Ellipse(point,width/2,width/2),brush.Get());
+          }
+          break;
         }
         target_->FillEllipse(
             D2D1::Ellipse(D2D1::Point2F(static_cast<float>(command.center_x),

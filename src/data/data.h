@@ -10,6 +10,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace dw::data {
 
@@ -47,6 +48,7 @@ struct Snapshot {
   uint64_t generation = 0;
   int64_t timestamp_unix_ms = 0;
   std::map<Key, Value> values;
+  std::map<Key, std::vector<double>> history;
 
   const Value* Get(Key key) const;
 };

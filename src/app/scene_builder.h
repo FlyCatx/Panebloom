@@ -61,6 +61,7 @@ struct SceneContext {
   std::optional<bool> desktop_icons_visible;
   const void* folder_snapshot = nullptr;
   const void* media_snapshot = nullptr;
+  const std::vector<std::string>* recent_tracks = nullptr;
   const void* clipboard_snapshot = nullptr;
   // 玻璃材质的真实执行结果；仅 kGlass 组件读取。
   bool glass_material_ok = false;

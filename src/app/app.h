@@ -377,6 +377,8 @@ class App : public ManagementHost {
   std::unique_ptr<system::FolderService> folder_service_;
   std::unique_ptr<system::ClipboardService> clipboard_service_;
   std::unique_ptr<system::MediaService> media_service_;
+  // 仅在大号媒体卡启用时保留当前会话的最近曲目，不写入配置。
+  std::vector<std::string> recent_tracks_;
   std::unique_ptr<gfx::HostImageCache> image_cache_;
   std::string folder_request_key_;
   std::unique_ptr<ColorPickerWindow> color_picker_;

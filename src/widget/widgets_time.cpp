@@ -91,6 +91,7 @@ BuildResult BuildDate(const UiContext& context) {
   const std::string day = std::to_string(local.tm_mday);
   const std::string month = i18n::MonthTitle(local.tm_year + 1900, local.tm_mon + 1);
   const std::string week = i18n::WeekdayLong(weekday);
+  AddHit(&result, 0, 0, context.width, context.height, "date.open", month);
   const auto shape = app::widget_layout::CompactShapeFor(context.width, context.height);
   if (shape == app::widget_layout::CompactShape::kWide && width >= 80) {
     const double day_width = std::min(width * 0.40, height * 1.1);
@@ -105,19 +106,22 @@ BuildResult BuildDate(const UiContext& context) {
     AddCardText(&result, context, info_x, top + row, info_width, row, month,
                 style.detail_text, 500, ThemeMuted(context));
   } else {
-    const bool show_month = height >= 80;
-    const double month_height = show_month ? style.detail_text + 4.0 : 0.0;
-    const double week_height = std::min(height * 0.34, static_cast<double>(style.title_text + 4));
-    const double day_height = height - month_height - week_height;
-    if (show_month) {
-      AddCardText(&result, context, inset, inset, width, month_height, month,
-                  style.detail_text, 500, ThemeMuted(context), "center");
+    const bool zh = i18n::CurrentLocale() == i18n::Locale::kZhCN;
+    const double top = std::min(24.0, std::round(height * 0.25));
+    const double half = std::floor(width / 2);
+    if (height >= 80) {
+      const auto short_week = std::string(zh ? "周" : "") + i18n::WeekdayShort(weekday);
+      AddCardText(&result, context, inset, inset, half - 2, top, short_week, style.title_text,
+                  600, ThemeAccent(context), "right");
+      AddCardText(&result, context, inset + half + 2, inset, half - 2, top,
+                  zh ? std::to_string(local.tm_mon + 1) + "月" : month,
+                  style.title_text, 600, ThemeMuted(context));
+    } else {
+      AddCardText(&result, context, inset, inset, width, top, i18n::WeekdayShort(weekday),
+                  style.detail_text, 600, ThemeAccent(context), "center");
     }
-    AddCardText(&result, context, inset, inset + month_height, width, day_height, day,
-                style.primary_text, 650, ThemeText(context), "center");
-    AddCardText(&result, context, inset, inset + height - week_height, width, week_height,
-                width < 53 ? i18n::WeekdayShort(weekday) : week,
-                style.title_text, 550, ThemeMuted(context), "center");
+    AddCardText(&result, context, inset, inset + top, width, height - top, day,
+                style.date_size, 700, ThemeText(context), "center");
   }
   result.next_update_ms = std::max<int64_t>(
       1000, calendar::MillisecondsUntilNextLocalMidnight(context.now_ms));
@@ -132,27 +136,39 @@ BuildResult BuildAnalogClock(const UiContext& context) {
   const bool show_numbers = !settings.GetBool("hide_numbers", false);
   const bool show_second = !settings.GetBool("hide_second_hand", false);
   const std::tm local = LocalNow(context.now_ms);
-  const double cx = context.width / 2.0;
-  const double cy = context.height / 2.0;
+  const bool wide = context.width > context.height * 1.45;
+  const bool tall = context.height > context.width * 1.45;
+  const double cx = context.width * (wide ? 0.26 : 0.5);
+  const double cy = context.height * (tall ? 0.31 : 0.5);
   const double radius = std::min(context.width, context.height) * 0.41;
   const double scale = std::min(1.0, radius / 90.0);
-  const scene::Color face = RGBA(0xFFFFFF12);
+  const auto orange = CardTokens(context).surfaces.orange;
+  const scene::Color second_ink{orange.r, orange.g, orange.b, orange.a};
+  const auto& colors = CardTokens(context).surfaces;
+  const scene::Color face{colors.white.r, colors.white.g, colors.white.b, 1};
+  const scene::Color ink{colors.ink.r, colors.ink.g, colors.ink.b, 1};
+  const auto tick = Mix(face, ink, show_numbers ? 0.32 : 0.5);
   AddCircle(&result.scene, cx, cy, radius, face);
   if (context.columns >= 2 && context.rows >= 2) {
-    for (int i = 0; i < 12; ++i) {
-      const double angle = AngleFor(i, 12.0);
+    for (int i = 0; i < 60; ++i) {
+      if (!show_numbers && i % 5) continue;
+      const double angle = AngleFor(i, 60.0);
       const double outer = radius * 0.94;
-      const double inner = radius * (i % 3 == 0 ? 0.83 : 0.88);
+      const double inner = radius * (!show_numbers ? 0.70 : i % 5 == 0 ? 0.84 : 0.89);
       AddLine(&result.scene, cx + std::cos(angle) * inner, cy + std::sin(angle) * inner,
               cx + std::cos(angle) * outer, cy + std::sin(angle) * outer,
-              (i % 3 == 0 ? 2.2 : 1.2) * scale, ThemeMuted(context));
-      if (show_numbers) {
+              (!show_numbers ? 5.0
+               : i % 5 == 0  ? 2.2
+                             : 1.2) *
+                  scale,
+              show_numbers && i % 5 == 0 ? ink : tick);
+      if (show_numbers && i % 5 == 0) {
         const double box = radius * 0.32;
         const double dx = std::cos(angle) * radius * 0.67;
         const double dy = std::sin(angle) * radius * 0.67;
         AddText(&result.scene, cx + dx - box / 2, cy + dy - box / 2, box, box,
-                std::to_string(i == 0 ? 12 : i), std::max(7.0, radius * 0.205), 600,
-                ThemeText(context), "center", false);
+                std::to_string(i == 0 ? 12 : i / 5), std::max(7.0, radius * 0.205), 600, ink,
+                "center", false);
       }
     }
   }
@@ -163,13 +179,19 @@ BuildResult BuildAnalogClock(const UiContext& context) {
     AddLine(&result.scene, cx, cy, cx + std::cos(angle) * length, cy + std::sin(angle) * length,
             width, color);
   };
-  hand(AngleFor(hour, 12.0), radius * 0.5, 3.4 * scale, ThemeText(context));
-  hand(AngleFor(minute, 60.0), radius * 0.7, 2.4 * scale, ThemeText(context));
+  hand(AngleFor(hour, 12.0), radius * 0.5, 5.4 * scale, ink);
+  hand(AngleFor(minute, 60.0), radius * 0.7, 4.4 * scale, ink);
   if (show_second) {
-    hand(AngleFor(second, 60.0), radius * 0.78, 1.2 * scale, ThemeAccent(context));
+    hand(AngleFor(second, 60.0), radius * 0.92, 1.5 * scale, second_ink);
   }
-  AddCircle(&result.scene, cx, cy, std::max(2.0, 3.0 * scale), ThemeAccent(context));
-  if (context.columns >= 4 && context.rows >= 4) {
+  AddCircle(&result.scene, cx, cy, std::max(2.0, 3.0 * scale), second_ink);
+  if (wide || tall) {
+    const double left = wide ? context.width * 0.50 : 0;
+    const double top = tall ? context.height * 0.60 : 0;
+    const double width = context.width - left;
+    AddText(&result.scene, left, top, width, context.height-top, ClockShort(local,false),
+            width*0.255, 600, ThemeText(context), "center", false);
+  } else if (context.columns >= 4 && context.rows >= 4) {
     AddText(&result.scene, cx - 40, cy + radius * 0.35, 80, 20,
             ClockShort(local, false), 12 * std::max(1.0, scale * 1.2), 400,
             ThemeMuted(context), "center");
@@ -192,6 +214,8 @@ BuildResult BuildSchedule(const UiContext& context) {
   AddPanel(context, &result);
   const std::tm local = LocalNow(context.now_ms);
   const std::string today = DateIso(local);
+  const auto tomorrow = calendar::FormatDate(calendar::AddDays(
+      calendar::LocalDateFromUnixMs(context.now_ms), 1));
   std::vector<Event> events;
   const cJSON* root = nullptr;
   json::Document document;
@@ -209,7 +233,7 @@ BuildResult BuildSchedule(const UiContext& context) {
       const cJSON* end = item ? cJSON_GetObjectItemCaseSensitive(item, "end") : nullptr;
       const cJSON* title = item ? cJSON_GetObjectItemCaseSensitive(item, "title") : nullptr;
       if (!cJSON_IsString(date) || !cJSON_IsString(title)) continue;
-      if (!date->valuestring || std::string(date->valuestring) != today) continue;
+      if (!date->valuestring || (date->valuestring != today && date->valuestring != tomorrow)) continue;
       Event event;
       event.date = date->valuestring;
       event.start = cJSON_IsString(start) && start->valuestring ? start->valuestring : "";
@@ -220,36 +244,129 @@ BuildResult BuildSchedule(const UiContext& context) {
   }
   std::sort(events.begin(), events.end(),
             [](const Event& a, const Event& b) { return a.start < b.start; });
-  const double padding = 10.0;
-  const double header = AddHeader(context, &result, i18n::T(i18n::S::kTypeSchedule),
-                                  today.substr(5));
-  if (events.empty()) {
-    AddText(&result.scene, padding, header, context.width - 2 * padding,
-            context.height - header - padding, i18n::T(i18n::S::kScheduleEmpty),
-            12, 400, ThemeMuted(context), "center");
-    AddHit(&result, 0, 0, context.width, context.height, "schedule.manage",
-           i18n::T(i18n::S::kTypeSchedule));
-    return result;
-  }
-  const double row_height = std::max(20.0, (context.height - header - padding) /
-                                              std::min<double>(static_cast<double>(events.size()),
-                                                               6.0));
-  const int visible = std::min<int>(static_cast<int>(events.size()),
-                                    std::max(1, static_cast<int>((context.height - header - padding) /
-                                                                 row_height)));
-  for (int i = 0; i < visible; ++i) {
-    const Event& event = events[static_cast<size_t>(i)];
-    const double y = header + i * row_height;
-    AddText(&result.scene, padding, y, 48, row_height, event.start, 10.5, 600,
-            ThemeAccent(context), "left", false);
-    AddText(&result.scene, padding + 50, y, context.width - padding * 2 - 50, row_height,
-            event.title, 11.5, 400, ThemeText(context), "left", false);
-    AddLine(&result.scene, padding, y + row_height - 1, context.width - padding,
-            y + row_height - 1, 0.6, RGBA(0xFFFFFF18));
-  }
+  // 共用同一份本地事件，按日历日期跨月、跨年，避免按 24 小时推算夏令时。
+  const auto& style = CardTokens(context);
+  const auto& type = style.typography;
+  const auto fg = ThemeText(context), muted = ThemeMuted(context), accent = ThemeAccent(context);
+  auto grid = muted;
+  grid.a *= 0.32f;
+  const double p = std::round(CardInset(context));
+  const double w = context.width - 2 * p, h = context.height - 2 * p;
   AddHit(&result, 0, 0, context.width, context.height, "schedule.manage",
          i18n::T(i18n::S::kTypeSchedule));
-  result.next_update_ms = 60000;
+  result.next_update_ms = 60000 - context.now_ms % 60000;
+  if (w < 12 || h < 12) return result;
+  auto text = [&](double x, double y, double width, double height, const std::string& value,
+                  ui::TypeStyle font, scene::Color color) {
+    AddCardText(&result, context, x, y, width, height, value, font.size, font.weight, color);
+  };
+  const bool split = context.columns >= 4 && context.rows >= 4 && w >= 180 && h >= 168;
+  const bool wide = !split && w >= 150 && w > h * 1.5;
+  const double column = split ? std::floor((w - p) / 2) : w;
+  const double date_width = wide ? std::min(80.0, std::floor(w / 3)) : column;
+  const double header = std::min(36.0, std::floor(h * 0.45));
+  const std::string day = std::to_string(local.tm_mday);
+  const bool tiny = date_width < 60;
+  const double digits = tiny ? date_width : std::min(46.0, date_width - 28);
+  text(p, p, digits, header, day, {style.primary_text, 400}, fg);
+  if (!tiny) text(p + digits, p, date_width - digits, header,
+                  std::string(i18n::CurrentLocale() == i18n::Locale::kZhCN ? "周" : "") +
+                      i18n::WeekdayShort((local.tm_wday + 6) % 7),
+                  type.caption, accent);
+  const std::string now = ClockShort(local, false);
+  for (int index = 0; index < (split ? 2 : 1); ++index) {
+    const bool next = index == 1;
+    const double x = p + (next ? column + p : wide ? date_width : 0);
+    const double width = wide ? w - date_width : column;
+    const double top = p + (wide ? 0 : next ? 24 : header);
+    const double available = h + p - top;
+    if (next) text(x, p, width, 20, i18n::T(i18n::S::kCommonTomorrow), type.body, muted);
+    std::vector<const Event*> list;
+    for (const auto& event : events) {
+      if (event.date != (next ? tomorrow : today)) continue;
+      if (!next && !event.end.empty() && event.end <= now && event.end > event.start) continue;
+      list.push_back(&event);
+    }
+    if (split && !list.empty()) {
+      // 用相邻事件之间的空位补整点。相同时刻的多条事件独立成行，避免标题重叠。
+      struct Mark {
+        std::string time;
+        const Event* event;
+        bool current;
+      };
+      std::vector<Mark> marks;
+      const int limit = std::min(next ? 8 : 6, static_cast<int>(available / 24));
+      if (!next) marks.push_back({now, nullptr, true});
+      for (const auto* event : list) {
+        if (static_cast<int>(marks.size()) == limit) break;
+        marks.push_back({event->start, event, false});
+      }
+      for (int hour = next ? 9 : local.tm_hour + 1;
+           hour < 24 && static_cast<int>(marks.size()) < limit; ++hour) {
+        const auto tick = TwoDigits(hour) + ":00";
+        if (std::none_of(marks.begin(), marks.end(), [&](const Mark& m) { return m.time == tick; }))
+          marks.push_back({tick, nullptr, false});
+      }
+      std::stable_sort(marks.begin(), marks.end(),
+                       [](const Mark& a, const Mark& b) { return a.time < b.time; });
+      const double step = std::min(46.0, available / static_cast<double>(marks.size()));
+      auto event_fill = accent;
+      event_fill.a *= 0.18f;
+      for (size_t i = 0; i < marks.size(); ++i) {
+        const auto& mark = marks[i];
+        const double y = std::round(top + (static_cast<double>(i) + 0.5) * step);
+        text(x, y - 10, 36, 20, mark.time.empty() ? "—" : mark.time,
+             type.caption, mark.current ? accent : muted);
+        if (mark.event) {
+          AddRoundRect(&result.scene, x + 40, y - 10, width - 40, 20, 8,
+                       event_fill);
+          text(x + 44, y - 10, width - 48, 20, mark.event->title, type.caption, fg);
+        } else {
+          AddLine(&result.scene, x + 40, y, x + width, y, mark.current ? 2 : 1,
+                  mark.current ? accent : grid);
+          if (mark.current) AddCircle(&result.scene, x + 40, y, 3, accent);
+        }
+      }
+      continue;
+    }
+    if (split && list.empty()) {
+      // 空日程也保留时间参照。分钟点只在时刻标签右侧移动。
+      const int first = next ? 9 : local.tm_hour;
+      const int count = std::min(next ? 8 : 5, 24 - first);
+      const double step = (available - 20) / (next ? 7 : 4);
+      for (int i = 0; i < count; ++i) {
+        const double y = top + 10 + std::round(step * i);
+        text(x, y - 9, 36, 18, TwoDigits(first + i) + ":00", type.caption, muted);
+        AddLine(&result.scene, x + 40, y, x + width, y, 1, grid);
+      }
+      if (!next) {
+        const double y = top + 10 + std::round(step * local.tm_min / 60.0);
+        AddLine(&result.scene, x + 40, y, x + width, y, 2, accent);
+        AddCircle(&result.scene, x + 40, y, 3, accent);
+      }
+      continue;
+    }
+    if (list.empty()) {
+      text(x, top, width, available, tiny && !wide ? i18n::T(i18n::S::kCommonToday) : i18n::T(i18n::S::kScheduleEmpty),
+           type.caption, muted);
+      continue;
+    }
+    const bool stacked = width < 130 && available >= 36;
+    const int capacity = std::max(1, static_cast<int>(available / (stacked ? 40 : 26)));
+    const int count = std::min(capacity, static_cast<int>(list.size()));
+    const double row = std::min(stacked ? 48.0 : 36.0, std::floor(available / count));
+    for (int i = 0; i < count; ++i) {
+      const auto& event = *list[static_cast<size_t>(i)];
+      const double y = top + row * i;
+      if (stacked || width >= 90) {
+        text(x, y, stacked ? width : 40, stacked ? 16 : row,
+             event.start.empty() ? "—" : event.start, type.caption, accent);
+      }
+      const double offset = !stacked && width >= 90 ? 44 : 0;
+      text(x + offset, y + (stacked ? 16 : 0), width - offset, row - (stacked ? 16 : 0),
+           event.title, type.body, fg);
+    }
+  }
   return result;
 }
 
@@ -276,8 +393,8 @@ BuildResult BuildStopwatch(const UiContext& context) {
   AddPanel(context, &result);
   const Settings settings(*context.widget);
   const StopwatchState state = ReadStopwatch(settings, context.now_ms);
-  const double padding = 10.0;
-  const double text_height = context.rows == 1 ? context.height * 0.5 : context.height * 0.42;
+  const double padding = context.rows == 1 ? 3.0 : 10.0;
+  const double text_height = context.rows == 1 ? context.height * 0.38 : context.height * 0.42;
   AddText(&result.scene, padding, padding, context.width - 2 * padding, text_height,
           DurationText(state.elapsed), std::min(context.width * 0.16, text_height * 0.62),
           600, ThemeText(context), "center");
@@ -285,13 +402,13 @@ BuildResult BuildStopwatch(const UiContext& context) {
   const double button_width = (context.width - padding * 2 - 8) / 2.0;
   const std::string toggle = state.running ? i18n::T(i18n::S::kAiStop)
                                            : i18n::T(i18n::S::kStopwatchStart);
-  AddRoundRect(&result.scene, padding, button_y, button_width, 28, 8,
-               state.running ? RGBA(0xE0555518) : RGBA(0x3B82F630));
+  AddRoundRect(&result.scene, padding, button_y, button_width, 28, 14,
+               state.running ? RGBA(0xF9943455) : RGBA(0x32C78355));
   AddText(&result.scene, padding, button_y + 5, button_width, 20, toggle, 11, 600,
           ThemeText(context), "center");
   AddHit(&result, padding, button_y, button_width, 28,
          state.running ? "stopwatch.pause" : "stopwatch.start", toggle);
-  AddRoundRect(&result.scene, padding + button_width + 8, button_y, button_width, 28, 8,
+  AddRoundRect(&result.scene, padding + button_width + 8, button_y, button_width, 28, 14,
                RGBA(0xFFFFFF14));
   AddText(&result.scene, padding + button_width + 8, button_y + 5, button_width, 20,
           i18n::T(i18n::S::kStopwatchReset), 11, 400, ThemeText(context), "center");

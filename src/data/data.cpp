@@ -423,6 +423,8 @@ void Service::Run() {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!sample_for_testing_) sampler.Initialize(&error);
   }
+  // 工作线程持有最近 32 次有效采样，暂停或失效时断开曲线。
+  std::map<Key, std::vector<double>> history;
   bool need_reset = true;
   while (!stop_.load()) {
     std::function<Snapshot()> provider;
@@ -432,12 +434,20 @@ void Service::Run() {
       if (stop_.load()) break;
       provider = sample_for_testing_;
       if (need_reset) {
+        history.clear();
         need_reset = false;
         if (!provider) sampler.ResetDeltas();
       }
     }
     const auto snapshot = std::make_shared<Snapshot>(
         provider ? provider() : sampler.Sample(NowUnixMs()));
+    for (const auto& [key, value] : snapshot->values) {
+      auto& series = history[key];
+      if (!value.valid || !std::isfinite(value.value)) { series.clear(); continue; }
+      if (series.size() == 32) series.erase(series.begin());
+      series.push_back(value.value);
+    }
+    snapshot->history = history;
     sample_count_.fetch_add(1, std::memory_order_relaxed);
     if (callback_) callback_(snapshot);
     std::unique_lock<std::mutex> lock(mutex_);

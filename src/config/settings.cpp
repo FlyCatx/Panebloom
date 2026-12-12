@@ -207,7 +207,7 @@ bool UserSettings::Load(const std::filesystem::path& data_dir, std::string* erro
   const cJSON* glass_json = Opt(root, "glass");
   if (cJSON_IsObject(glass_json)) {
     if (ReadString(glass_json, "mode", &text)) {
-      if (text == "glass" || text == "plain") {
+      if (text == "glass" || text == "plain" || text == "auto" || text == "solid") {
         this->glass.mode = text;
       } else {
         load_warning = "settings.json has an unknown glass.mode; using glass";

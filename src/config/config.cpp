@@ -1223,6 +1223,17 @@ bool ReadWidget(const cJSON* root, const std::string& path, const std::string& f
   if (!ReadOptionalBool(root, "enabled", path, &out->enabled, &error)) {
     errors->push_back(MakeError(file, path + ".enabled", "boolean", "", error));
   }
+  if (!ReadOptionalString(root, "material", path, &out->material, &error) ||
+      (out->material != "follow" && out->material != "auto" && out->material != "solid" &&
+       out->material != "glass" && out->material != "plain" && out->material != "tinted")) {
+    errors->push_back(MakeError(file, path + ".material", "material", out->material, "invalid material"));
+  }
+  if (!ReadOptionalBool(root, "alternate_style", path, &out->alternate_style, &error)) {
+    errors->push_back(MakeError(file, path + ".alternate_style", "boolean", "", error));
+  }
+  if (!ReadOptionalBool(root, "recent_notes", path, &out->recent_notes, &error)) {
+    errors->push_back(MakeError(file, path + ".recent_notes", "boolean", "", error));
+  }
   std::string background_color;
   if (!ReadOptionalString(root, "background_color", path, &background_color, &error)) {
     errors->push_back(MakeError(file, path + ".background_color", "string", "", error));
@@ -1864,6 +1875,18 @@ std::string SerializeWidget(const Widget& widget, std::string* error) {
   out += BoolText(widget.panel) + ",\n      ";
   AppendKey(&out, "max_fps");
   out += FormatDouble(widget.max_fps) + ",\n      ";
+  if (widget.material != "follow") {
+    AppendKey(&out, "material");
+    out += "\"" + JsonEscape(widget.material) + "\",\n      ";
+  }
+  if (widget.alternate_style) {
+    AppendKey(&out, "alternate_style");
+    out += "true,\n      ";
+  }
+  if (widget.recent_notes) {
+    AppendKey(&out, "recent_notes");
+    out += "true,\n      ";
+  }
   if (!widget.background_color.empty()) {
     AppendKey(&out, "background_color");
     out += "\"" + JsonEscape(widget.background_color) + "\",\n      ";
