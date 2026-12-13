@@ -32,6 +32,14 @@ constexpr int kLibTypeBase = 20100;
 constexpr int kLibAdd = 20220;
 constexpr int kLibCategoryBase = 20020;
 // 功能：AI 连接页动作 ID；自测与页面渲染共用。
+constexpr int kLibSearchEdit = 20001;
+constexpr int kSchemeNameEdit = 20002;
+constexpr int kAiNameEdit = 21001;
+constexpr int kAiBaseEdit = 21002;
+constexpr int kAiChatEdit = 21003;
+constexpr int kAiModelsEdit = 21004;
+constexpr int kAiModelEdit = 21005;
+constexpr int kAiKeyEdit = 21006;
 constexpr int kAiAdd = 21020;
 constexpr int kAiDelete = 21021;
 constexpr int kAiSave = 21023;
@@ -184,6 +192,13 @@ class ManagementWindow : public ui::Window {
   // 功能：0.2.0 页面动作（库/屏幕/方案/高级/AI 表单）。返回 true 表示已处理。
   bool HandlePageAction(int id);
   static constexpr int kLibSizeBase = 20200;
+  std::map<config::WidgetType,size_t> library_styles_;
+  static constexpr int kLibStyleBase = 22500;
+  static constexpr int kLibCardSizeBase = 22000;
+  static constexpr int kLibSpanCount = 7;
+  static constexpr layout::Span kLibSpans[kLibSpanCount] = {
+      {1, 1}, {1, 2}, {2, 1}, {2, 2}, {2, 4}, {4, 2}, {4, 4}};
+  layout::Span LibrarySpan(config::WidgetType type) const;
   float RenderAddPage(ui::Canvas& canvas, const ui::RectF& viewport, float scroll);
   void RenderDesktopProperties(ui::Canvas& canvas, const ui::RectF& panel);
   float RenderPropertiesForTab(ui::Canvas& canvas, const ui::RectF& area, int tab,
@@ -257,6 +272,25 @@ class ManagementWindow : public ui::Window {
   void SaveUiTheme(const std::string& theme, const std::string& accent);
   void ApplyUiThemeFromSettings();
   void CommitGlassSettings();
+  // 单窗口访问历史。仅保存可恢复的标识和浏览位置，编辑草稿仍由原容器持有。
+  struct Visit {
+    int page, tab, category, focus;
+    float scroll, list, form, sidebar;
+    std::string widget, search, filter, screen, connection;
+    layout::Span span;
+    std::map<config::WidgetType,size_t> styles;
+  };
+  std::vector<Visit> past_, future_;
+  std::string nav_filter_;
+  float sidebar_scroll_=0,sidebar_max_=0;
+  ui::RectF sidebar_track_{};
+  int last_focus_=0;
+  bool replay_=false;
+  Visit CurrentVisit() const;
+  void Remember();
+  bool Travel(bool forward);
+  bool HeaderControl(float x,float y) const override;
+  bool CanTile() const override { return popup_.owner==0 && edits_.empty(); }
   void SetPage(int page);
   int NavIdForPage(int page) const;
   bool IsPageNav(int id) const;
@@ -344,13 +378,12 @@ class ManagementWindow : public ui::Window {
   PageMetrics metrics_[9];
   // 组件库与屏幕页的临时状态；不写入配置，只有明确“添加/应用”才提交。
   int library_category_ = -1;
+  std::string pending_key_, pending_hotkey_;
   std::string library_search_;
-  std::string library_size_;
+  layout::Span library_size_{2, 2};
   std::string library_screen_;
+  std::map<config::WidgetType, std::pair<layout::Span, LibraryPreview>> library_previews_;
   std::string screen_id_;
-  int library_size_columns_ = 2;
-  int library_size_rows_ = 2;
-  config::WidgetType library_type_ = config::WidgetType::kClock;
   ui::RectF library_screen_anchor_;
   ui::RectF params_anchor_;
   ui::RectF container_anchor_;

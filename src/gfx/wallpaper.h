@@ -49,14 +49,13 @@ WallpaperLayout ComputeWallpaperLayout(const WallpaperMonitor& monitor,
 class RenderDevice;
 class WallpaperSourceWorker;
 class WallpaperFrameCapturer;
-class WallpaperFrameDownsampler;
 
 // 功能：读取 Windows 桌面壁纸，后台查询/解码，设备线程合成与模糊，缓存可直接
 // 绘制的 D2D 位图。
 // 结构：来源内容键由监视器几何、显示方式、DPI、来源文件版本、模糊参数和设备代次
 // 组成；Prepare 按内容键复用，不因查询序号变化重建；绘制只取只读位图引用。
-// 动态壁纸：UpdateLiveWallpaper 从桌面壁纸宿主窗口抓取连续帧，只替换 C# 玻璃
-// 采样的来源像素；宿主不存在或失败时保留静态壁纸路径。
+// 动态壁纸：UpdateLiveWallpaper 从壁纸宿主获取纹理，兼容帧上传一次并共享。
+// 宿主不存在或失败时保留静态壁纸路径。
 // 线程：Initialize/Prepare/Draw/UpdateLiveWallpaper/Shutdown/OnDeviceChanged
 // 只在 UI 线程调用。
 class WallpaperBackdrop {
@@ -147,8 +146,8 @@ class WallpaperBackdrop {
   struct LiveFrame {
     std::shared_ptr<const WallpaperImage> image;
     uint64_t fingerprint = 0;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
     Microsoft::WRL::ComPtr<ID2D1Bitmap> blurred;
-    Microsoft::WRL::ComPtr<ID2D1Bitmap1> source;
   };
   std::wstring LiveMonitorKey(const RECT& rect) const;
   const WallpaperImage* FindLiveImage(const WallpaperMonitor& monitor) const;
@@ -158,7 +157,8 @@ class WallpaperBackdrop {
   // 功能：同一失败原因只记录一次，避免无宿主时每个定时器都写日志。
   void LogLiveError(const char* event, const std::string& message);
   bool BuildTexture(const WallpaperMonitor& monitor, const WallpaperImage& image,
-                    BackdropEntry* entry, std::string* error, bool trace_build = true);
+                    BackdropEntry* entry, std::string* error, bool trace_build = true,
+                    ID3D11Texture2D* gpu = nullptr);
   void ApplySource(WallpaperSource source);
   bool EvictFor(uint64_t incoming_bytes);
   static uint64_t EstimateBytes(const RECT& rect);
@@ -196,12 +196,15 @@ class WallpaperBackdrop {
   mutable std::vector<uint8_t> glass_preview_bgra_;
   // 动态壁纸：宿主会话、最近帧与诊断状态。只在 UI 线程访问。
   std::unique_ptr<WallpaperFrameCapturer> live_capturer_;
-  std::unique_ptr<WallpaperFrameDownsampler> live_downsampler_;
-  // 后台抓取只持有 HWND 与自己的结果，不访问设备或 WallpaperBackdrop。
+  HWND fallback_window_ = nullptr;
+  int64_t first_frame_deadline_ = 0;
   std::future<PrintedWallpaperFrame> printed_frame_;
   HWND printed_window_ = nullptr;
   uint64_t capture_generation_ = 0;
   uint64_t printed_generation_ = 0;
+  unsigned live_capture_failures_ = 0;
+
+  // 后台抓取只持有 HWND 与自己的结果，不访问设备或 WallpaperBackdrop。
   HWND live_window_ = nullptr;
   RECT live_monitor_rect_{};
   std::map<std::wstring, LiveFrame> live_frames_;
@@ -213,7 +216,6 @@ class WallpaperBackdrop {
   uint64_t live_stamp_ = 0;
   int64_t live_last_capture_ms_ = 0;
   int64_t live_next_retry_ms_ = 0;
-  unsigned live_capture_failures_ = 0;
 };
 
 }  // namespace dw::gfx

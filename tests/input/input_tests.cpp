@@ -211,6 +211,15 @@ TEST_CASE(DragMovesInteractiveWidget) {
   if (moved_widget) CHECK(moved_widget == widget);
   RECT after{};
   GetWindowRect(widget, &after);
+  // 吸附落位后再次验证四角未重新变为矩形，并保留中心的绘制范围。
+  HRGN moved_shape = CreateRectRgn(0, 0, 0, 0);
+  CHECK(moved_shape != nullptr);
+  CHECK_EQ(GetWindowRgn(widget, moved_shape), COMPLEXREGION);
+  for (LONG x : {0L, after.right - after.left - 1})
+    for (LONG y : {0L, after.bottom - after.top - 1})
+      CHECK(!PtInRegion(moved_shape, x, y));
+  CHECK(PtInRegion(moved_shape, (after.right - after.left) / 2, (after.bottom - after.top) / 2));
+  DeleteObject(moved_shape);
   const int dx = after.left - before.left;
   const int dy = after.top - before.top;
   // 0.2.0 起拖动按网格吸附：位移是合法单元格的整数倍，允许为零（未跨格）
@@ -306,12 +315,17 @@ TEST_CASE(DesktopWidgetStaysBehindForegroundWindow) {
            static_cast<LRESULT>(HTCLIENT));
   CHECK_EQ(SendMessageW(widget, WM_NCHITTEST, 0, MAKELPARAM(rect.left + 1, rect.top + 1)),
            static_cast<LRESULT>(HTTRANSPARENT));
-  // 视觉圆角由 D2D 覆盖率遮罩完成；窗口本身不再用二值 HRGN 裁掉抗锯齿像素。
+  // 窗口外包区域剔除四角并保留中心和四条边的中点。
   HRGN shape = CreateRectRgn(0, 0, 0, 0);
   CHECK(shape != nullptr);
-  const int shape_type = GetWindowRgn(widget, shape);
+  CHECK_EQ(GetWindowRgn(widget, shape), COMPLEXREGION);
+  const int right = rect.right - rect.left - 1, bottom = rect.bottom - rect.top - 1;
+  for (int x : {0, right}) {
+    for (int y : {0, bottom}) CHECK(!PtInRegion(shape, x, y));
+    CHECK(PtInRegion(shape, x, bottom / 2));
+  }
+  for (int y : {0, bottom / 2, bottom}) CHECK(PtInRegion(shape, right / 2, y));
   DeleteObject(shape);
-  CHECK_EQ(shape_type, ERROR);
   std::this_thread::sleep_for(std::chrono::milliseconds(600));
 
   Click(outside_x, outside_y);

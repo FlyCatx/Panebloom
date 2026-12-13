@@ -91,7 +91,7 @@ void DrawNavItem(Canvas& canvas, const Palette& palette, const RectF& rect, wcha
   } else if (state.hover) {
     canvas.FillRoundRect(rect, radius, palette.hover);
   }
-  if (state.focused) canvas.DrawFocusRing(rect.Inset(1.0f), radius, palette.focus, 2.0f);
+  if (state.focused && !state.selected) canvas.DrawFocusRing(rect.Inset(1.0f), radius, palette.focus, 2.0f);
   const Color color = state.disabled ? palette.disabled
                                      : (state.selected ? palette.accent : palette.secondary);
   const RectF icon_rect{rect.left + 12.0f, rect.Center().y - 9.0f, rect.left + 30.0f,
@@ -124,8 +124,8 @@ void DrawTab(Canvas& canvas, const Palette& palette, const RectF& rect,
 
 void DrawToggle(Canvas& canvas, const Palette& palette, const RectF& rect, bool on,
                 const ControlState& state) {
-  const float height = std::min(rect.Height(), 22.0f);
-  const float width = std::min(rect.Width(), 38.0f);
+  const float height = std::min(rect.Height(), 20.0f);
+  const float width = std::min(rect.Width(), 44.0f);
   const RectF track{rect.left, rect.Center().y - height * 0.5f, rect.left + width,
                     rect.Center().y + height * 0.5f};
   const Color fill = state.disabled ? WithAlpha(palette.control, 0.55f)
@@ -133,9 +133,10 @@ void DrawToggle(Canvas& canvas, const Palette& palette, const RectF& rect, bool 
   canvas.FillRoundRect(track, height * 0.5f, fill);
   if (!on) canvas.StrokeRoundRect(track, height * 0.5f, palette.border, 1.0f);
   const float knob = height - 4.0f;
-  const float knob_x = on ? track.right - knob * 0.5f - 2.0f : track.left + knob * 0.5f + 2.0f;
-  canvas.FillCircle(knob_x, track.Center().y, knob * 0.5f,
-                    state.disabled ? palette.disabled : palette.white);
+  const float length=std::min(knob*1.55f,width*.6f);
+  const float left=on ? track.right-length-2 : track.left+2;
+  canvas.FillRoundRect({left,track.top+2,left+length,track.bottom-2},knob*.5f,
+                       state.disabled ? palette.disabled : palette.white);
   if (state.focused) canvas.DrawFocusRing(track.Inset(-2.0f), height * 0.5f + 2.0f,
                                           palette.focus, 2.0f);
 }
@@ -214,7 +215,13 @@ void DrawDropdownFrame(Canvas& canvas, const Palette& palette, const RectF& rect
                   style, state.disabled ? palette.disabled : palette.text);
   const RectF chevron{rect.right - 24.0f, rect.Center().y - 8.0f, rect.right - 8.0f,
                       rect.Center().y + 8.0f};
-  canvas.DrawChevron(chevron, false, state.disabled ? palette.disabled : palette.secondary, 1.5f);
+  const auto c=chevron.Center();
+  const auto ink=state.disabled ? palette.disabled : palette.secondary;
+  canvas.FillCircle(c.x,c.y,10,palette.hover);
+  for (int direction : {-1,1}) {
+    canvas.DrawLine(c.x-3,c.y+direction,c.x,c.y+4*direction,ink,1.3f);
+    canvas.DrawLine(c.x,c.y+4*direction,c.x+3,c.y+direction,ink,1.3f);
+  }
 }
 
 void DrawScrollbar(Canvas& canvas, const Palette& palette, const RectF& track, float position,

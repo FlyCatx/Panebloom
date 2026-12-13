@@ -41,6 +41,8 @@ struct SceneContext {
   // 天气快照只在 UI 线程从共享服务取一次，场景构建不发起网络请求。
   const data::WeatherSnapshot* weather = nullptr;
   const content::Store* content = nullptr;
+  int64_t stopwatch_elapsed = -1;
+  bool stopwatch_running = false;
   const config::UserSettings* settings = nullptr;
   const scene::Scene* plugin_scene = nullptr;
   std::string plugin_status;

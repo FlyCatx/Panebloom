@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <ctime>
 
 #include "app/scene_builder.h"
 #include "common/json.h"
@@ -25,7 +26,7 @@ int64_t CurrentTimeMs() {
 }
 
 bool IsContainer(config::WidgetType type) {
-  return type == config::WidgetType::kStack || type == config::WidgetType::kGroup;
+  return config::IsStack(type) || type == config::WidgetType::kGroup;
 }
 
 std::string ChildTypeName(const cJSON* child) {
@@ -92,8 +93,11 @@ config::Widget MakeChild(const config::Widget& parent, const cJSON* child, int i
   // 旧组件读取强类型字段而不是 settings JSON；容器子项需要把内容引用和
   // 常用显示选项映射回实例，才能显示真实时钟/天气/便签/待办而非默认占位。
   const Settings settings(widget);
+  widget.alternate_style = settings.GetBool("alternate_style",false);
   switch (widget.type) {
     case config::WidgetType::kClock:
+      widget.clock_face = settings.GetString("face","auto",16);
+      widget.clock_hide_numbers = settings.GetBool("hide_numbers",false);
       widget.clock_format = settings.GetString("format", widget.clock_format, 32);
       widget.clock_show_date = settings.GetBool("show_date", false);
       widget.clock_show_weekday = settings.GetBool("show_weekday", false);
@@ -101,6 +105,7 @@ config::Widget MakeChild(const config::Widget& parent, const cJSON* child, int i
       widget.clock_show_seconds = settings.GetBool("show_seconds", true);
       break;
     case config::WidgetType::kWeather:
+      widget.weather_view = settings.GetString("view","auto",16);
       widget.weather_location = settings.GetString("location", widget.weather_location, 64);
       widget.weather_unit = settings.GetString("unit", widget.weather_unit, 16);
       widget.weather_refresh_minutes = settings.GetInt("refresh_minutes", 10, 5, 120);
@@ -110,6 +115,7 @@ config::Widget MakeChild(const config::Widget& parent, const cJSON* child, int i
           settings.GetNumber("longitude", widget.weather_longitude, -180.0, 180.0);
       break;
     case config::WidgetType::kNote:
+      widget.recent_notes = settings.GetBool("recent_notes",false);
       widget.note_id = settings.GetString("note_id", "", 64);
       widget.content_readonly = settings.GetBool("readonly", false);
       break;
@@ -195,6 +201,12 @@ BuildResult BuildChild(const UiContext& context, const cJSON* child, int index, 
     nested.nesting = context.nesting + 1;
     child_result = Build(nested);
   }
+  // 组合卡共享宿主裁切，让子卡底板在各自区域平铺，避免二次圆角。
+  if (!child_result.scene.commands.empty()) {
+    auto& panel = child_result.scene.commands.front();
+    if (panel.op==scene::Op::kRoundRect && panel.x==0 && panel.y==0 &&
+        panel.width==width && panel.height==height) panel.radius=0;
+  }
   OffsetScene(&child_result.scene, x, y);
   for (scene::Command& command : child_result.scene.commands) {
     merged.scene.commands.push_back(std::move(command));
@@ -248,6 +260,40 @@ int StackPage(const cJSON* root, int count, int64_t now, int64_t* next) {
   return index;
 }
 
+int CurrentPage(const config::Widget& parent, const cJSON* root, int count, int64_t now,
+                int64_t* next) {
+  if (parent.type != config::WidgetType::kSmartStack)
+    return StackPage(root, count, now, next);
+  const Settings settings(parent);
+  const int64_t manual = static_cast<int64_t>(settings.GetNumber("last_rotate_ms", 0, 0, 1e15));
+  const int chosen = settings.GetInt("index", 0, 0, count - 1);
+  if (settings.GetBool("pinned", false)) return chosen;
+  if (manual > 0 && now >= manual && now - manual < 900000) {
+    if (next) *next = 900000 - (now - manual);
+    return chosen;
+  }
+  const time_t timestamp = static_cast<time_t>(now / 1000);
+  std::tm local{};
+  if (localtime_s(&local, &timestamp)) return chosen;
+  if (next) *next = 60000 - now % 60000;
+  const int hour = local.tm_hour;
+  const char* preferred = hour < 6 ? "clock" : hour < 9 ? "weather" :
+                          hour < 12 ? "schedule" : hour < 18 ? "todo" :
+                          hour < 22 ? "habit" : "clock";
+  const auto* children = cJSON_GetObjectItemCaseSensitive(root, "children");
+  int media_page = -1;
+  int page = (hour / 3) % count;
+  for (int i = 0; i < count; ++i) {
+    const auto* child = cJSON_GetArrayItem(children, i);
+    const auto type = ChildTypeName(child);
+    if (type == preferred) page = i;
+    if (type == "media" && parent.stack_media_playing) media_page = i;
+    if (type == "pomodoro" && MakeChild(parent, child, i, 0, 0, ChildSpan(child)).pomodoro_running)
+      return i;
+  }
+  return media_page >= 0 ? media_page : page;
+}
+
 BuildResult BuildStack(const UiContext& context) {
   BuildResult result;
   AddPanel(context, &result);
@@ -269,16 +315,29 @@ BuildResult BuildStack(const UiContext& context) {
     return result;
   }
   int64_t next_rotation_ms = 0;
-  const int index = StackPage(root, count, context.now_ms, &next_rotation_ms);
+  const int index = CurrentPage(*context.widget, root, count, context.now_ms, &next_rotation_ms);
   const double chrome = 24.0;
   const double body_height = std::max(20.0, context.height - chrome);
-  const layout::Span child_span = ChildSpan(cJSON_GetArrayItem(children, index));
+  const layout::Span child_span = context.widget->type == config::WidgetType::kSmartStack
+      ? layout::Span{context.widget->span_columns, context.widget->span_rows}
+      : ChildSpan(cJSON_GetArrayItem(children, index));
   BuildResult child =
       BuildChild(context, cJSON_GetArrayItem(children, index), index, context.width,
                  body_height, 0, chrome,
                  "stack.child:" + std::to_string(index) + ":" +
                      ChildId(cJSON_GetArrayItem(children, index), *context.widget, index) + ":",
                  child_span);
+  // 堆叠只使用当前页的底板，轮换条和内容共用同一外轮廓。
+  if (!child.scene.commands.empty() && !result.scene.commands.empty()) {
+    auto& first_card = child.scene.commands.front();
+    if (first_card.op==scene::Op::kRoundRect && first_card.width==context.width &&
+        first_card.height==body_height && first_card.y==chrome) {
+      first_card.y=0;
+      first_card.height=context.height;
+      first_card.radius=result.scene.commands.front().radius;
+      result.scene.commands.clear();
+    }
+  }
   for (scene::Command& command : child.scene.commands) {
     result.scene.commands.push_back(std::move(command));
   }
@@ -295,6 +354,11 @@ BuildResult BuildStack(const UiContext& context) {
           "center");
   AddHit(&result, 0, 0, 26, chrome, "stack.prev", "prev");
   AddHit(&result, context.width - 28, 0, 28, chrome, "stack.next", "next");
+  if (context.widget->type == config::WidgetType::kSmartStack) {
+    const bool pinned = Settings(*context.widget).GetBool("pinned", false);
+    AddHit(&result, 28, 0, context.width - 56, chrome, "stack.pin", "pin");
+    if (pinned) AddText(&result.scene, 26, 4, 20, 18, "◆", 10, 600, ThemeText(context), "center");
+  }
   if (next_rotation_ms > 0) {
     result.next_update_ms = child.next_update_ms > 0
                                 ? std::min(child.next_update_ms, next_rotation_ms)
@@ -459,9 +523,9 @@ std::vector<config::Widget> VisibleContainerChildren(const config::Widget& widge
   if (!cJSON_IsArray(children)) return result;
   const int count = cJSON_GetArraySize(children);
   if (count <= 0) return result;
-  const int first = widget.type == config::WidgetType::kStack
-      ? StackPage(document.root(), count, now, nullptr) : 0;
-  const int end = widget.type == config::WidgetType::kStack ? first + 1 : count;
+  const int first = config::IsStack(widget.type)
+      ? CurrentPage(widget, document.root(), count, now, nullptr) : 0;
+  const int end = config::IsStack(widget.type) ? first + 1 : count;
   for (int index = first; index < end; ++index) {
     const cJSON* item = cJSON_GetArrayItem(children, index);
     result.push_back(MakeChild(widget, item, index, 0, 0, ChildSpan(item)));
@@ -503,7 +567,7 @@ BuildResult BuildContainerWidgets(const UiContext& context) {
   if (!context.widget) return BuildResult{};
   if (context.nesting >= 2) return BuildResult{};
   switch (context.widget->type) {
-    case config::WidgetType::kStack: return BuildStack(context);
+    case config::WidgetType::kSmartStack: case config::WidgetType::kStack: return BuildStack(context);
     case config::WidgetType::kGroup: return BuildGroup(context);
     default: return BuildResult{};
   }
@@ -523,8 +587,19 @@ bool ApplyContainerAction(config::Widget* widget, const std::string& action,
   cJSON* root = document.root();
   cJSON* children = cJSON_GetObjectItemCaseSensitive(root, "children");
   const int count = children && cJSON_IsArray(children) ? cJSON_GetArraySize(children) : 0;
-  if (widget->type == config::WidgetType::kStack) {
+  if (config::IsStack(widget->type)) {
     if (count == 0) return false;
+    if (action == "stack.pin" && widget->type == config::WidgetType::kSmartStack) {
+      const int current = CurrentPage(*widget, root, count, CurrentTimeMs(), nullptr);
+      const bool pinned = Settings(*widget).GetBool("pinned", false);
+      cJSON_DeleteItemFromObjectCaseSensitive(root, "index");
+      cJSON_AddNumberToObject(root, "index", current);
+      cJSON_DeleteItemFromObjectCaseSensitive(root, "pinned");
+      cJSON_AddBoolToObject(root, "pinned", !pinned);
+      cJSON_DeleteItemFromObjectCaseSensitive(root, "last_rotate_ms");
+      widget->settings_json = json::PrintUnformatted(root);
+      return true;
+    }
     if (action == "stack.next" || action == "stack.prev") {
       const cJSON* index_item = cJSON_GetObjectItemCaseSensitive(root, "index");
       int index = index_item && cJSON_IsNumber(index_item)
@@ -548,6 +623,8 @@ bool ApplyContainerAction(config::Widget* widget, const std::string& action,
                                    count);
         }
       }
+      if (widget->type == config::WidgetType::kSmartStack)
+        index = CurrentPage(*widget, root, count, CurrentTimeMs(), nullptr);
       index = action == "stack.next" ? (index + 1) % count : (index - 1 + count) % count;
       cJSON_DeleteItemFromObjectCaseSensitive(root, "index");
       cJSON_AddNumberToObject(root, "index", index);
@@ -561,7 +638,7 @@ bool ApplyContainerAction(config::Widget* widget, const std::string& action,
       return true;
     }
   }
-  if ((widget->type == config::WidgetType::kStack && action.rfind("stack.child:", 0) == 0) ||
+  if ((config::IsStack(widget->type) && action.rfind("stack.child:", 0) == 0) ||
       (widget->type == config::WidgetType::kGroup && action.rfind("group.child:", 0) == 0)) {
     const size_t first = action.find(':', 12);
     if (first == std::string::npos) return false;
@@ -596,7 +673,7 @@ bool ResolveContainerChild(const config::Widget& parent, const std::string& acti
   int index = -1;
   std::string tail;
   std::string expected_id;
-  if ((parent.type == config::WidgetType::kStack && action.rfind("stack.child:", 0) == 0) ||
+  if ((config::IsStack(parent.type) && action.rfind("stack.child:", 0) == 0) ||
       (parent.type == config::WidgetType::kGroup && action.rfind("group.child:", 0) == 0)) {
     const size_t first = action.find(':', 12);
     const size_t second = first == std::string::npos ? std::string::npos

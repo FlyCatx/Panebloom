@@ -86,6 +86,11 @@ class WidgetWindow : private ui::AccessibleHost {
   void SetWallpaper(gfx::WallpaperBackdrop* wallpaper) { wallpaper_ = wallpaper; }
   // 全局材质默认值；不覆盖液态玻璃组件自己的 mode 开关。
   void SetGlobalGlass(const config::GlassPreferences& preferences);
+  void SetAttentionAway(bool away) {
+    if (away == attention_away_) return;
+    attention_away_ = away;
+    if (widget_.focus_glass && widget_.panel) RequestRender(0);
+  }
   void SetLightMode(bool enabled) {
     if (light_mode_ == enabled) return;
     light_mode_ = enabled;
@@ -202,6 +207,8 @@ class WidgetWindow : private ui::AccessibleHost {
   bool plain_glass_ = false;
   bool glass_logged_ = false;
   bool glass_material_ok_ = false;
+  bool attention_away_ = false;
+  bool pointer_inside_ = false;
   bool light_mode_ = false;
   std::string glass_material_error_;
   POINT drag_start_cursor_{};

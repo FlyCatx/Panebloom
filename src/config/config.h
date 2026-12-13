@@ -77,8 +77,13 @@ enum class WidgetType {
   kStack,
   kGroup,
   kGlass,
+  kSmartStack,
   kUnknown,
 };
+
+inline bool IsStack(WidgetType t) {
+  return t == WidgetType::kStack || t == WidgetType::kSmartStack;
+}
 
 // 功能：快捷启动项的持久化数据。目标、参数与类型分开保存，启动时使用
 // ShellExecuteEx 而不是拼接命令行；icon 是内置符号名，不保存可执行文件图标路径。
@@ -133,6 +138,8 @@ struct Widget {
   // Optional #RRGGBBAA overrides. Empty/inherit means the theme color is used.
   std::string material = "follow";
   bool alternate_style = false;
+  bool focus_glass = true;
+  bool stack_media_playing = false;  // 仅内存状态，不写入配置。
   bool recent_notes = false;
   std::string background_color;
   double background_opacity = -1;  // negative: inherit
@@ -184,6 +191,7 @@ struct Widget {
   double weather_longitude = 121.4737;
   std::string weather_location = "上海";
   std::string weather_unit = "celsius";  // celsius | fahrenheit
+  std::string weather_view = "auto";
   int weather_refresh_minutes = 10;
   // 编辑器模板实例：引用用户数据目录中的模板文档，不复制用户内容。
   std::string template_id;
@@ -224,6 +232,7 @@ inline bool UsesNativeSurface(WidgetType type) {
     case T::kImage:
     case T::kSlideshow:
     case T::kMedia:
+    case T::kTranslate:
     case T::kColorPicker:
     case T::kDice:
     case T::kGame2048:
@@ -254,7 +263,6 @@ inline std::string_view ResolveMaterial(const Widget& widget, std::string_view g
     case T::kQuote:
     case T::kCalculator:
     case T::kConverter:
-    case T::kTranslate:
     case T::kAiChat:
       return "solid";
     default: return "glass";
@@ -267,7 +275,7 @@ struct Theme {
   Color text{0.95f, 0.96f, 0.98f, 1.0f};
   Color accent{0.30f, 0.64f, 1.0f, 1.0f};
   Color muted{0.55f, 0.59f, 0.66f, 1.0f};
-  std::string font_family = "Segoe UI";
+  std::string font_family = "Microsoft YaHei";
   double font_size = 14;
   int font_weight = 400;
   double padding = 12;

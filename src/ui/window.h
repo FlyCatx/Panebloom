@@ -33,6 +33,8 @@ class Window : public AccessibleHost {
     int min_width_dip = 800;
     int min_height_dip = 560;
     bool close_hides = false;
+    bool inset_sidebar = false;
+    bool tiling = true;
     gfx::RenderDevice* render_device = nullptr;
     std::filesystem::path tokens_path;
   };
@@ -68,6 +70,10 @@ class Window : public AccessibleHost {
  protected:
   // 功能：绘制标题栏以下的窗口内容。调用时 Canvas 已处于 BeginDraw 状态。
   virtual void OnPaint(Canvas& canvas) = 0;
+  virtual bool HeaderControl(float,float) const { return false; }
+  virtual bool CanTile() const { return true; }
+  void DrawTileMenu(Canvas& canvas,int hot);
+  void WindowAction(ChromeAction action) { PerformChromeAction(action); }
   virtual void OnResize() {}
   virtual void OnMinimized() {}
   virtual void OnRestored() {}
@@ -141,6 +147,12 @@ class Window : public AccessibleHost {
   float ToDipY(int px) const;
   int ToPx(float dip) const;
 
+  bool tile_open_=false;
+  int tile_hot_=-1;
+  int tile_pressed_=-1;
+  void CloseTiles();
+  bool TileTarget(int slot, RECT* result) const;
+  void ApplyTile(int slot);
   HWND hwnd_ = nullptr;
   HWND owner_ = nullptr;
   Options options_;

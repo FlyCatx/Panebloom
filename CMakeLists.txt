@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(DesktopWidget VERSION 0.8.3 LANGUAGES C CXX)
+project(DesktopWidget VERSION 0.9.6 LANGUAGES C CXX)
 
 enable_testing()
 
@@ -69,11 +69,21 @@ add_library(dw_i18n STATIC src/i18n/localization.cpp)
 target_include_directories(dw_i18n PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 dw_set_first_party_warnings(dw_i18n)
 
-add_library(dw_calendar STATIC src/calendar/calendar_model.cpp)
+add_library(dw_calendar STATIC
+  src/calendar/calendar_model.cpp
+  src/calendar/occurrence_rule.cpp
+)
 target_include_directories(dw_calendar PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 dw_set_first_party_warnings(dw_calendar)
 
-add_library(dw_content STATIC src/content/content_store.cpp)
+add_library(dw_content STATIC
+  src/content/content_store.cpp
+  src/content/calendar_content.cpp
+  src/content/content_store_events.cpp
+  src/content/agenda_query.cpp
+  src/content/note_model.cpp
+  src/content/note_assets.cpp
+)
 target_include_directories(dw_content PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(dw_content PUBLIC dw_common dw_calendar)
 dw_set_first_party_warnings(dw_content)
@@ -146,6 +156,9 @@ add_library(dw_ui STATIC
   src/ui/types.cpp
   src/ui/tokens.cpp
   src/ui/ui_standard.cpp
+  src/ui/workspace_tokens.cpp
+  src/ui/workspace_layout.cpp
+  src/ui/layout_snapshot.cpp
   src/ui/theme.cpp
   src/ui/accessibility.cpp
   src/ui/canvas.cpp
@@ -157,6 +170,8 @@ add_library(dw_ui STATIC
 )
 target_include_directories(dw_ui PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(dw_ui PUBLIC
+  shcore
+  dw_i18n
   dw_common
   dw_geometry
   dw_gfx
@@ -186,8 +201,12 @@ dw_set_first_party_warnings(dw_editor)
 add_library(dw_runtime STATIC
   src/runtime/activity_policy.cpp
   src/runtime/panel_service.cpp
+  src/runtime/time_session.cpp
+  src/runtime/clock_rules.cpp
 )
 target_include_directories(dw_runtime PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+# 0.9.8：会话与时钟规则使用 dw_common 的时间工具与 dw_calendar 的日期类型。
+target_link_libraries(dw_runtime PUBLIC dw_common dw_calendar)
 dw_set_first_party_warnings(dw_runtime)
 
 add_library(dw_plugin_protocol STATIC src/plugin/messages.cpp)
@@ -276,6 +295,7 @@ endif()
 
 add_library(dw_app STATIC
   src/app/app.cpp
+  src/app/workspaces.cpp
   src/app/layout_service.cpp
   src/app/scene_builder.cpp
   src/app/management_window.cpp
@@ -303,6 +323,12 @@ add_library(dw_app STATIC
   src/app/chat_window.cpp
   src/app/ai_chat_input.cpp
   src/app/color_picker.cpp
+  src/app/object_router.cpp
+  src/app/calendar_window.cpp
+  src/app/todo_window.cpp
+  src/app/notes_window.cpp
+  src/app/clock_window.cpp
+  src/app/clock_map.cpp
   src/system/system_services.cpp
 )
 target_include_directories(dw_app PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -414,6 +440,10 @@ endif()
 dw_set_first_party_warnings(desktop_widget)
 
 if(DW_BUILD_TESTS)
+  add_executable(dw_card_gallery EXCLUDE_FROM_ALL tools/card_gallery.cpp)
+  target_link_libraries(dw_card_gallery PRIVATE dw_app)
+  set_target_properties(dw_card_gallery PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${DW_RUNTIME_DIR}")
+  dw_set_first_party_warnings(dw_card_gallery)
   add_library(dw_test_support STATIC tests/support/test_harness.cpp)
   target_include_directories(dw_test_support PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/tests)
   target_link_libraries(dw_test_support PUBLIC dw_common)

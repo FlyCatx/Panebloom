@@ -77,6 +77,7 @@ constexpr UINT kMessageWallpaperReady = WM_APP + 9;
 constexpr UINT kMessageWeather = WM_APP + 10;
 constexpr UINT kMessageAi = WM_APP + 11;
 constexpr UINT kMessageSystem = WM_APP + 12;
+constexpr UINT_PTR kTimerAttention = 173;
 constexpr UINT_PTR kTimerDesktop = 1;
 constexpr UINT_PTR kTimerCaptureUi = 7;
 constexpr UINT_PTR kTimerExit = 2;
@@ -595,6 +596,16 @@ bool App::Initialize() {
     SyncAllDataSubscriptions();
   }
   weather_provider_ = std::make_unique<data::WeatherProvider>();
+  // 仅显式天气验收允许固定响应，报告中单独标识来源。
+  if (!options_.test_weather_dir.empty()) {
+    std::string fixture;
+    if (path::ReadFileToString(options_.test_weather_dir/L"forecast.json",512*1024,&fixture,nullptr)) {
+      weather_provider_->SetTransportForTesting([fixture](const std::string&,std::string* body,std::string*) {
+        *body=fixture;
+        return true;
+      });
+    }
+  }
   if (!weather_provider_->Start(
           [this](const std::shared_ptr<const data::WeatherSnapshot>&) {
             PostMessageW(message_window_, kMessageWeather, 0, 0);
@@ -699,6 +710,7 @@ bool App::Initialize() {
   }
   UpdateTrayTooltip();
 
+  SetTimer(message_window_, kTimerAttention, 180, nullptr);
   SetTimer(message_window_, kTimerDesktop, 5000, nullptr);
   // 首帧先使用实色回退；后台来源就绪后短周期推进，稳定后停止快速轮询。
   SetTimer(message_window_, kTimerWallpaper, 200, nullptr);
@@ -707,6 +719,22 @@ bool App::Initialize() {
   SetTimer(message_window_, kTimerAi, 100, nullptr);
   SetTimer(message_window_, kTimerSystem, 1000, nullptr);
   TickTimedWidgets(NowUnixMs());
+  if (options_.workspace) OpenWorkspace(options_.workspace);
+  if (!options_.capture_workspaces.empty()) {
+    std::filesystem::create_directories(options_.capture_workspaces);
+    for (int page = 1; page <= 4; ++page) {
+      OpenWorkspace(page);
+      ui::Window* views[] = {calendar_window_.get(), todo_window_.get(), notes_window_.get(), clock_window_.get()};
+      auto* view = views[page - 1];
+      if (!view || !view->hwnd()) continue;
+      view->SetTheme(ui::ThemePreference::kDark, settings_.ui_accent);
+      RedrawWindow(view->hwnd(), nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+      std::string failure;
+      if (!CaptureGdiWindowPng(view->hwnd(), options_.capture_workspaces /
+          (std::to_wstring(page) + L".png"), &failure)) LogWarn("workspace.capture", {{"error", failure}});
+      ShowWindow(view->hwnd(), SW_HIDE);
+    }
+  }
   if (options_.exit_after_ms > 0) {
     SetTimer(message_window_, kTimerExit, static_cast<UINT>(options_.exit_after_ms), nullptr);
   }
@@ -812,6 +840,7 @@ bool App::InitializeUserState() {
   if (!EnsureWidgetContentIds(&config_, &error)) {
     LogWarn("config.content_ids.failed", {{"error", error}});
   }
+  ImportSchedules();
   LoadTemplates();
   return true;
 }
@@ -886,7 +915,7 @@ bool App::EnsureWidgetContentIds(config::AppConfig* candidate, std::string* erro
       // Only a brand-new widget (empty reference) receives a note. A reference
       // to a note that is in the recycle bin must stay missing so restoring the
       // note brings it back instead of silently creating a second note.
-      if (widget.note_id.empty()) {
+      if (widget.note_id.empty() && !widget.recent_notes) {
         if (note_id.empty() && !content_.notes().empty()) note_id = content_.notes().front().id;
         if (note_id.empty()) {
           std::string created;
@@ -1289,6 +1318,9 @@ config::Widget App::MakeNewWidget(config::WidgetType type) const {
       widget.weather_unit = "celsius";
       widget.weather_refresh_minutes = 10;
       break;
+    case config::WidgetType::kSmartStack:
+      widget.settings_json = R"({"children":[{"id":"morning","type":"weather","settings":{"location":"上海","latitude":31.2304,"longitude":121.4737}},{"id":"plan","type":"schedule","settings":{}},{"id":"tasks","type":"todo","settings":{}},{"id":"evening","type":"clock","settings":{}}]})";
+      break;
     case config::WidgetType::kGlass:
       // 玻璃参数保存在 settings_json，逐键校验；默认跟随系统壁纸。
       widget.settings_json =
@@ -1298,7 +1330,7 @@ config::Widget App::MakeNewWidget(config::WidgetType type) const {
       widget.max_fps = 0.5;
       break;
     case config::WidgetType::kSlideshow:
-      widget.settings_json = "{\"fit\":\"contain\",\"interval_seconds\":30}";
+      widget.settings_json = "{\"fit\":\"cover\",\"interval_seconds\":30}";
       widget.max_fps = 0.2;
       break;
     case config::WidgetType::kDice:
@@ -1418,8 +1450,26 @@ bool App::ApplyCandidatePlacement(config::AppConfig* candidate, const std::strin
   return true;
 }
 
+// 仅应用于新建实例和对应预览，不改写用户已保存的形态或绑定。
+static void ApplyLibraryStyle(config::Widget& card,const std::string& style) {
+  if (style.empty()) return;
+  using Type = config::WidgetType;
+  if (card.type == Type::kWeather) card.weather_view = style;
+  else if (card.type == Type::kClock) {
+    card.clock_face = style;
+    if (style=="ticks") {
+      card.clock_show_date = false;
+      card.clock_show_weekday = false;
+      card.clock_show_seconds = false;
+    }
+  } else if (card.type == Type::kNote) card.recent_notes = style=="recent";
+  else if (card.type == Type::kAnalogClock && style=="world")
+    card.settings_json=R"({"world":true})";
+  else card.alternate_style = style=="alt";
+}
+
 bool App::AddWidgetOnScreen(config::WidgetType type, const std::string& screen_id,
-                            const layout::Span& span, std::string* error) {
+                            const layout::Span& span, std::string* error, const std::string& style) {
   if (config_.widgets.size() >= 64) {
     if (error) *error = i18n::T(i18n::S::kDeskMaxWidgets);
     return false;
@@ -1429,13 +1479,14 @@ bool App::AddWidgetOnScreen(config::WidgetType type, const std::string& screen_i
     return false;
   }
   config::Widget widget = MakeNewWidget(type);
+  ApplyLibraryStyle(widget,style);
   const std::string target_screen = screen_id.empty() ? widget.screen_id : screen_id;
   layout::Placement placement;
   if (!layout_service::FirstFitFor(config_, target_screen, "main", span,
                                    widget.id, &placement, error)) {
     return false;
   }
-  if (type == config::WidgetType::kNote) {
+  if (type == config::WidgetType::kNote && !widget.recent_notes) {
     std::string note_id;
     const content::Result result = content_.CreateNote("", "", &note_id);
     if (!result.ok() && !result.save_failed()) {
@@ -2630,6 +2681,9 @@ bool App::SetAutostart(bool enabled, std::string* error) {
 }
 
 void App::NotifyContentChanged() {
+  if (calendar_window_) calendar_window_->Refresh();
+  if (todo_window_) todo_window_->Refresh();
+  if (notes_window_) notes_window_->Refresh();
   RefreshScenes(false);
   if (panel_service_) panel_service_->RefreshAll();
   if (management_) management_->OnContentChanged();
@@ -2708,6 +2762,7 @@ void App::OpenNote(const std::string& note_id, bool read_only) {
       break;
     }
   }
+  if (!read_only) return OpenWorkspace(3, note_id);
   if (!note_editor_) note_editor_ = std::make_unique<NoteEditor>();
   std::string error;
   if (!note_editor_->Show(
@@ -3003,8 +3058,8 @@ void App::ToggleWeatherPanel(const std::string& widget_id, const std::string& ch
   spec.anchor = window->window_rect();
   spec.work_area = monitor_info.rcWork;
   spec.dpi = GetDpiForWindow(window->hwnd());
-  spec.width_px = MulDiv(460, static_cast<int>(spec.dpi), 96);
-  spec.height_px = MulDiv(560, static_cast<int>(spec.dpi), 96);
+  spec.width_px = std::min<int>(monitor_info.rcWork.right - monitor_info.rcWork.left, MulDiv(1048, static_cast<int>(spec.dpi), 96));
+  spec.height_px = std::min<int>(monitor_info.rcWork.bottom - monitor_info.rcWork.top, MulDiv(760, static_cast<int>(spec.dpi), 96));
   data::WeatherRequest request;
   request.latitude = widget->weather_latitude;
   request.longitude = widget->weather_longitude;
@@ -3014,19 +3069,19 @@ void App::ToggleWeatherPanel(const std::string& widget_id, const std::string& ch
   const std::string accent = settings_.ui_accent;
   auto factory = [this, request, theme, accent, widget_id, child_route] {
     auto panel = std::make_unique<WeatherPanel>(
-        weather_provider_.get(), request, theme, accent,
+        weather_provider_.get(), request, theme, accent, options_.data_dir / L"weather-cities.json",
         [this, widget_id, child_route](const data::WeatherRequest& updated) {
           const config::Widget* current = config_.FindWidget(widget_id);
-          if (!current) return;
+          if (!current) return false;
           config::Widget copy = *current;
           if (!child_route.empty()) {
             config::Widget current_child;
             std::string resolved;
             if (!widget::ResolveContainerChild(*current, child_route, &current_child, &resolved,
-                                               nullptr)) return;
+                                               nullptr)) return false;
             json::Document settings;
             if (!json::Document::Parse(current_child.settings_json, json::Limits{}, &settings,
-                                       nullptr)) return;
+                                       nullptr)) return false;
             cJSON* root = settings.root();
             const auto set_number = [root](const char* name, double value) {
               cJSON_DeleteItemFromObjectCaseSensitive(root, name);
@@ -3043,10 +3098,8 @@ void App::ToggleWeatherPanel(const std::string& widget_id, const std::string& ch
             set_text("location", updated.location);
             current_child.settings_json = json::PrintUnformatted(root);
             std::string error;
-            if (widget::PersistContainerChild(&copy, current_child, &error)) {
-              if (!ApplyWidget(copy, &error)) LogWarn("weather.panel.save_failed", {{"error", error}});
-            }
-            return;
+            if (!widget::PersistContainerChild(&copy, current_child, &error)) return false;
+            return ApplyWidget(copy, &error);
           }
           copy.weather_latitude = updated.latitude;
           copy.weather_longitude = updated.longitude;
@@ -3056,8 +3109,37 @@ void App::ToggleWeatherPanel(const std::string& widget_id, const std::string& ch
           std::string error;
           if (!ApplyWidget(copy, &error)) {
             LogWarn("weather.panel.save_failed", {{"error", error}});
+            return false;
           }
+          return true;
         });
+    // 拖放在目标显示器上一次性提交新卡与城市，避免写入中间默认城市。
+    panel->create_card = [this](const data::WeatherRequest& city, POINT pt) {
+      if (config_.widgets.size()>=64) return false;
+      const auto monitors=window::EnumerateMonitors();
+      for (const auto& monitor:monitors) {
+        if (!PtInRect(&monitor.work,pt)) continue;
+        auto card=MakeNewWidget(config::WidgetType::kWeather);
+        card.weather_latitude=city.latitude;
+        card.weather_longitude=city.longitude;
+        card.weather_location=city.location;
+        card.weather_unit=city.unit;
+        card.weather_refresh_minutes=city.refresh_minutes;
+        auto screen=layout_service::ScreenIdFor(monitor);
+        layout::Placement placement;
+        std::string failure;
+        if (!layout_service::FirstFitFor(config_,screen,"main",widget::DefaultSpan(card.type),
+                                         card.id,&placement,&failure)) return false;
+        auto candidate=config_;
+        candidate.widgets.push_back(card);
+        if (!ApplyCandidatePlacement(&candidate,card.id,screen,"main",placement,&failure) ||
+            !CommitConfig(candidate,&failure)) return false;
+        ApplyConfigDiff(config_);
+        NotifyContentChanged();
+        return true;
+      }
+      return false;
+    };
     weather_panel_ = panel.get();
     return panel;
   };
@@ -3135,8 +3217,14 @@ bool App::RunWeatherAcceptance(const std::filesystem::path& directory,
                          (directory / L"weather-card.png").wstring(), &capture_error);
     }
   }
+  ToggleWeatherPanel(weather->id);
+  if (!weather_panel_ || !weather_panel_->CaptureLayouts(render_device_.dwrite_factory(),directory,error))
+    return false;
+  panel_service_->Close(weather->id,"weather");
+  if (weather_panel_->open()) return false;
+  const bool fixture=std::filesystem::exists(directory/L"forecast.json",ec);
   const std::string result =
-      "{\"ok\":true,\"status\":\"VERIFIED\",\"location\":\"" +
+      "{\"ok\":true,\"status\":\"VERIFIED\",\"source\":\"" + std::string(fixture?"fixture":"network")+"\",\"location\":\"" +
       JsonEscape(snapshot->location) + "\",\"temperature\":" +
       FormatDouble(snapshot->temperature, 2) + ",\"code\":" +
       std::to_string(snapshot->code) + ",\"hourly\":" +
@@ -3804,9 +3892,10 @@ void App::UpdateWidgetPreviewSize(config::Widget* draft) const {
 
 // 功能：用所选屏幕的实际网格尺寸和固定快照预览新组件，绘制期间只读。
 LibraryPreview App::BuildLibraryPreview(config::WidgetType type, const std::string& screen_id,
-                                        const layout::Span& span) const {
+                                        const layout::Span& span, const std::string& style) const {
   if (!widget::Supports(type, span)) return {};
   config::Widget draft = MakeNewWidget(type);
+  ApplyLibraryStyle(draft,style);
   if (!screen_id.empty()) draft.screen_id = screen_id;
   draft.span_columns = span.columns;
   draft.span_rows = span.rows;
@@ -3814,6 +3903,7 @@ LibraryPreview App::BuildLibraryPreview(config::WidgetType type, const std::stri
   draft.height = 68 * span.rows - 8;
   UpdateWidgetPreviewSize(&draft);
 
+  if (type == config::WidgetType::kText && draft.text.empty()) draft.text = i18n::T(i18n::S::kTypeText);
   draft.note_id = "sample-note";
   draft.list_id = "sample-list";
   const bool chinese = i18n::CurrentLocale() == i18n::Locale::kZhCN;
@@ -3912,7 +4002,25 @@ scene::Scene App::BuildSceneForConfig(const config::Widget& value,
   context.content = &content_;
   context.settings = &settings_;
   context.now_unix_ms = NowUnixMs();
-  if (widget->type == config::WidgetType::kStack || widget->type == config::WidgetType::kGroup) {
+  std::optional<config::Widget> focus_view;
+  if (clock_loaded_ && !id.empty() && id == shared_stopwatch_) {
+    if (const auto* sw = time_session_.FindSession("stopwatch")) {
+      context.stopwatch_elapsed = time_session_.ElapsedMs(*sw, context.now_unix_ms);
+      context.stopwatch_running = sw->state == runtime::SessionState::kRunning;
+    }
+  }
+  if (clock_loaded_ && !id.empty() && id == shared_focus_) {
+    if (const auto* focus = time_session_.FindSession("focus")) {
+      focus_view = value;
+      focus_view->pomodoro_running = focus->state == runtime::SessionState::kRunning;
+      focus_view->pomodoro_phase = focus->phase;
+      focus_view->pomodoro_deadline_unix_ms = focus->deadline_unix_ms;
+      focus_view->pomodoro_remaining_ms = time_session_.RemainingMs(*focus, context.now_unix_ms);
+      focus_view->pomodoro_completed_rounds = focus->round;
+      context.widget = widget = &*focus_view;
+    }
+  }
+  if (config::IsStack(widget->type) || widget->type == config::WidgetType::kGroup) {
     context.build_child = [this](const config::Widget& child) {
       widget::BuildResult result;
       result.scene = BuildSceneForConfig(child, &result.hits, &result.next_update_ms);
@@ -4493,13 +4601,11 @@ void App::HandleWidgetAction(window::WidgetWindow* window, const std::string& ac
     menu.Show(nullptr, point, std::move(rows), !WidgetUsesLightTheme(), true);
     return;
   }
-  if (action == "schedule.manage" || action == "launch.configure") {
+  if (SharedTimerAction(widget_id, action)) return;
+  if (action == "schedule.manage" || action == "date.open") return OpenWorkspace(1);
+  if (action == "launch.configure") {
     OpenManagerForWidget(widget_id);
     if (management_) management_->FocusContentTab();
-    return;
-  }
-  if (action == "date.open") {
-    ToggleTodoPanel(widget_id, nullptr, calendar::FormatDate(calendar::TodayLocal()));
     return;
   }
   // 0.2.0 组件：先应用进程内状态转换（计时/游戏/习惯等），再处理系统动作。
@@ -5047,8 +5153,29 @@ void App::RefreshSystemServices() {
   if (!audio_service_ && !media_service_ && !folder_service_ && !clipboard_service_) return;
   std::vector<config::Widget> active_widgets;
   const auto now = NowUnixMs();
-  for (const auto& widget : config_.widgets) {
+  bool watch_media = false;
+  for (auto& widget : config_.widgets) {
     if (widget.placement != "placed" || !widget.enabled) continue;
+    if (widget.type == config::WidgetType::kSmartStack && media_service_) {
+      json::Document doc;
+      bool subscribed = false;
+      if (json::Document::Parse(widget.settings_json, json::Limits{}, &doc, nullptr)) {
+        const cJSON* items = cJSON_GetObjectItemCaseSensitive(doc.root(), "children");
+        const cJSON* item = nullptr;
+        cJSON_ArrayForEach(item, items) {
+          const auto* type = cJSON_GetObjectItemCaseSensitive(item, "type");
+          if (cJSON_IsString(type) && std::string_view(type->valuestring) == "media")
+            subscribed = true;
+        }
+      }
+      watch_media |= subscribed;
+      const auto playback = media_service_->Snapshot();
+      const bool playing = subscribed && playback && playback->has_session && playback->playing;
+      if (widget.stack_media_playing != playing) {
+        widget.stack_media_playing = playing;
+        if (auto* card = FindWindowById(widget.id)) card->RequestRender(0);
+      }
+    }
     active_widgets.push_back(widget);
     auto children = widget::VisibleContainerChildren(widget, now);
     for (auto& child : children) {
@@ -5058,7 +5185,7 @@ void App::RefreshSystemServices() {
   }
   bool desktop_controls_needed = false;
   bool audio_needed = false;
-  bool media_needed = false;
+  bool media_needed = watch_media;
   bool history_needed = false;
   bool clipboard_enabled = false;
   std::vector<std::string> folder_paths;
@@ -5648,6 +5775,11 @@ void App::ShowTrayMenu(POINT point) {
   }
   std::vector<ui::MenuItem> items;
   items.push_back({L(S::kTrayOpenManager), L"", static_cast<int>(TrayCommand::kOpenManager)});
+  items.push_back({L(S::kCalWindowTitle), L"", 5101});
+  items.push_back({L(S::kTodoWindowTitle), L"", 5102});
+  items.push_back({L(S::kNotesWindowTitle), L"", 5103});
+  items.push_back({i18n::CurrentLocale() == i18n::Locale::kZhCN ? L"快速记录" : L"Quick note", L"", 5105});
+  items.push_back({L(S::kClockWindowTitle), L"", 5104});
   ui::MenuItem add;
   add.label = L(S::kMenuAddWidget);
   add.submenu = std::move(add_items);
@@ -5680,6 +5812,12 @@ void App::ShowTrayMenu(POINT point) {
                                 settings_.ui_theme == "dark" ||
                                     (settings_.ui_theme.empty() && config_.theme.id != "light"));
   if (command == 0) return;
+  if (command == 5105) {
+    OpenWorkspace(3);
+    if (notes_window_ && notes_window_->hwnd()) notes_window_->NewNote();
+    return;
+  }
+  if (command >= 5101 && command <= 5104) return OpenWorkspace(command - 5100);
   if (command >= kMenuAddWidgetBase &&
       command < kMenuAddWidgetBase + static_cast<int>(sizeof(types) / sizeof(types[0]))) {
     std::string error;
@@ -5709,13 +5847,44 @@ void App::ShowWidgetContextMenu(HWND owner, const std::string widget_id, POINT p
       widget->type == config::WidgetType::kTodo) {
     items.push_back({L(S::kMenuEditContent), L"", kMenuWidgetEditContent});
   }
-  if (widget->type == config::WidgetType::kWeather)
+  using Type = config::WidgetType;
+  if (widget->type == Type::kCalendar || widget->type == Type::kSchedule || widget->type == Type::kDate)
+    items.push_back({L(S::kCalWindowTitle), L"", 5101});
+  if (widget->type == Type::kClock || widget->type == Type::kStopwatch || widget->type == Type::kPomodoro)
+    items.push_back({L(S::kClockWindowTitle), L"", 5104});
+  constexpr const char* views[] = {"auto", "current", "hourly", "daily", "rain"};
+  if (widget->type == config::WidgetType::kWeather) {
+    const bool en = i18n::CurrentLocale() == i18n::Locale::kEnUS;
+    std::vector<ui::MenuItem> summary;
+    const auto current=weather_provider_?weather_provider_->Get(data::WeatherProvider::MakeKey(
+        widget->weather_latitude,widget->weather_longitude,widget->weather_unit)):nullptr;
+    if (current && (current->status==data::WeatherStatus::kReady || current->status==data::WeatherStatus::kStale)) {
+      std::wstring line=Utf8ToUtf16(widget->weather_location)+L"  "+
+          std::to_wstring(std::lround(current->temperature))+L"°  "+
+          Utf8ToUtf16(data::WeatherProvider::CodeText(current->code,!en));
+      if (current->status==data::WeatherStatus::kStale) line+=en?L" (Cached)":L"（缓存）";
+      summary.push_back({line,L"",0,true});
+      if (!current->daily.empty() && current->daily.front().slot==0)
+        summary.push_back({(en?L"High ":L"最高 ")+std::to_wstring(std::lround(current->daily_maximum))+
+            (en?L"°   Low ":L"°   最低 ")+std::to_wstring(std::lround(current->daily_minimum))+L"°",L"",0,true});
+    } else summary.push_back({en?L"No forecast":L"暂无预报",L"",0,true});
+    summary.push_back({en?L"Open weather":L"打开天气",L"",6145});
+    items.push_back({en?L"Weather summary":L"天气摘要",L"",0,false,false,false,std::move(summary)});
+    constexpr const wchar_t* zh_names[] = {L"自动", L"实况", L"逐小时", L"多日预报", L"降水与风速"};
+    constexpr const wchar_t* en_names[] = {L"Automatic", L"Current", L"Hourly", L"Daily", L"Rain and wind"};
+    std::vector<ui::MenuItem> choices;
+    for (int i = 0; i < 5; ++i)
+      choices.push_back({en ? en_names[i] : zh_names[i], L"", 6140 + i, false, widget->weather_view == views[i]});
+    items.push_back({en ? L"Weather view" : L"天气样式", L"", 0, false, false, false, std::move(choices)});
     items.push_back({L(S::kWeatherRefresh), L"", kRefreshForecast});
+  }
   items.push_back({L(S::kMenuEditSettings), L"", kMenuWidgetSettings});
   constexpr const char* modes[] = {"follow", "auto", "glass", "tinted", "solid", "plain"};
   const bool en_material = i18n::CurrentLocale() == i18n::Locale::kEnUS;
   constexpr const wchar_t* en_labels[] = {L"Follow global", L"Automatic", L"Liquid glass", L"Tinted glass", L"Solid", L"Gaussian blur"};
   constexpr const wchar_t* zh_labels[] = {L"\u8ddf\u968f\u5168\u5c40", L"\u81ea\u52a8", L"\u6db2\u6001\u73bb\u7483", L"\u4e3b\u9898\u73bb\u7483", L"\u5b9e\u8272", L"\u9ad8\u65af\u6a21\u7cca"};
+  if (widget->panel)
+    items.push_back({en_material ? L"Glass when desktop is inactive" : L"桌面失焦时使用单色玻璃", L"", 6097, false, widget->focus_glass});
   std::vector<ui::MenuItem> materials;
   for (int i = 0; i < 6; ++i)
     materials.push_back({en_material ? en_labels[i] : zh_labels[i], L"", 6090 + i, false, widget->material == modes[i]});
@@ -5769,21 +5938,32 @@ void App::ShowWidgetContextMenu(HWND owner, const std::string widget_id, POINT p
   }
   widget = config_.FindWidget(widget_id);
   if (!widget) return;
-  if (command >= 6090 && command <= 6096) {
+  if (command >= 6090 && command <= 6097) {
     config::Widget copy = *widget;
-    if (command == 6096) copy.recent_notes = !copy.recent_notes;
+    if (command == 6097) copy.focus_glass = !copy.focus_glass;
+    else if (command == 6096) copy.recent_notes = !copy.recent_notes;
     else copy.material = modes[command - 6090];
     std::string error;
     if (!ApplyWidget(copy, &error)) LogWarn("widget.style.failed", {{"error", error}});
     return;
   }
+  if (command >= 6140 && command <= 6144 && widget->type == config::WidgetType::kWeather) {
+    auto updated = *widget;
+    updated.weather_view = views[command - 6140];
+    std::string failure;
+    if (!ApplyWidget(updated, &failure)) LogWarn("weather.view.failed", {{"error",failure}});
+    return;
+  }
+  if (command==6145 && widget->type==config::WidgetType::kWeather) { ToggleWeatherPanel(widget_id); return; }
   if (command == kRefreshForecast) { RequestWeatherFor(*widget, true); return; }
+  if (command == 5101) return OpenWorkspace(1);
+  if (command == 5104) return OpenWorkspace(4, widget->type == Type::kPomodoro ? "focus" :
+      widget->type == Type::kStopwatch ? "stopwatch" : "");
   if (command == kMenuWidgetEditContent) {
     if (widget->type == config::WidgetType::kNote) {
       OpenNote(widget->note_id, widget->content_readonly);
     } else if (widget->type == config::WidgetType::kTodo) {
-      OpenManagerForWidget(widget_id);
-      if (management_) management_->FocusContentTab();
+      OpenWorkspace(2, widget->list_id);
     }
     return;
   }
@@ -5861,6 +6041,7 @@ void App::RequestExit() {
 }
 
 bool App::ConfirmDiscardOrSaveDrafts() {
+  if (notes_window_ && !notes_window_->CommitPending()) return false;
   // 保存失败时保持运行和草稿；只有成功或用户明确放弃才继续。
   if (inline_note_editor_ && inline_note_editor_->active()) {
     if (!inline_note_editor_->CommitPending()) {
@@ -6123,6 +6304,7 @@ void App::ShowNotification(const std::wstring& title, const std::wstring& body) 
 }
 
 void App::TickTimedWidgets(int64_t now_ms) {
+  TickWorkspace(now_ms);
   last_tick_wall_ms_ = now_ms;
   config::AppConfig candidate = config_;
   bool changed = false;
@@ -6147,10 +6329,11 @@ void App::TickTimedWidgets(int64_t now_ms) {
       changed = true;
       continue;
     }
-    if (widget.type == config::WidgetType::kStack || widget.type == config::WidgetType::kGroup) {
+    if (config::IsStack(widget.type) || widget.type == config::WidgetType::kGroup) {
       changed |= widget::AdvanceContainerTimers(widget, now_ms);
       continue;
     }
+    if (clock_loaded_ && widget.id == shared_focus_) continue;
     if (!widget::AdvancePomodoro(widget, now_ms)) continue;
     notifications.emplace_back(Utf8ToUtf16(i18n::T(i18n::S::kPomodoroNotifyTitle)),
                                Utf8ToUtf16(i18n::T(i18n::S::kPomodoroNotifyBody)));
@@ -6529,7 +6712,8 @@ LRESULT App::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam
     case kMessageWeather:
       // 天气工作线程只投递合并通知；这里读取已发布快照并重绘本地卡片/面板。
       for (auto& window : windows_) {
-        if (window->config().type == config::WidgetType::kWeather) {
+        if (window->config().type == config::WidgetType::kWeather || config::IsStack(window->config().type) ||
+            window->config().type == config::WidgetType::kGroup) {
           window->RequestRender(0);
         }
       }
@@ -6580,6 +6764,36 @@ LRESULT App::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam
       }
       break;
     case WM_TIMER:
+      if (wparam == kTimerAttention) {
+        HWND active = GetForegroundWindow();
+        if (!active) return 0;
+        wchar_t name[128]{};
+        GetClassNameW(active, name, 128);
+        if (!wcscmp(name, L"Shell_TrayWnd") || !wcscmp(name, L"Shell_SecondaryTrayWnd") ||
+            !wcscmp(name, L"#32768")) return 0;
+        bool desktop = active == GetShellWindow() || !wcscmp(name, L"WorkerW") ||
+                       !wcscmp(name, L"Progman") || IsIconic(active);
+        for (const auto& card : windows_)
+          if (active == card->hwnd() || IsChild(card->hwnd(), active)) desktop = true;
+        for (auto it = active_by_monitor_.begin(); it != active_by_monitor_.end();) {
+          HWND tracked = it->second;
+          if (!IsWindowVisible(tracked) || IsIconic(tracked) ||
+              MonitorFromWindow(tracked, MONITOR_DEFAULTTONULL) != it->first)
+            it = active_by_monitor_.erase(it);
+          else ++it;
+        }
+        if (desktop) {
+          POINT cursor{};
+          if (active != last_focus_ && GetCursorPos(&cursor))
+            active_by_monitor_.erase(MonitorFromPoint(cursor, MONITOR_DEFAULTTONULL));
+        } else if (HMONITOR screen = MonitorFromWindow(active, MONITOR_DEFAULTTONULL)) {
+          active_by_monitor_[screen] = active;
+        }
+        last_focus_ = active;
+        for (auto& card : windows_)
+          card->SetAttentionAway(active_by_monitor_.count(MonitorFromWindow(card->hwnd(), MONITOR_DEFAULTTONULL)) != 0);
+        return 0;
+      }
       if (wparam == kTimerWallpaper) {
         // 只在这里推进来源和 GPU 纹理，绘制回调不再触发查询、解码或模糊。
         if (RefreshWallpaperState()) {
@@ -6997,6 +7211,7 @@ void App::Shutdown() {
     panel_service_.reset();
   }
   if (message_window_) {
+    KillTimer(message_window_, kTimerAttention);
     KillTimer(message_window_, kTimerDesktop);
     KillTimer(message_window_, kTimerWallpaper);
     KillTimer(message_window_, kTimerWeather);
@@ -7183,6 +7398,16 @@ bool ParseCommandLine(int argc, wchar_t** argv, AppOptions* options, std::string
       options->ai_self_test = true;
     } else if (arg == L"--ai-probe-self-test") {
       options->ai_probe_self_test = true;
+    } else if (arg == L"--capture-workspaces") {
+      if (!next_path(&options->capture_workspaces)) return false;
+    } else if (arg == L"--calendar") {
+      options->workspace = 1;
+    } else if (arg == L"--todo") {
+      options->workspace = 2;
+    } else if (arg == L"--notes") {
+      options->workspace = 3;
+    } else if (arg == L"--clock") {
+      options->workspace = 4;
     } else if (arg == L"--capture-ui") {
       if (!next_path(&options->capture_ui_dir)) return false;
     } else if (arg == L"--capture-widgets") {

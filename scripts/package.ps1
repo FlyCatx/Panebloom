@@ -277,6 +277,10 @@ process: ``plugin_worker.exe`` does.
 
 ## Behavior notes
 
+- Open calendar, tasks, notes and clock from the tray. Dated tasks appear on the calendar.
+- Back up your data directory before upgrading. Content is saved in schema v3.
+  Restore the original backup if returning to an older release.
+
 - Desktop widgets draw a Gaussian-blurred copy of the system wallpaper with a
   translucent deep blue-black scrim; the management center and editor shell stay
   solid. No Mica, acrylic, private DWM API or live desktop capture is used.
@@ -289,6 +293,10 @@ process: ``plugin_worker.exe`` does.
 - Plugin isolation is a process/Job fault boundary, not a security sandbox.
 
 ## Known limitations
+
+- Reminders require the application to be running. Clock sharing covers the first
+  top-level stopwatch and focus widgets. Notes support file attachments and line
+  formatting, with no inline table or embedded image editor.
 
 Windows 10 22H2 build 19045 is the primary test machine. Windows 11 24H2,
 Windows 10 1809, real GPU driver removal, screen-reader speech and IME candidate

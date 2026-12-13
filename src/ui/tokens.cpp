@@ -161,6 +161,15 @@ bool ParseDocument(const cJSON* root, Tokens* tokens, std::string* error) {
     }
   }
 
+  if (const auto* weather = cJSON_GetObjectItemCaseSensitive(root,"weather_panel")) {
+    auto& style=tokens->weather;
+    ReadNumber(weather,"city",18,26,&style.city);
+    ReadNumber(weather,"temperature",42,58,&style.temperature);
+    ReadNumber(weather,"extremes",24,36,&style.extremes);
+    ReadNumber(weather,"radius",8,24,&style.radius);
+    ReadColorObject(weather,"panel",&style.panel,nullptr);
+    ReadColorObject(weather,"accent",&style.accent,nullptr);
+  }
   const cJSON* card = cJSON_GetObjectItemCaseSensitive(root, "widget_card");
   if (cJSON_IsObject(card)) {
     auto& style = tokens->widget_card;

@@ -683,6 +683,29 @@ TEST_CASE(LiveWallpaperInjectedFramesFeedGlassSampling) {
   CHECK(render(&dark_pixels, true));
   CHECK(average_luma(bright_pixels) > average_luma(dark_pixels) + 40.0);
   CHECK(backdrop.live_active());
+  // 低分辨率兼容帧左右亮度相反，检验源框坐标与 GPU 放大路径。
+  std::vector<uint8_t> halves(32*32*4,255);
+  for (int y=0;y<32;++y) for (int x=0;x<16;++x)
+    for (int c=0;c<3;++c) halves[(y*32+x)*4+c]=0;
+  CHECK(backdrop.InjectLiveFrameForTesting(halves,32,32));
+  auto half_luma=[&](LONG x) {
+    UINT width=0,height=0;
+    std::vector<uint8_t> output;
+    const bool ok=surface->DrawCallbackAndCapture(
+        [&](ID2D1RenderTarget* target,std::string* failure) {
+          target->Clear(D2D1::ColorF(0,0,0,0));
+          return backdrop.DrawGlass(target,RECT{x,0,x+32,64},96,32,64,6,params,failure);
+        },&output,&width,&height,&error);
+    if (!ok) return -1.;
+    // 仅统计卡片内部，排除交换链中未绘制的右半区和透明圆角。
+    double sum=0;
+    for (UINT y=8;y<56;++y) for (UINT col=8;col<24;++col)
+      sum+=output[(y*width+col)*4+1];
+    return sum/(48*16);
+  };
+  const auto left=half_luma(0),right=half_luma(32);
+  std::printf("GPU crop left=%.2f right=%.2f %s\n",left,right,error.c_str());
+  CHECK(left>=0 && right>left+20);
   surface.reset();
   DestroyWindow(hwnd);
   backdrop.Shutdown();

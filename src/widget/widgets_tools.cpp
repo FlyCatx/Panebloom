@@ -10,6 +10,7 @@
 #include <ctime>
 #include <map>
 
+#include "calendar/calendar_model.h"
 #include "common/json.h"
 #include "cJSON.h"
 #include "ai/ai_service.h"
@@ -136,7 +137,7 @@ BuildResult BuildSearch(const UiContext& context) {
   const Settings settings(*context.widget);
   const std::string query = settings.GetString("query", "", 64);
   const std::string folded_query = ToLowerAscii(query);
-  const double padding = 12.0;
+  const double padding = context.rows == 1 ? std::clamp((context.height - 32) / 2, 4.0, 14.0) : 12.0;
   if (context.columns == 1 && context.rows == 1) {
     const double icon_size = std::min(context.width, context.height) * 0.36;
     AddSvgIcon(&result.scene, (context.width - icon_size) / 2, context.height * 0.29,
@@ -254,7 +255,7 @@ BuildResult BuildSlideshow(const UiContext& context) {
     const double h = context.height, w = context.width;
     const double d = std::min(38.0, w * .22);
     const double x = w - d - 12, y = h - d - 12;
-    AddRoundRect(&result.scene, 0, 0, w, h, std::min({26.0, w * .5, h * .5}), RGBA(0x00000000));
+    AddRoundRect(&result.scene, 0, h*.45, w, h*.55, .1, RGBA(0x00000000));
     result.scene.commands.back().gradient = true;
     result.scene.commands.back().gradient_end = RGBA(0x000000A0);
     const auto title = directory.substr(directory.find_last_of("/\\") + 1);
@@ -304,6 +305,12 @@ int QuoteIndexFor(int64_t now_ms, int offset) {
   return static_cast<int>(((day % count) + count + offset) % count);
 }
 
+// 功能：从快照时间生成本地日期，供每日一句和双语例句共用。
+std::string CardDate(int64_t now_ms) {
+  const auto stamp = FormatLocalDateTimeMs(now_ms, false);
+  return stamp.size() >= 10 ? stamp.substr(0, 10) : std::string{};
+}
+
 BuildResult BuildQuote(const UiContext& context) {
   BuildResult result;
   AddPanel(context, &result);
@@ -312,6 +319,21 @@ BuildResult BuildQuote(const UiContext& context) {
   const int index = QuoteIndexFor(context.now_ms, offset);
   const Quote& quote = kQuotes[index];
   const double padding = 14.0;
+  if (context.width >= 140 && context.height >= 108) {
+    const auto date = CardDate(context.now_ms);
+    const double width = context.width - 2 * padding;
+    AddCardText(&result, context, padding, 9, width - 30, 22, date, 12, 500, ThemeText(context));
+    AddCardText(&result, context, context.width - 46, 8, 32, 26, "”", 26, 700, ThemeAccent(context), "right");
+    AddText(&result.scene, padding, 32, width, context.height - 68, quote.text,
+            context.width > 260 ? 20 : 16, 600, ThemeText(context), "left", true);
+    AddCardText(&result, context, padding, context.height - 31, width - 36, 20,
+                std::string("— ") + quote.source, 11, 400, ThemeMuted(context));
+    AddCircle(&result.scene, context.width-25,context.height-23,16,RGBA(0x93A9FF70));
+    AddSvgIcon(&result.scene,context.width-33,context.height-31,16,16,"refresh",ThemeText(context));
+    AddHit(&result, 0, 0, context.width, context.height, "quote.next", i18n::T(i18n::S::kQuoteNext));
+    result.next_update_ms = 60000;
+    return result;
+  }
   const double text_height = context.height - padding * 2 - (context.rows == 1 ? 0 : 22);
   AddText(&result.scene, padding, padding, context.width - 2 * padding, text_height, quote.text,
           context.rows == 1 ? 12.0 : 16.0, 550, ThemeText(context),
@@ -644,7 +666,25 @@ BuildResult BuildColorPicker(const UiContext& context) {
   return result;
 }
 
-// ---- 翻译 ----
+// 功能：无输入时使用本地词例，离线可读，不写入用户翻译记录。
+struct WordCard {
+  const char* word;
+  const char* pronunciation;
+  const char* meaning;
+  const char* sentence;
+  const char* translation;
+};
+constexpr WordCard kWords[] = {
+    {"mineral", "/ˈmɪnərəl/", "n. 矿物，矿物质", "Salt is a common mineral.", "盐是一种常见的矿物。"},
+    {"feasible", "/ˈfiːzəbl/", "adj. 可行的", "Is the plan feasible?", "这个计划可行吗？"},
+    {"luxury", "/ˈlʌkʃəri/", "n. 奢侈，奢侈品", "Quiet is a luxury here.", "在这里，安静是一种奢侈。"},
+    {"breeze", "/briːz/", "n. 微风", "A breeze lifted the curtain.", "微风掀起了窗帘。"},
+    {"wander", "/ˈwɒndə/", "v. 漫步，闲逛", "We wander along the river.", "我们沿着河边漫步。"},
+    {"glow", "/ɡləʊ/", "v. 发光", "The windows glow at dusk.", "黄昏时窗户透出光亮。"},
+    {"harbor", "/ˈhɑːrbər/", "n. 港口", "Boats fill the harbor.", "港口停满了船。"},
+};
+
+// 功能：按尺寸展示词例或真实会话，底部操作只绑定宿主支持的命令。
 BuildResult BuildTranslate(const UiContext& context) {
   BuildResult result;
   AddPanel(context, &result);
@@ -653,62 +693,81 @@ BuildResult BuildTranslate(const UiContext& context) {
   const std::string language = settings.GetString("target", "中文", 24);
   const std::string conversation = settings.GetString("conversation", "", 64);
   const ai::ChatView* view = static_cast<const ai::ChatView*>(context.ai_snapshot);
-  const bool busy = view && view->conversation_id == conversation &&
+  const bool busy = view && !conversation.empty() && view->conversation_id == conversation &&
                     (view->status == ai::ChatStatus::kConnecting ||
                      view->status == ai::ChatStatus::kStreaming);
-  std::string output = settings.GetString("output", "", 4096);
-  if (view && view->conversation_id == conversation && !view->messages.empty() &&
+  std::string output = busy ? "" : settings.GetString("output", "", 4096);
+  if (view && !conversation.empty() && view->conversation_id == conversation && !view->messages.empty() &&
       (busy || view->status == ai::ChatStatus::kCompleted)) {
     const auto& last = view->messages.back();
     if (last.first == "assistant") output = last.second;
   }
   const bool configured = view && view->configured;
-  const double padding = 12.0;
-  AddHeader(context, &result, i18n::T(i18n::S::kTypeTranslate), language);
-  const double input_h = std::clamp((context.height - 2 * padding - 68) * .48, 16.0, 65.0);
-  AddRoundRect(&result.scene, padding, padding + 26, context.width - 2 * padding, input_h, 9,
-               RGBA(0x8888882A));
-  AddCardText(&result, context, padding + 8, padding + 26, context.width - 2 * padding - 16,
-              input_h, input.empty() ? i18n::T(i18n::S::kTranslateInput) : input, 11.5, 400,
-              input.empty() ? ThemeMuted(context) : ThemeText(context));
-  AddHit(&result, padding, padding + 26, context.width - 2 * padding, input_h, "translate.open",
-         i18n::T(i18n::S::kTranslateInput));
-  const double output_top = padding + 29 + input_h;
-  std::string shown_output = output;
-  scene::Color output_color = output.empty() ? ThemeMuted(context) : ThemeText(context);
-  if (!configured) {
-    shown_output = i18n::T(i18n::S::kAiNotConfigured);
-    output_color = ThemeMuted(context);
-  } else if (busy && shown_output.empty()) {
-    shown_output = i18n::T(i18n::S::kAiStateStreaming);
-    output_color = ThemeMuted(context);
-  } else if (view && view->conversation_id == conversation &&
-             view->status == ai::ChatStatus::kFailed) {
-    shown_output = view->error.empty() ? i18n::T(i18n::S::kAiStateFailed) : view->error;
-    output_color = RGBA(0xE05A5AFF);
+  const bool failed = view && !conversation.empty() && view->conversation_id == conversation &&
+                      view->status == ai::ChatStatus::kFailed;
+  const bool sample = input.empty() && output.empty() && !busy && !failed;
+  const auto date = CardDate(context.now_ms);
+  const int day = date.empty() ? 0 : std::atoi(date.c_str() + 8);
+  const auto& entry = kWords[day % std::size(kWords)];
+  const bool compact = context.columns <= 2;
+  const bool large = context.rows >= 4 && context.height >= 220;
+  const double pad = compact ? 10 : 14;
+  const double width = context.width - 2 * pad;
+  const double bar = compact ? 24 : 28;
+  const double bottom = context.height - pad - bar;
+  const auto ink = ThemeText(context);
+  const auto muted = ThemeMuted(context);
+  const auto blue = context.widget_light_mode ? RGBA(0x09688AFF) : RGBA(0x65CAF3FF);
+  const double title = large ? 36 : compact ? 22 : 28;
+  const double meta = pad + title;
+  const double body = meta + 17;
+  const double end = large && sample ? bottom - 94 : bottom - 4;
+  if (sample) {
+    for (int n = 0; n < 3; ++n)
+      AddLine(&result.scene, pad, pad + title * (.2 + n * .34), pad + width * .62,
+              pad + title * (.2 + n * .34), 1, RGBA(0x4DA8CA1B));
   }
-  const auto text = shown_output.empty() ? i18n::T(i18n::S::kTranslateResult) : shown_output;
-  const double output_height = context.height - output_top - 48;
-  if (output_height < 36) {
-    AddCardText(&result, context, padding, output_top, context.width - 2 * padding, output_height,
-                text, 12, 400, output_color);
-  } else {
-    AddText(&result.scene, padding, output_top, context.width - 2 * padding, output_height, text,
-            12, 400, output_color, "left", true);
+  AddCardText(&result, context, pad, pad, width, title, sample ? entry.word : FirstLine(input),
+              title * .86, 700, ink);
+  AddCardText(&result, context, pad, meta, width, 16,
+              sample ? entry.pronunciation : "→ " + language, 12, 450, muted);
+  if (failed) output = view->error.empty() ? i18n::T(i18n::S::kAiStateFailed) : view->error;
+  else if (busy && output.empty()) output = i18n::T(i18n::S::kAiStateStreaming);
+  else if (output.empty()) output = i18n::T(configured ? i18n::S::kTranslateResult : i18n::S::kAiNotConfigured);
+  if (sample || end - body < 34)
+    AddCardText(&result, context, pad, body, width, end - body,
+                sample ? entry.meaning : FirstLine(output), compact ? 12 : 15, 550, failed ? RGBA(0xEB6868FF) : ink);
+  else
+    AddText(&result.scene, pad, body, width, end - body, output, 13, 450,
+            failed ? RGBA(0xEB6868FF) : ink, "left", true);
+  if (large && sample) {
+    AddRoundRect(&result.scene, pad, end + 5, width, 81, 12, RGBA(0x49BBED13));
+    if (!date.empty()) {
+      AddCardText(&result, context, pad + 10, end + 8, 32, 25, date.substr(8), 22, 700, blue);
+      AddLine(&result.scene, pad + 43, end + 13, pad + 43, end + 29, 1, blue);
+      AddCardText(&result, context, pad + 50, end + 10, width - 60, 20, date.substr(0, 7), 11, 500, blue);
+    }
+    AddCardText(&result, context, pad + width - 36, end + 9, 26, 24, "”", 24, 700, blue, "right");
+    AddCardText(&result, context, pad + 10, end + 30, width - 20, 25, entry.sentence, 15, 600, ink);
+    AddCardText(&result, context, pad + 10, end + 55, width - 20, 20, entry.translation, 12, 400, muted);
   }
-  const double button_y = context.height - padding - 28;
-  AddRoundRect(&result.scene, padding, button_y, context.width - 2 * padding, 26, 8,
-               busy ? RGBA(0xE0555530) : RGBA(0x3B82F63A));
-  AddText(&result.scene, padding, button_y + 4, context.width - 2 * padding, 18,
-          !configured ? i18n::T(i18n::S::kCommonSettings)
-                      : (busy ? i18n::T(i18n::S::kAiStop) : i18n::T(i18n::S::kAiSend)),
-          11, 600, ThemeText(context), "center");
-  AddHit(&result, padding, button_y, context.width - 2 * padding, 26,
-         !configured ? "translate.settings" : (busy ? "translate.stop" : "translate.send"),
-         i18n::T(i18n::S::kAiSend));
-  if (!busy && configured) {
-    result.next_update_ms = 1000;
-  }
+  AddHit(&result, pad, pad, width, bottom - pad - 2, "translate.open", i18n::T(i18n::S::kTranslateInput));
+  const double action_width = compact ? 34 : 54;
+  const double field = width - action_width - 6;
+  AddRoundRect(&result.scene, pad, bottom, field, bar, 9, RGBA(0x39ACD421));
+  AddSvgIcon(&result.scene, pad + 6, bottom + (bar - 13) / 2, 13, 13, "search", blue);
+  AddCardText(&result, context, pad + 22, bottom, field - 25, bar,
+              i18n::T(compact ? i18n::S::kTypeTranslate : i18n::S::kTranslateOpen), 11, 500, blue);
+  AddHit(&result, pad, bottom, field, bar, "translate.open", i18n::T(i18n::S::kTranslateInput));
+  const auto label = i18n::T(busy ? i18n::S::kAiStop : !configured ? i18n::S::kCommonSettings :
+                             input.empty() ? i18n::S::kFieldInput : i18n::S::kAiSend);
+  const double button = pad + field + 6;
+  AddRoundRect(&result.scene, button, bottom, action_width, bar, 9, RGBA(0xF2796528));
+  AddCardText(&result, context, button + 2, bottom, action_width - 4, bar, label, 11, 600, ink, "center");
+  AddHit(&result, button, bottom, action_width, bar,
+         busy ? "translate.stop" : !configured ? "translate.settings" :
+         input.empty() ? "translate.open" : "translate.send", label);
+  result.next_update_ms = sample ? calendar::MillisecondsUntilNextLocalMidnight(context.now_ms) : 0;
   return result;
 }
 

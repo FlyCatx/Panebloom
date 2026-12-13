@@ -5,6 +5,7 @@
 #include <ctime>
 #include <string>
 
+#include "ai/ai_service.h"
 #include "app/scene_builder.h"
 #include "common/path.h"
 #include "common/time_util.h"
@@ -16,6 +17,8 @@
 #include "system/system_snapshots.h"
 #include "widget/widget_ui.h"
 #include "widget/registry.h"
+#include "window/card_material.h"
+#include "widget/lunar.h"
 
 using namespace dw;
 using namespace test;
@@ -81,6 +84,8 @@ TEST_CASE(RegisteredWidgetSpansProduceBoundedScenesAndActions) {
     for (const auto& span : definition.spans) {
       ++count;
       config::Widget card;
+      if (definition.type == config::WidgetType::kSmartStack)
+        card.settings_json = R"({"children":[{"type":"clock"},{"type":"date"}]})";
       card.id = definition.type_name;
       card.type = definition.type;
       card.type_name = definition.type_name;
@@ -118,7 +123,7 @@ TEST_CASE(RegisteredWidgetSpansProduceBoundedScenesAndActions) {
       if (!valid) defects += card.id + " " + layout::SpanName(span) + "\n";
     }
   }
-  CHECK_EQ(count, static_cast<size_t>(192));
+  CHECK_EQ(count, static_cast<size_t>(196));
   CHECK_EQ(defects, std::string());
 }
 
@@ -245,6 +250,39 @@ TEST_CASE(ConverterAcceptsInputFromEitherUnitSide) {
   CHECK(cJSON_IsNumber(value));
   CHECK(std::fabs((value ? value->valuedouble : 0.0) - 3000.0) < 1e-9);
   CHECK(!widget::ApplyStateAction(&widget, "conv.set-output:nan", &error));
+}
+
+TEST_CASE(WeatherCardViewRoundTrips) {
+  const auto dir = MakeConfigDir("weather-layout");
+  config::AppConfig cfg;
+  CHECK(LoadBody(dir,R"({"id":"wx","type":"weather","size":{"width":264,"height":128},"settings":{"view":"rain","location":"成都"}})", &cfg));
+  cfg.config_dir = dir;
+  cfg.schema_dir = test::SourceDir() / "schemas";
+  std::string error;
+  CHECK(config::Save(cfg, &error));
+  config::AppConfig restored;
+  CHECK(config::Load(dir,cfg.schema_dir,&restored).ok);
+  CHECK(restored.widgets.front().weather_view == "rain");
+  CHECK(!LoadBody(dir,R"({"id":"wx","type":"weather","size":{"width":264,"height":128},"settings":{"view":"bogus"}})", &cfg));
+}
+
+TEST_CASE(SmartStackPinAndManualPageSurviveRebuild) {
+  config::Widget smart;
+  smart.type = config::WidgetType::kSmartStack;
+  smart.type_name = "smart-stack";
+  smart.settings_json = R"({"index":0,"pinned":true,"children":[{"type":"clock"},{"type":"date"}]})";
+  CHECK(widget::FindByName("smart-stack") != nullptr);
+  const auto first = widget::VisibleContainerChildren(smart, 1893456000000LL);
+  CHECK(first.size() == 1 && first.front().type == config::WidgetType::kClock);
+  CHECK(widget::ApplyStateAction(&smart, "stack.next", nullptr));
+  const auto second = widget::VisibleContainerChildren(smart, 1893499200000LL);
+  CHECK(second.size() == 1 && second.front().type == config::WidgetType::kDate);
+  CHECK(widget::ApplyStateAction(&smart, "stack.pin", nullptr));
+  CHECK(smart.settings_json.find("false") != std::string::npos);
+  smart.settings_json = R"({"children":[{"type":"clock"},{"type":"media"}]})";
+  smart.stack_media_playing = true;
+  const auto playing = widget::VisibleContainerChildren(smart, 1893456000000LL);
+  CHECK(playing.size() == 1 && playing.front().type == config::WidgetType::kMedia);
 }
 
 TEST_CASE(ContainerChildrenKeepStableIdsSpansAndRotationDeadline) {
@@ -403,7 +441,7 @@ TEST_CASE(AutomaticMaterialHonorsWidgetOverrideAndOldGlobalSettings) {
   config::AppConfig cfg;
   CHECK(LoadBody(
       dir,
-      R"({"id":"sticky","type":"note","size":{"width":264,"height":128},"material":"tinted","alternate_style":true,"recent_notes":true,"background_color":"#234567AA","background_opacity":0.5})",
+      R"({"id":"sticky","type":"note","size":{"width":264,"height":128},"material":"tinted","alternate_style":true,"recent_notes":true,"focus_glass":false,"background_color":"#234567AA","background_opacity":0.5})",
       &cfg));
   cfg.config_dir = dir;
   cfg.schema_dir = test::SourceDir() / "schemas";
@@ -412,7 +450,7 @@ TEST_CASE(AutomaticMaterialHonorsWidgetOverrideAndOldGlobalSettings) {
   config::AppConfig restored;
   CHECK(config::Load(dir, cfg.schema_dir, &restored).ok);
   const auto& saved = restored.widgets.front();
-  CHECK(saved.material == "tinted" && saved.recent_notes && saved.alternate_style);
+  CHECK(saved.material == "tinted" && saved.recent_notes && !saved.focus_glass && saved.alternate_style);
   CHECK(saved.background_color == "#234567AA" && saved.background_opacity == 0.5);
 }
 
@@ -799,6 +837,32 @@ TEST_CASE(WeatherUsesDifferentContentForSquareWideAndTallCards) {
   check(1, 1, false, false);
   check(2, 1, true, false);
   check(1, 2, false, true);
+  snapshot.hourly.front().rain_chance = 65;
+  snapshot.wind_speed = 12;
+  for (const auto& view : {"current", "daily", "hourly", "rain"}) {
+    weather.weather_view = view;
+    for (auto span : widget::Find(config::WidgetType::kWeather)->spans) {
+      weather.span_columns = span.columns;
+      weather.span_rows = span.rows;
+      weather.width = span.columns * 68 - 8;
+      weather.height = span.rows * 68 - 8;
+      std::vector<widget::HitRegion> hits;
+      auto scene = app::BuildWidgetScene(context,&hits);
+      CHECK(!hits.empty() && hits.front().action == "weather.details");
+      for (const auto& cmd : scene.commands) {
+        if (cmd.op != scene::Op::kText) continue;
+        CHECK(cmd.x >= 0 && cmd.y >= 0 && cmd.x + cmd.width <= weather.width + .01 &&
+              cmd.y + cmd.height <= weather.height + .01);
+      }
+      if (span.columns == 2 && span.rows == 2) {
+        const std::string expected = weather.weather_view == "rain" ? "65%" :
+            weather.weather_view == "current" ? "19°C" :
+            weather.weather_view == "daily" ? "12-11" : "10:00";
+        CHECK(std::any_of(scene.commands.begin(),scene.commands.end(),
+                          [&](const auto& cmd){ return cmd.text == expected; }));
+      }
+    }
+  }
 }
 
 TEST_CASE(DateUsesSnapshotAndKeepsTheDayAsThePrimaryValue) {
@@ -831,6 +895,37 @@ TEST_CASE(DateUsesSnapshotAndKeepsTheDayAsThePrimaryValue) {
     return cmd.op == scene::Op::kSvgIcon;
   }));
   CHECK_EQ(app::NextWidgetDeadlineMs(date, context.now_unix_ms), 0);
+}
+
+TEST_CASE(TranslateCardsUseLocalExampleUntilUserInputAndKeepActionStates) {
+  config::Widget card;
+  card.type = config::WidgetType::kTranslate;
+  config::Theme theme;
+  widget::UiContext ctx;
+  ctx.widget = &card;
+  ctx.theme = &theme;
+  ctx.now_ms = 1796947200000LL;
+  ai::ChatView view;
+  ctx.ai_snapshot = &view;
+  for (const auto span : widget::Find(card.type)->spans) {
+    ctx.width = (ctx.columns = span.columns) * 68 - 8;
+    ctx.height = (ctx.rows = span.rows) * 68 - 8;
+    card.settings_json = "{}";
+    view = {};
+    const auto sample = widget::Build(ctx);
+    CHECK(sample.next_update_ms > 0);
+    CHECK_EQ(sample.hits.back().action, "translate.settings");
+    CHECK_EQ(sample.hits.front().action, "translate.open");
+    card.settings_json = R"({"input":"lake","output":"湖","conversation":"t1"})";
+    view.configured = true;
+    const auto translated = widget::Build(ctx);
+    CHECK_EQ(translated.hits.back().action, "translate.send");
+    CHECK(std::any_of(translated.scene.commands.begin(), translated.scene.commands.end(),
+                      [](const auto& cmd) { return cmd.text == "湖"; }));
+    view.conversation_id = "t1";
+    view.status = ai::ChatStatus::kStreaming;
+    CHECK_EQ(widget::Build(ctx).hits.back().action, "translate.stop");
+  }
 }
 
 TEST_CASE(GoalUsesSameRoundingOnAllSizes) {
@@ -987,4 +1082,49 @@ TEST_CASE(Widget080AllSizesAndCalendarBoundary) {
       }
     }
   }
+}
+
+TEST_CASE(DesktopCardMaterialAndHitTargets093) {
+  CHECK(window::UseFocusGlass(true,true,false,false,false));
+  CHECK(!window::UseFocusGlass(true,true,false,true,false));
+  CHECK(!window::UseFocusGlass(true,true,false,false,true));
+  CHECK(!window::UseFocusGlass(true,true,true,false,false));
+  CHECK(!window::UseFocusGlass(true,false,false,false,false));
+  CHECK(!window::UseFocusGlass(false,true,false,false,false));
+  const auto lunar = widget::LunarLabel({2026,12,12});
+  CHECK(lunar.empty() || lunar == "冬月初四");
+  config::Theme theme;
+  config::Widget card;
+  card.width = card.height = 163;
+  card.span_columns = card.span_rows = 2;
+  content::Store store({},{{"work","Tasks"}},{{"t","work","Task"}});
+  card.list_id = "work";
+  card.type = config::WidgetType::kTodo;
+  app::SceneContext ctx;
+  ctx.widget = &card;
+  ctx.content = &store;
+  ctx.theme = &theme;
+  std::vector<widget::HitRegion> hits;
+  auto scene = app::BuildWidgetScene(ctx,&hits);
+  auto toggle = std::find_if(hits.begin(),hits.end(),[](const auto& h){return h.action=="todo.toggle:t";});
+  CHECK(toggle != hits.end());
+  CHECK(std::any_of(hits.begin(),hits.end(),[&](const auto& h){
+    return h.action=="todo.details" && h.y==toggle->y && h.x>=toggle->x+toggle->width;
+  }));
+  for (bool light : {false,true}) {
+    auto glass = scene;
+    window::ApplyFocusGlass(glass,163,163,light,true);
+    CHECK(glass.commands.size()==scene.commands.size()+1);
+    for (size_t i=0;i<scene.commands.size();++i) {
+      const auto& a=scene.commands[i];
+      const auto& b=glass.commands[i+1];
+      CHECK(a.x==b.x && a.y==b.y && a.width==b.width && a.height==b.height && a.text==b.text);
+      CHECK(b.color.r==b.color.g && b.color.g==b.color.b);
+    }
+  }
+  card.type = config::WidgetType::kHabit;
+  card.settings_json = R"({"items":[{"name":"A"},{"name":"B"},{"name":"C"},{"name":"D"}]})";
+  hits.clear();
+  app::BuildWidgetScene(ctx,&hits);
+  CHECK(hits.size()==4 && hits.back().action=="habit.toggle:3");
 }

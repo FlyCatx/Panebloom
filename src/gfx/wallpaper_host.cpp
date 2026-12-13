@@ -461,7 +461,7 @@ bool WallpaperFrameCapturer::Poll(ID3D11DeviceContext* context, ID3D11Texture2D*
   }
   context->CopyResource(copy_.Get(), source.Get());
   ++frame_count_;
-  *texture = copy_.Get();
+  copy_.CopyTo(texture);  // 调用方持有独立引用，采集器继续复用纹理。
   *width = width_;
   *height = height_;
   if (updated) *updated = true;

@@ -1,4 +1,5 @@
 #include "app/scene_builder.h"
+#include "content/agenda_query.h"
 
 #include "app/widget_metrics.h"
 
@@ -18,6 +19,7 @@
 #include "ui/tokens.h"
 #include "widget/registry.h"
 #include "widget/widget_ui.h"
+#include "widget/lunar.h"
 
 namespace dw::app {
 namespace {
@@ -191,7 +193,7 @@ Frame MakeFrame(const config::Widget& widget, const config::Theme& theme) {
   frame.padding = widget.padding >= 0 ? widget.padding : theme.padding;
   frame.radius = std::max<double>(ui::kWidgetCornerRadius, theme.corner_radius);
   frame.family = widget.font_family.empty() ? theme.font_family : widget.font_family;
-  if (frame.family.empty()) frame.family = "Microsoft YaHei UI";
+  if (frame.family.empty()) frame.family = "Microsoft YaHei";
   frame.tier = widget_layout::TierFor(widget.width, widget.height);
   const double requested = widget.font_size > 0 ? widget.font_size : theme.font_size;
   frame.base = widget_layout::ClampBodyFont(requested, frame.tier);
@@ -288,28 +290,29 @@ void BuildNote(scene::Scene* output, const SceneContext& context, const Frame& f
         widget.recent_notes ? "note.open:"+compact_note->id : "note.edit", label});
     return;
   }
-  const double band = std::clamp(frame.height*0.22, 30.0, 40.0);
+  const double band = std::min(43.0, std::round(frame.height*.32));
   const auto yellow = tokens.surfaces.sun;
-  const auto dark = tokens.surfaces.ink;
+
   const bool highlight = widget.panel && widget.background_color.empty() && !context.high_contrast &&
                          widget.background_opacity != 0;
   if (highlight) {
     const scene::Color fill{yellow.r,yellow.g,yellow.b,
         widget.background_opacity >= 0 ? static_cast<float>(widget.background_opacity) : yellow.a};
-    AddRoundRect(output, 0, 0, frame.width, band, band/2, fill);
-    widget::AddRect(output, 0, band/2, frame.width, band/2, fill);
+    AddRoundRect(output, 0, 0, frame.width, band, .1, fill);
+    output->commands.back().gradient = true;
+    output->commands.back().gradient_end = {.988f,.757f,.004f,fill.a};
   }
-  const auto heading = highlight ? scene::Color{dark.r,dark.g,dark.b,1} : ink;
-  widget::AddSvgIcon(output,p,(band-16)/2,16,16,"folder",heading);
+  const auto heading = highlight ? scene::Color{1,1,1,1} : ink;
+  widget::AddSvgIcon(output,p,(band-21)/2,21,21,"folder",heading);
   const double badge = widget.content_readonly && width > 110 ? 58 : 0;
-  AddText(output,p+22,0,width-22-badge,band,T(S::kTypeNote),14,600,"left",heading,frame.family,false);
+  AddText(output,p+29,0,width-29-badge,band,i18n::CurrentLocale()==i18n::Locale::kZhCN ? "备忘录" : T(S::kTypeNote),14,600,"left",heading,frame.family,false);
   if (badge > 0) AddText(output,frame.width-p-badge,0,badge,band,T(S::kPropNoteReadOnly),
                          10,400,"right",heading,frame.family,false);
   auto divider = muted;
   divider.a *= 0.36f;
-  for (double x = p; x < frame.width-p; x += 5)
+  for (double x = 6; x < frame.width-5; x += 5)
     widget::AddCircle(output,x,band+4,0.9,divider);
-  const double top = band + 9;
+  const double top = band + 10;
   if (widget.recent_notes && !store.notes().empty()) {
     std::vector<const Note*> notes;
     for (const auto& n : store.notes()) notes.push_back(&n);
@@ -327,6 +330,14 @@ void BuildNote(scene::Scene* output, const SceneContext& context, const Frame& f
       widget::AddLine(output,p,y+row-1,frame.width-p,y+row-1,1,divider);
       if (hits) hits->push_back({p,y,width,row,"note.open:"+n.id,label});
     }
+    return;
+  }
+  if (widget.recent_notes || (!note && widget.note_id.empty()) ||
+      (note && note->title.empty() && note->body.empty())) {
+    const bool compact_empty = frame.width < 210;
+    AddText(output,p,top+3,width,compact_empty ? 24 : frame.height-top-6,
+            (i18n::CurrentLocale()==i18n::Locale::kZhCN ? "无备忘录" : "No notes"),12,500,compact_empty ? "left" : "center",muted,frame.family,false);
+    if (hits && note) hits->push_back({0,0,frame.width,frame.height,"note.edit",title});
     return;
   }
   AddText(output,p,top,width,20,title,14,600,"left",ink,frame.family,false);
@@ -392,18 +403,19 @@ void BuildTodo(scene::Scene* output, const SceneContext& context, const Frame& f
   const auto orange = widget::RGBA(context.widget_light_mode ? 0xAF5300FF : 0xFFA433FF);
   const auto title = list && !list->name.empty() ? list->name : T(S::kTypeTodo);
   const auto count = std::to_string(list ? store.OpenCountForList(list->id) : 0);
-  const double section = split ? width * .30 : 0;
-  const double header = large ? 50 : 22;
-  const double icon_x = split ? inset : inset + width - 46;
+  const double section = split ? width * .34 : 0;
+  const double count_w = std::min(width * .52, count.size() >= 3 ? 44.0 : 28.0);
+  const double header = large ? 57 : 22;
+  const double icon_x = split ? inset : inset + width - 53;
   if (large || split) {
-    widget::AddCircle(output, icon_x + 11, inset + 11, 11, orange);
+    widget::AddCircle(output, icon_x + 13, inset + 13, 14, orange);
     for (int i = 0; i < 3; ++i) {
-      widget::AddCircle(output, icon_x + 5, inset + 7 + 4 * i, 1, widget::RGBA(0xFFFFFFFF));
-      widget::AddLine(output, icon_x + 8, inset + 7 + 4 * i, icon_x + 17, inset + 7 + 4 * i, 1.5,
+      widget::AddCircle(output, icon_x + 6, inset + 8 + 5 * i, 1, widget::RGBA(0xFFFFFFFF));
+      widget::AddLine(output, icon_x + 10, inset + 8 + 5 * i, icon_x + 20, inset + 8 + 5 * i, 1.5,
                       widget::RGBA(0xFFFFFFFF));
     }
     const double y = split ? bottom - 47 : inset;
-    AddCardLine(output, frame, inset, y, split ? section : width - 55, 28, count, 25, 650, "left",
+    AddCardLine(output, frame, inset, y, split ? section : width - 55, 28, count, 28, 650, "left",
                 primary);
     AddCardLine(output, frame, inset, y + 28, split ? section : width - 55, 18, title, 13, 600,
                 "left", orange);
@@ -411,21 +423,21 @@ void BuildTodo(scene::Scene* output, const SceneContext& context, const Frame& f
       widget::AddLine(output, inset, inset + header, inset + width, inset + header, 1,
                       widget::RGBA(0x87878750));
   } else {
-    AddCardLine(output, frame, inset, inset, width - 23 - (show_add ? 20 : 0), header, title, 13,
+    AddCardLine(output, frame, inset, inset, width - count_w - (show_add ? 20 : 0), header, title, 14,
                 600, "left", orange);
-    AddCardLine(output, frame, inset + width - 23 - (show_add ? 20 : 0), inset, 23, header, count,
-                16, 600, "right", primary);
+    AddCardLine(output, frame, inset + width - count_w - (show_add ? 20 : 0), inset, count_w, header, count,
+                count.size()>=3 ? 18 : 21, 700, "right", primary);
   }
   AddCardHit(hits, inset, inset, split ? section : width - (show_add ? 20 : 0),
              split ? bottom - inset : header, "todo.details", T(S::kTodoDetails));
-  const double rows_top = split ? inset : inset + header + 3;
+  const double rows_top = split ? inset : inset + header + (large ? 5 : 0);
   const bool spacious = expanded && bottom - rows_top >= 60;
   const bool show_footer = spacious && list &&
       store.TasksForList(list->id, true).size() >
           static_cast<size_t>(store.OpenCountForList(list->id));
   const double rows_bottom = bottom - (show_footer ? 20 : 0);
   const double row_height =
-      std::min(width < 82 ? 19.0 : 24.0, std::max(14.0, rows_bottom - rows_top));
+      std::min(width < 82 ? 19.0 : split ? 36.0 : 40.0, std::max(14.0, rows_bottom - rows_top));
   const double list_x = inset + section, list_w = width - section;
   if (tasks.empty() && rows_bottom > rows_top) {
     AddCardLine(output, frame, list_x, rows_top, list_w, rows_bottom - rows_top,
@@ -436,25 +448,31 @@ void BuildTodo(scene::Scene* output, const SceneContext& context, const Frame& f
   for (const Task* task : tasks) {
     const double y = rows_top + row_height * static_cast<double>(visible);
     if (y + row_height > rows_bottom + kEpsilon) break;
-    const double box = 12;
+    const double box = std::min(19.0, row_height - 3);
     const double box_y = y + (row_height - box) / 2;
     widget::AddCircle(output, list_x + box / 2, box_y + box / 2, box / 2,
                       task->done ? Accent(*context.theme) : muted);
     if (task->done) {
+      output->commands.back().emphasis = true;
       widget::AddSvgIcon(output, list_x + 1, box_y + 1, box - 2, box - 2, "check",
                          ToScene(context.theme->surface, 1.0));
+      output->commands.back().reverse_ink = true;
     } else {
-      widget::AddCircle(output, list_x + box / 2, box_y + box / 2, box / 2 - 1.5,
-                        ToScene(context.theme->surface, 1.0));
+      auto& ring = output->commands.back();
+      ring.ring_fraction = 1;
+      ring.line_width = 1.5;
+      ring.color.a *= .55f;
     }
     const std::string due = spacious && list_w >= 155 ? DueLabel(*task, today) : std::string();
     const double due_width = due.empty() ? 0 : 58;
     const double sort_width = spacious ? 18 : 0;
-    AddCardLine(output, frame, list_x + box + 5, y, list_w - box - 5 - due_width - sort_width,
+    AddCardLine(output, frame, list_x + box + 9, y, list_w - box - 9 - due_width - sort_width,
                 row_height, task->title, std::min(frame.base, 14.0), 500, "left",
                 task->done ? muted : primary);
     if (hits && list_w > sort_width) {
-      hits->push_back({list_x, y, list_w - sort_width, row_height, "todo.toggle:" + task->id,
+      const double target = std::min(list_w-sort_width, box+9);
+      AddCardHit(hits,list_x+target,y,list_w-sort_width-target,row_height,"todo.details",task->title);
+      hits->push_back({list_x, y, target, row_height, "todo.toggle:" + task->id,
                        task->title, task->done});
     }
     const double right = list_x + list_w - sort_width;
@@ -550,9 +568,13 @@ void BuildCalendar(scene::Scene* output, const SceneContext& context, const Fram
   const int year = context.calendar.year > 0 ? context.calendar.year : today.year;
   const int month = context.calendar.month >= 1 ? context.calendar.month : today.month;
   CalendarLayout layout = MakeCalendarLayout(context, frame);
-  const calendar::MonthGrid grid =
-      calendar::BuildMonthGrid(year, month, week_start, today, selected,
-                               store.OpenCountsByDate());
+  auto grid = calendar::BuildMonthGrid(year, month, week_start, today, selected, {});
+  content::AgendaQuery query;
+  query.start_date = calendar::FormatDate(grid.cells.front().date);
+  query.end_exclusive = calendar::FormatDate(calendar::AddDays(grid.cells.back().date, 1));
+  const auto counts = content::AgendaCountsByDate(
+      content::QueryAgenda(query, store.calendar(), store.tasks(), store.lists()));
+  grid = calendar::BuildMonthGrid(year, month, week_start, today, selected, counts);
 
   // 横卡左侧绑定所选日期的真实待办，右侧保留月历和切月命中区。
   const bool horizontal = frame.width >= 196 && frame.width > frame.height * 1.45;
@@ -560,7 +582,7 @@ void BuildCalendar(scene::Scene* output, const SceneContext& context, const Fram
   if (horizontal || !layout.show_details) {
     layout.show_details = false;
     layout.header = 18;
-    layout.week_header = 14;
+    layout.week_header = frame.height >= 155 ? 20 : 14;
     layout.grid_left = horizontal ? std::round(frame.width * 0.51) : p;
     layout.cell_w = (frame.width - p - layout.grid_left) / 7;
     layout.grid_top = p + layout.header + layout.week_header;
@@ -571,6 +593,11 @@ void BuildCalendar(scene::Scene* output, const SceneContext& context, const Fram
         std::to_string(month) + "月" : i18n::MonthTitle(year, month);
     AddCardLine(output, frame, layout.grid_left, p, right-layout.grid_left-32, 18, title,
                 13, 600, "left", Accent(*context.theme));
+    if (i18n::CurrentLocale() == i18n::Locale::kZhCN && selected.year == year &&
+        selected.month == month && right-layout.grid_left >= 120) {
+      AddCardLine(output,frame,layout.grid_left+36,p,right-layout.grid_left-68,18,
+                  widget::LunarLabel(selected),10,500,"left",MutedText(widget,*context.theme));
+    }
     AddCardHit(hits, layout.grid_left, p, right-layout.grid_left-32, 18, "cal.today", T(S::kCalToday));
     for (int i = 0; i < 2; ++i) {
       const double x = right - 32 + i * 16;
@@ -626,21 +653,24 @@ void BuildCalendar(scene::Scene* output, const SceneContext& context, const Fram
     const auto number_color = weekend ? MutedText(widget,*context.theme) : PrimaryText(widget,*context.theme);
     if (cell.is_today) {
       AddCircle(output, x + layout.cell_w / 2, y + layout.cell_h / 2,
-                std::min(layout.cell_h,layout.cell_w) * 0.5, Accent(*context.theme));
+                std::min(layout.cell_h,layout.cell_w) * 0.47, Accent(*context.theme));
+      output->commands.back().emphasis = true;
     } else if (cell.is_selected) {
       widget::AddLine(output, x + 2, y + layout.cell_h - 1, x + layout.cell_w - 2,
                       y + layout.cell_h - 1, 1, Accent(*context.theme));
     }
     const double number_height = std::max(1.0, layout.cell_h - 1.0);
-    const double number_size = std::clamp(std::min(layout.cell_w * 0.70,layout.cell_h * 0.76), 7.0, 14.0);
+    const double number_size = std::clamp(std::min(layout.cell_w * 0.56,layout.cell_h * 0.61), 7.0, 14.0);
     AddText(output, x, y + 1, layout.cell_w, number_height,
             std::to_string(cell.date.day), number_size,
             cell.is_selected || cell.is_today ? 700 : 400, "center",
             cell.is_today ? scene::Color{1,1,1,1} : number_color,
             frame.family, false);
+    if (cell.is_today) output->commands.back().reverse_ink = true;
     if (cell.open_tasks > 0 && layout.cell_h >= 8) {
-      AddRoundRect(output, x + layout.cell_w - 5, y + layout.cell_h - 4, 3, 3,
-                   1.5, Accent(*context.theme));
+      AddRoundRect(output, x + layout.cell_w/2 - 4, y + layout.cell_h - 1.5, 8, 1.5,
+                   .75, cell.is_today ? scene::Color{1,1,1,1} : Accent(*context.theme));
+      output->commands.back().reverse_ink = cell.is_today;
     }
     const std::string date = calendar::FormatDate(cell.date);
     AddCardHit(hits, x, y, layout.cell_w, layout.cell_h, "cal.select:" + date, date);
@@ -897,6 +927,7 @@ void BuildPomodoro(scene::Scene* output, const SceneContext& context, const Fram
   widget::AddProgressRing(output, cx, cy, r, std::max(3.0, r*0.092),
                           static_cast<double>(remaining) / std::max<int64_t>(1, duration),
                           track, Accent(*context.theme));
+  AddCardHit(hits,cx-r,cy-r,2*r,2*r,"pomodoro.toggle",T(phase_id));
   const auto value = CompactTimerText(remaining);
   const double size = std::min(42.0, r * (value.size() > 5 ? 0.30 : 0.46));
   AddCardLine(output, frame, cx-r, cy-size*0.7, 2*r, size*1.4, value, size, 600, "center",
@@ -1266,8 +1297,8 @@ void BuildWeather(scene::Scene* output, const SceneContext& context, const Frame
   const bool big = spec.span_columns >= 4 && spec.span_rows >= 4 && w >= 180 && body >= 172;
   const bool wide = w > body * 1.45;
   const bool tall = body > w * 1.45;
-  const bool hourly = (wide || big) && !wx.hourly.empty() && w >= 90 && body >= 40;
-  const bool daily = (tall || big) && !wx.daily.empty() && body >= 80;
+  const bool hourly = spec.weather_view == "auto" && (wide || big) && !wx.hourly.empty() && w >= 90 && body >= 40;
+  const bool daily = spec.weather_view == "auto" && (tall || big) && !wx.daily.empty() && body >= 80;
   const bool side = hourly && body < 72;
   const double head = side ? body : big ? std::round(body * 0.27) :
                       hourly ? std::floor(body / 2) : daily ? std::min(76.0, body * 0.45) : body;
@@ -1275,51 +1306,133 @@ void BuildWeather(scene::Scene* output, const SceneContext& context, const Frame
   const double cap = head >= 36 || stale ? 16 : 0;
   const bool pair = left >= 134 && head >= 40;
   const bool detail = !pair && head >= 64;
-  std::string name = wx.location.empty() ? spec.weather_location : wx.location;
+  std::string name = spec.weather_location.empty() ? wx.location : spec.weather_location;
   if (stale) {
     const auto updated = FormatLocalDateTimeMs(wx.fetched_at_unix_ms, false);
     name = std::string(T(S::kWeatherCached)) + " " + (updated.size() >= 16 ? updated.substr(11) : "--");
     if (left >= 160 && !wx.error.empty()) name += " · " + wx.error;
   }
-  const auto temp = Format("%.0f%s", wx.temperature, wx.unit == "fahrenheit" ? "°F" : "°C");
+  const auto temp = Format("%.0f%s", wx.temperature, wx.unit == "fahrenheit" ? "°F" : w >= 125 ? "°" : "°C");
   const auto& sun = card.surfaces.sun;
-  auto icon = [&](double x, double y, double size, int code) {
+  auto icon = [&](double x, double y, double size, int code, int daylight = -1) {
+    if (daylight == 0 && code >= 0 && code <= 1) {
+      widget::AddSvgIcon(output,x-size*.5,y-size*.5,size,size,"moon",ink);
+      return;
+    }
     ForecastIcon(output, x, y, size, code, ink,
         code <= 1 ? scene::Color{sun.r,sun.g,sun.b,sun.a} : accent);
   };
-  const auto range = Format("%.0f° / %.0f°", wx.daily_maximum, wx.daily_minimum);
+  const bool cn_card = i18n::CurrentLocale() == i18n::Locale::kZhCN;
+  // 横卡按日对齐，负数温度各占一列，降水概率缺测时留空。
+  if (spec.weather_view == "auto" && wide && w >= 240 && h >= 86 && !wx.daily.empty()) {
+    const double split = std::floor(w*.46);
+    label(p,p,split-5,18,widget_layout::TruncateTextToWidth(name,split-5,14),{14,600},stale ? accent : ink);
+    label(p,p+17,split-4,46,temp,{card.temperature_size,300},ink);
+    icon(p+10,p+h-11,18,wx.code);
+    label(p+24,p+h-22,split-28,22,data::WeatherProvider::CodeText(wx.code,cn_card),fonts.body,ink);
+    const int rows = std::min({5,static_cast<int>(wx.daily.size()),static_cast<int>(h/21)});
+    const double row = h/rows, x = p+split, right = p+w;
+    for (int i=0;i<rows;++i) {
+      const auto& d = wx.daily[static_cast<size_t>(i)];
+      const double y = p+i*row;
+      label(x,y,36,row,d.weekday < 0 ? d.date : std::string(cn_card ? "周" : "")+
+            i18n::WeekdayShort(d.weekday),fonts.caption,ink);
+      icon(x+46,y+row*.5,17,d.code);
+      if (right-x>=158 && d.rain_chance>=0)
+        label(x+57,y,right-x-125,row,Format("%d%%",d.rain_chance),fonts.caption,accent);
+      label(right-68,y,33,row,Format("%.0f°",d.minimum),fonts.caption,dim,"right");
+      label(right-34,y,34,row,Format("%.0f°",d.maximum),fonts.caption,ink,"right");
+    }
+    return;
+  }
+  const bool rain = spec.weather_view == "rain";
+  const bool days = spec.weather_view == "daily";
+  if (rain || days || spec.weather_view == "hourly") {
+    const bool cn = i18n::CurrentLocale() == i18n::Locale::kZhCN;
+    const double title = h >= 54 ? 20 : 0;
+    const double foot = rain && h >= 82 ? 20 : 0;
+    if (title) label(p, p, w, title, name, fonts.section, stale ? accent : ink);
+    const double space = h - title - foot;
+    const int total = static_cast<int>(days ? wx.daily.size() : wx.hourly.size());
+    const bool horizontal = w >= 160 && w > space * 1.35 && space >= 48;
+    const int count = std::min({total, days ? 7 : 8, std::max(1, static_cast<int>(
+        horizontal ? w / (days ? 58 : 42) : space / (w < 86 ? 40 : 22)))});
+    if (!count) label(p, p + title, w, space, "—", fonts.body, dim, "center");
+    for (int i = 0; i < count; ++i) {
+      const auto idx = static_cast<size_t>(i);
+      const auto time = days ? wx.daily[idx].date : wx.hourly[idx].time;
+      const auto code = days ? wx.daily[idx].code : wx.hourly[idx].code;
+      const auto val = days ? Format("%.0f/%.0f°", wx.daily[idx].minimum, wx.daily[idx].maximum)
+          : rain ? (wx.hourly[idx].rain_chance < 0 ? std::string("—") : Format("%d%%", wx.hourly[idx].rain_chance))
+                 : Format("%.0f°", wx.hourly[idx].temperature);
+      if (horizontal) {
+        const double cell = w / count, x = p + cell * i, y = p + title;
+        label(x, y, cell, 16, time, fonts.caption, dim, "center");
+        icon(x + cell * .5, y + space * .5, std::min(24., space - 32), code);
+        label(x, y + space - 16, cell, 16, val, fonts.caption, ink, "center");
+      } else {
+        const double row = space / count, y = p + title + row * i;
+        if (w < 86) {
+          if (row >= 30) label(p, y, w, row / 2, time, fonts.caption, dim, "center");
+          label(p, y + (row >= 30 ? row / 2 : 0), w, row >= 30 ? row / 2 : row, val, fonts.body, ink, "center");
+        } else {
+          label(p, y, 40, row, time, fonts.caption, dim);
+          if (w >= 118) icon(p + w * .45, y + row * .5, std::min(18., row * .8), code);
+          label(p + w * .5, y, w * .5, row, val, fonts.caption, ink, "right");
+        }
+      }
+    }
+    if (foot) label(p, p + h - foot, w, foot, wx.wind_speed < 0 ? "—" :
+        Format(cn ? "风速 %.1f km/h" : "Wind %.1f km/h", wx.wind_speed), fonts.caption, ink);
+    return;
+  }
+  const auto range = wx.daily.empty() ? std::string("—") : Format("%.0f° / %.0f°", wx.daily_maximum, wx.daily_minimum);
   const auto condition = data::WeatherProvider::CodeText(wx.code,
       i18n::CurrentLocale() == i18n::Locale::kZhCN);
   const bool square = !hourly && !daily && left >= 88 && head >= 94;
-  const auto place = fonts.section;
-  label(p, p, pair && !stale ? left - 72 : left, cap, name, place, stale ? accent : ink);
-  const double main_h = head - cap - (square ? 42 : detail ? 18 : 0);
-  label(p, p + cap, pair ? left / 2 : detail && !square ? left - 26 : left, main_h, temp,
+  const ui::TypeStyle place{14,600};
+  label(p, p, pair && !stale ? left - 72 : left, cap, widget_layout::TruncateTextToWidth(name,pair && !stale ? left-72 : left,place.size), place, stale ? accent : ink);
+  const double main_h = square ? std::min(52., head-cap-42) : head-cap-(detail ? 18 : 0);
+  label(p, p + cap - (square ? 4 : 0), pair ? left / 2 : detail && !square ? left - 26 : left, main_h, temp,
         {card.temperature_size, 300}, ink, left < 70 ? "center" : "left");
   const bool zh = i18n::CurrentLocale() == i18n::Locale::kZhCN;
-  const auto limits = Format(zh ? "高%.0f°  低%.0f°" : "H %.0f°  L %.0f°", wx.daily_maximum, wx.daily_minimum);
-  if (square) {
-    icon(p + 10, p + head - 32, 20, wx.code);
+  const auto limits = wx.daily.empty() ? std::string("—") : Format(zh ? "高%.0f°  低%.0f°" : "H %.0f°  L %.0f°", wx.daily_maximum, wx.daily_minimum);
+  if (square && !wx.daily.empty() && wx.daily.front().rain_chance>=0 && w>=110) {
+    const auto& day=wx.daily.front();
+    const auto weekday=day.weekday>=0 && day.weekday<7 ? i18n::WeekdayLong(day.weekday) : day.date;
+    icon(p+10,p+head-27,18,wx.code,wx.daylight);
+    label(p,p+head-17,w,20,weekday+Format(zh ? " 降水概率 %d%%" : " Rain %d%%",
+          day.rain_chance),{12,600},ink);
+  } else if (square) {
+    icon(p + 10, p + head - 32, 20, wx.code, wx.daylight);
     label(p + 26, p + head - 42, w - 26, 20, condition, fonts.body, ink);
     label(p, p + head - 20, w, 20, limits, fonts.body, ink);
   } else if (pair) {
     const double y = p + (stale ? cap : 0);
     const double high = head - (y - p);
     const bool room = high >= 58;
-    icon(p + left - 10, y + 10, 20, wx.code);
+    icon(p + left - 10, y + 10, 20, wx.code, wx.daylight);
     label(p + left / 2, y + (room ? 20 : 0), left / 2 - (room ? 0 : 24), 18, condition,
           fonts.caption, ink, "right");
     label(p + left / 2, y + (room ? 38 : 18), left / 2, high - (room ? 38 : 18),
           limits, fonts.body, ink, "right");
   } else if (detail) {
-    icon(p + left - 12, p + cap + main_h / 2, 22, wx.code);
+    icon(p + left - 12, p + cap + main_h / 2, 22, wx.code, wx.daylight);
     if (left >= 96) label(p, p + head - 18, 38, 18, condition, fonts.caption, ink);
     label(p, p + head - 18, left, 18, range, fonts.caption, dim, "right");
   }
-  const double end = big && daily ? std::round(body * 0.51) : body;
+  const bool summary = big && hourly && body >= 260 && !wx.hourly.empty();
+  if (summary) {
+    widget::AddLine(output,p,p+head,p+w,p+head,1,rule);
+    icon(p+9,p+head+13,16,wx.hourly.front().code);
+    const int chance = wx.hourly.front().rain_chance;
+    label(p+24,p+head,w-24,26,chance < 0 ? condition :
+          Format(zh ? "降水概率 %d%%" : "Rain chance %d%%",chance),fonts.caption,ink);
+  }
+  const double end = big && daily ? std::round(body * (summary ? .58 : .51)) : body;
   if (hourly) {
-    const double x = p + (side ? left : 0), y = p + (side ? 0 : head);
-    const double width = w - (side ? left : 0), height = end - (side ? 0 : head);
+    const double x = p + (side ? left : 0), y = p + (side ? 0 : head) + (summary ? 26 : 0);
+    const double width = w - (side ? left : 0), height = end - (side ? 0 : head) - (summary ? 26 : 0);
     if (!side) widget::AddLine(output, p, y, p + w, y, 1, rule);
     const int count = std::min({6, static_cast<int>(wx.hourly.size()),
                                 std::max(1, static_cast<int>(width / 30))});
@@ -1328,7 +1441,7 @@ void BuildWeather(scene::Scene* output, const SceneContext& context, const Frame
       const double cell = width / count, start = x + cell * i;
       label(start, y + 1, cell, 15, hour.time, fonts.caption, dim, "center");
       if (height >= 38) icon(start + cell / 2, y + height / 2,
-                                    std::min(18.0, height - 30), hour.code);
+                                    std::min(18.0, height - 30), hour.code, hour.daylight);
       label(start, y + height - 15, cell, 15, Format("%.0f°", hour.temperature),
             fonts.caption, ink, "center");
     }
@@ -1534,6 +1647,7 @@ void BuildClock(scene::Scene* output, const SceneContext& context, const Frame& 
     config::Widget analog;
     analog.type = config::WidgetType::kAnalogClock;
     analog.panel = false;
+    analog.alternate_style = widget.alternate_style;
     analog.settings_json = std::string("{\"hide_second_hand\":") +
         (!widget.clock_show_seconds ? "true" : "false") + ",\"hide_numbers\":" +
         (widget.clock_hide_numbers ? "true}" : "false}");
@@ -1621,10 +1735,31 @@ void BuildClock(scene::Scene* output, const SceneContext& context, const Frame& 
   const double min_time_size = std::min(17.0, size);
   if (widget_layout::EstimateTextWidthDip(value, min_time_size) > width) value = short_time;
   const std::string clock_align = ticks || widget.clock_face == "auto" || widget.clock_face == "ticks" ? "center" : AlignNameForClock(widget.align);
+  // 固定数字槽，冒号单独居中，保留自定义格式和秒数分支。
+  if (ticks && value == short_time && !widget.clock_show_seconds && width >= 78) {
+    const double unit = (width-6)/4.5;
+    double x = padding+3;
+    for (char ch : value) {
+      const double slot = ch == ':' ? unit*.5 : unit;
+      const double font = std::min(size,unit*1.53);
+      const double scale = std::clamp(main_height*.66/font,1.,1.95);
+      if (ch==':' && scale>1.25) {
+        for (double factor : {-.2,.2})
+          AddCircle(output,x+slot*.5,padding+main_height*.5+factor*font*scale,
+                    slot*.35,time_color);
+      } else {
+        AddText(output,x,padding,slot,main_height,std::string(1,ch),font,700,
+                "center",time_color,frame.family,false);
+        output->commands.back().numeral_scale_y=static_cast<float>(scale);
+      }
+      x += slot;
+    }
+    value.clear();
+  }
   if (ticks && widget.clock_show_seconds && valid && widget.clock_24h &&
       (widget.clock_format.empty() || widget.clock_format == "%H:%M:%S")) {
     AddCompactLine(output, frame, padding, padding + main_height*0.08, width, main_height*0.66,
-                   short_time, size, 700, time_color, "center", 6);
+                   short_time, std::min(size, width / 2.95), 700, time_color, "center", 6);
     AddCompactLine(output, frame, padding, padding + main_height*0.72, width, main_height*0.2,
                    Format(":%02d", local.tm_sec), 18, 600, secondary, "center", 6);
     value.clear();
@@ -1833,7 +1968,7 @@ scene::Scene BuildWidgetScene(const SceneContext& context,
       widget.type == config::WidgetType::kAnalogClock || widget.type == config::WidgetType::kNote ||
       widget.type == config::WidgetType::kTodo || widget.type == config::WidgetType::kTimetable ||
       widget.type == config::WidgetType::kDate || widget.type == config::WidgetType::kSchedule ||
-      widget.type == config::WidgetType::kCalendar;
+      widget.type == config::WidgetType::kCalendar || widget.type == config::WidgetType::kTranslate;
   const bool forecast = widget.type == config::WidgetType::kWeather;
   const bool monitor = widget.type == config::WidgetType::kData;
   const bool styled = !context.high_contrast && (paper || forecast || monitor);
@@ -1846,6 +1981,9 @@ scene::Scene BuildWidgetScene(const SceneContext& context,
     backdrop_theme.accent = color(paper ? palette.red : palette.ice);
     backdrop_theme.corner_radius = card.radius;
     backdrop_theme.surface = color(light ? palette.paper : palette.charcoal);
+    if (!light && (widget.type == config::WidgetType::kClock ||
+                   widget.type == config::WidgetType::kAnalogClock))
+      backdrop_theme.surface = color(palette.ink);
     if (forecast) {
       const int code = context.weather ? context.weather->code : 3;
       const bool dark_sky = context.weather && context.weather->daylight == 0;
@@ -1890,7 +2028,13 @@ scene::Scene BuildWidgetScene(const SceneContext& context,
       panel.gradient_end.a = panel.color.a;
       return;
     }
-    if (!styled || paper) return;
+    if (!styled || !widget.background_color.empty()) return;
+    if (paper) {
+      if (context.widget_light_mode || widget.type == config::WidgetType::kClock ||
+          widget.type == config::WidgetType::kAnalogClock || material == "tinted") return;
+      end_color = widget.type == config::WidgetType::kNote ?
+          ui::Color{.118f,.118f,.118f,1} : ui::Color{.18f,.18f,.18f,1};
+    }
     auto& panel = scene.commands.back();
     panel.gradient = true;
     panel.gradient_end = {end_color.r, end_color.g, end_color.b, panel.color.a};
@@ -1942,6 +2086,8 @@ scene::Scene BuildWidgetScene(const SceneContext& context,
     ui.data = context.data_snapshot;
     ui.weather = context.weather;
     ui.content = context.content;
+    ui.stopwatch_elapsed = context.stopwatch_elapsed;
+    ui.stopwatch_running = context.stopwatch_running;
     ui.settings = context.settings;
     ui.now_ms = context.now_unix_ms;
     ui.width = widget.width;
@@ -2072,6 +2218,8 @@ int64_t NextWidgetDeadlineMs(const config::Widget& widget, int64_t now_unix_ms) 
       // App 的跨日检查统一更新日期及容器内容。
       case config::WidgetType::kDate: return 0;
       case config::WidgetType::kSchedule: return 60000;
+      case config::WidgetType::kTranslate:
+        return std::max<int64_t>(1000, calendar::MillisecondsUntilNextLocalMidnight(now_unix_ms));
       case config::WidgetType::kQuote:
         return 60000;
       case config::WidgetType::kSlideshow:
@@ -2116,7 +2264,7 @@ bool UsesDirectWidgetControls(config::WidgetType type) {
   return type == config::WidgetType::kCountdown || type == config::WidgetType::kPomodoro ||
          type == config::WidgetType::kWeather || type == config::WidgetType::kMedia ||
          type == config::WidgetType::kTodo || type == config::WidgetType::kCalendar ||
-         type == config::WidgetType::kGroup || type == config::WidgetType::kStack ||
+         type == config::WidgetType::kGroup || config::IsStack(type) ||
          type == config::WidgetType::kNote || type == config::WidgetType::kQuickLaunch;
 }
 

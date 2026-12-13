@@ -12,6 +12,10 @@
 #include <string>
 #include <vector>
 
+#include "app/calendar_window.h"
+#include "app/todo_window.h"
+#include "app/notes_window.h"
+#include "app/clock_window.h"
 #include "app/editor_document.h"
 #include "app/editor_shell.h"
 #include "app/inline_note_editor.h"
@@ -55,6 +59,8 @@ struct AppOptions {
   LogLevel log_level = LogLevel::kInfo;
   bool config_explicit = false;
   bool no_tray = false;
+  int workspace = 0;
+  std::filesystem::path capture_workspaces;
   // 动态壁纸采样默认启用；--no-live-wallpaper 用于对照静态壁纸路径。
   bool live_wallpaper = true;
   bool ignore_runtime_state = false;
@@ -109,9 +115,9 @@ class App : public ManagementHost {
   bool AddWidget(config::WidgetType type, std::string* error) override;
   // 0.2.0 网格布局入口：所有添加/移动/换尺寸都经过占位校验与配置事务。
   bool AddWidgetOnScreen(config::WidgetType type, const std::string& screen_id,
-                         const layout::Span& span, std::string* error) override;
+                         const layout::Span& span, std::string* error, const std::string& style = {}) override;
   LibraryPreview BuildLibraryPreview(config::WidgetType type, const std::string& screen_id,
-                                     const layout::Span& span) const override;
+                                     const layout::Span& span, const std::string& style = {}) const override;
   bool SetWidgetPlacement(const std::string& id, const std::string& screen_id,
                           const std::string& region_id,
                           const layout::Placement& placement, std::string* error) override;
@@ -387,10 +393,28 @@ class App : public ManagementHost {
   std::string ai_self_test_conversation_;
   uint64_t ai_probe_started_ms_ = 0;
   class TodoPanel* todo_panel_ = nullptr;
+  void OpenWorkspace(int page, const std::string& id = {});
+  void EditAgenda(const std::string& key, const std::string& date, bool task);
+  void TickWorkspace(int64_t now);
+  void ImportSchedules();
+  void AddNoteCard(const std::string& id);
+  void SaveClock();
+  bool SharedTimerAction(const std::string& widget_id, const std::string& action);
+  std::string shared_stopwatch_, shared_focus_;
+  runtime::TimeSession time_session_;
+  bool clock_loaded_ = false;
+  int64_t last_check_ = 0;
+  std::set<std::string> delivered_;
+  std::unique_ptr<CalendarWindow> calendar_window_;
+  std::unique_ptr<TodoWindow> todo_window_;
+  std::unique_ptr<NotesWindow> notes_window_;
+  std::unique_ptr<ClockWindow> clock_window_;
   std::unique_ptr<InlineNoteEditor> inline_note_editor_;
   std::map<std::string, InlineNoteDraft> inline_drafts_;
   // 仅用于没有桌面实例的游离便签；桌面便签默认在原组件内编辑。
   std::unique_ptr<NoteEditor> note_editor_;
+  std::map<HMONITOR, HWND> active_by_monitor_;
+  HWND last_focus_ = nullptr;
   std::vector<std::unique_ptr<window::WidgetWindow>> windows_;
   std::string desktop_mode_ = "overlay";
   std::string last_config_error_;

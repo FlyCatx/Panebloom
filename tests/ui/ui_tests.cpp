@@ -290,10 +290,10 @@ TEST_CASE(DesignTokensLoadAndEnforceUserCurve) {
   CHECK(tokens.LoadFromFile(SourceDir() / L"resources" / L"design_tokens.json", &error));
   CHECK_NEAR(tokens.curve_handle, 0.675, 1e-7);
   CHECK_NEAR(tokens.curve_epsilon, 0.000155, 1e-9);
-  CHECK_NEAR(tokens.radii.window, 16.0, 0.01);
+  CHECK_NEAR(tokens.radii.window, 24.0, 0.01);
   CHECK_NEAR(tokens.radii.card, 12.0, 0.01);
   CHECK_NEAR(tokens.sizes.titlebar, 44.0, 0.01);
-  CHECK_NEAR(tokens.sizes.traffic_step, 20.0, 0.01);
+  CHECK_NEAR(tokens.sizes.traffic_step, 23.0, 0.01);
   CHECK(ui::ContrastRatio(tokens.dark.text, tokens.dark.window) >= 4.5f);
   CHECK(ui::ContrastRatio(tokens.light.text, tokens.light.window) >= 4.5f);
   CHECK(ui::ContrastRatio(tokens.dark.border, tokens.dark.card) >= 3.0f);
@@ -304,6 +304,24 @@ TEST_CASE(DesignTokensLoadAndEnforceUserCurve) {
       "{\"schema_version\":1,\"curve\":{\"handle_factor\":0.6,\"epsilon_factor\":0.000155},"
       "\"dark\":{},\"light\":{}}",
       &tampered, &error));
+}
+
+TEST_CASE(InsetChromeAndMonitorWorkAreas) {
+  auto layout=ui::LayoutChrome(725,ui::Tokens::Defaults(),true);
+  CHECK_NEAR(layout.close.Center().x,27,0.01);
+  CHECK_NEAR(layout.minimize.Center().x,50,0.01);
+  CHECK_NEAR(layout.maximize.Center().x,73,0.01);
+  CHECK_NEAR(layout.close.Center().y,26,0.01);
+  RECT tile{};
+  const RECT work{-1921,40,0,1080};
+  CHECK(ui::TileBounds(work,0,800,560,&tile));
+  CHECK_EQ(tile.right,-961);
+  CHECK(!ui::TileBounds(work,4,800,560,&tile));
+  CHECK(ui::TileBounds(work,7,800,500,&tile));
+  CHECK_EQ(tile.left,-961);
+  CHECK_EQ(tile.top,560);
+  CHECK_EQ(tile.bottom,1080);
+  CHECK(!ui::TileBounds(work,9,0,0,&tile));
 }
 
 TEST_CASE(ChromeLayoutKeepsIndependentTrafficHits) {

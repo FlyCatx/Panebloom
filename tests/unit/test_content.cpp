@@ -5,6 +5,9 @@
 
 #include "common/path.h"
 #include "content/content_store.h"
+#include "content/agenda_query.h"
+#include "content/note_model.h"
+#include "runtime/time_session.h"
 
 using namespace dw;
 using namespace dw::content;
@@ -220,7 +223,7 @@ TEST_CASE(ContentRejectsUnsupportedVersionWithoutOverwrite) {
   path::EnsureDirectory(directory / L"content", nullptr);
   const std::filesystem::path content = directory / L"content" / L"content.json";
   CHECK(path::WriteFileAtomic(
-      content, "{\"schema_version\":2,\"revision\":1,\"notes\":[]}", nullptr));
+      content, "{\"schema_version\":4,\"revision\":1,\"notes\":[]}", nullptr));
   std::string before;
   CHECK(path::ReadFileToString(content, 1024 * 1024, &before, nullptr));
   Store store;
@@ -232,4 +235,101 @@ TEST_CASE(ContentRejectsUnsupportedVersionWithoutOverwrite) {
   std::string after;
   CHECK(path::ReadFileToString(content, 1024 * 1024, &after, nullptr));
   CHECK_EQ(after, before);
+}
+
+TEST_CASE(WorkspaceContentRoundTrip) {
+  const auto dir = FreshDir("workspace-roundtrip");
+  Store store;
+  std::string error, list, task, category, event, note, folder;
+  CHECK(store.Load(dir, &error));
+  CHECK(store.CreateList("清单", &list).ok());
+  CHECK(store.CreateTask(list, "交样稿", "2026-12-14", &task, "15:00", 10, {3, "任务备注"}).ok());
+  CHECK(!store.CreateTask(list, "bad", "2026-12-14", nullptr, "24:01").ok());
+  CHECK(store.CreateCategory({"", "个人", "#00ABFF", "local"}, &category).ok());
+  Event meeting;
+  meeting.calendar_id = category;
+  meeting.start_local = "2026-12-14 23:30";
+  meeting.end_local = "2026-12-15 01:00";
+  meeting.title = "跨日";
+  CHECK(store.CreateCalendarEvent(meeting, &event).ok());
+  CHECK(store.CreateFolder("文档", &folder).ok());
+  CHECK(store.CreateNote("备忘录", "第一行\n第二行", &note, "1x", folder).ok());
+  CHECK(store.OrganizeNote(note, store.FindNote(note)->revision, folder, true).ok());
+  Store again;
+  CHECK(again.Load(dir, &error));
+  CHECK_EQ(again.tasks().size(), size_t{1});
+  CHECK_EQ(again.folders().size(), size_t{1});
+  CHECK_EQ(again.notes().size(), size_t{1});
+  CHECK_EQ(again.calendar().events.size(), size_t{1});
+  NoteDocument doc;
+  CHECK(DocumentFromLegacyNote(*again.FindNote(note), &doc, &error));
+  CHECK(doc.pinned && doc.folder_id == folder && doc.blocks.size() == 2);
+  CHECK(doc.blocks.front().type == NoteBlockType::kHeading && doc.blocks.back().checked);
+  AgendaQuery query;
+  query.start_date = "2026-12-14";
+  query.end_exclusive = "2026-12-16";
+  auto agenda = QueryAgenda(query, again.calendar(), again.tasks(), again.lists());
+  CHECK_EQ(agenda.items.size(), size_t{3});
+  CHECK_EQ(agenda.items.front().start_minute, 900);
+  CHECK(again.UpdateTask(task, again.FindTask(task)->revision, "交样稿", "2026-12-15", false).ok());
+  CHECK(again.SetTaskDone(task, true).ok());
+  CHECK(again.UndoTaskChange().ok());
+  CHECK(!again.FindTask(task)->done);
+  CHECK(again.UndoTaskChange().ok());
+  CHECK_EQ(again.FindTask(task)->due_date, std::string("2026-12-14"));
+  CHECK(again.SetTaskDone(task,true).ok());
+  CHECK(again.DeleteEvent(event).ok());
+  Store restored;
+  CHECK(restored.Load(dir, &error));
+  CHECK_EQ(restored.trash().size(), size_t{1});
+  CHECK(restored.RestoreTrash(restored.trash().front().id, nullptr).ok());
+  CHECK_EQ(restored.calendar().events.size(), size_t{1});
+  CHECK_EQ(restored.FindTask(task)->details.priority, 3);
+  CHECK_EQ(restored.FindTask(task)->details.notes, std::string("任务备注"));
+  CHECK(restored.FindTask(task)->done);
+  CHECK_EQ(restored.FindTask(task)->due_time, std::string("15:00"));
+}
+
+TEST_CASE(WorkspaceTimerClaimOnce) {
+  runtime::TimeSession session;
+  std::string error;
+  int64_t now = 1797200000000LL;
+  session.SetClockForTesting([&] {return now;});
+  auto* timer = session.EnsureSession("test", runtime::SessionKind::kCountdown, 60000, &error);
+  CHECK(timer != nullptr);
+  CHECK(session.Start("test", timer->revision, &error));
+  now += 70000;
+  CHECK_EQ(session.CollectDue(now).size(), size_t{1});
+  CHECK(session.CollectDue(now).empty());
+  runtime::TimeSession restored;
+  CHECK(restored.LoadFromJson(session.Serialize(), &error));
+  CHECK(restored.CollectDue(now).empty());
+}
+
+TEST_CASE(WorkspaceAttachmentAndLegacyImport) {
+  auto dir = FreshDir("workspace-assets");
+  Store store;
+  std::string error,id;
+  CHECK(store.Load(dir,&error));
+  CHECK(store.CreateNote("test","body",&id).ok());
+  auto file = dir/L"export.txt";
+  CHECK(path::WriteFileAtomic(file,"abc",&error));
+  CHECK(store.AttachFile(id,store.FindNote(id)->revision,file).ok());
+  CHECK(store.AttachFile(id,store.FindNote(id)->revision,file).ok());
+  Event event;
+  event.title = "all-day";
+  event.start_local = "2026-12-31";
+  event.end_local = "2027-01-01";
+  event.all_day = true;
+  CHECK(store.ImportSchedule("source", {event,event}).ok());
+  CHECK(store.ImportSchedule("source", {event,event}).ok());
+  Store again;
+  CHECK(again.Load(dir,&error));
+  CHECK_EQ(again.calendar().events.size(),size_t{2});
+  CHECK_EQ(again.FindNote(id)->assets.size(),size_t{1});
+  CHECK_EQ(again.FindNote(id)->assets.front().sha256,
+           std::string("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+  CHECK(again.DeleteNote(id).ok());
+  CHECK(again.RestoreTrash(again.trash().front().id,nullptr).ok());
+  CHECK_EQ(again.FindNote(id)->assets.front().name,std::string("export.txt"));
 }

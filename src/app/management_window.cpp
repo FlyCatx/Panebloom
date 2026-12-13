@@ -5,6 +5,7 @@
  * 线程：全部工作在创建窗口的 UI 线程；业务写入只经 ManagementHost。
  */
 #include "app/management_window.h"
+#include <shlwapi.h>
 
 #include <commctrl.h>
 #include <windowsx.h>
@@ -52,6 +53,8 @@ constexpr UINT kMsgSyncEdits = WM_APP + 60;
 constexpr UINT kMsgEditTab = WM_APP + 61;
 constexpr UINT kMsgEditEscape = WM_APP + 62;
 constexpr UINT kMsgEditEnter = WM_APP + 63;
+
+constexpr int kBack=9401,kForward=9402,kNavSearch=9403,kSidebarTrack=9404;
 
 constexpr int kNavBase = 100;
 constexpr int kOpenEditor = 110;
@@ -314,6 +317,7 @@ bool ManagementWindow::Show(HWND owner, ManagementHost* host, gfx::RenderDevice*
   options.min_width_dip = 800;
   options.min_height_dip = 560;
   options.close_hides = true;
+  options.inset_sidebar = true;
   options.render_device = render_device_;
   std::string create_error;
   if (!Create(owner, options, &create_error)) {
@@ -324,7 +328,7 @@ bool ManagementWindow::Show(HWND owner, ManagementHost* host, gfx::RenderDevice*
   edit_parent_ = hwnd_;
   // Create() 期间的首次 WM_PAINT 还没有 edit_parent，不能把同步标志永久留在 true。
   sync_pending_ = false;
-  page_ = std::clamp(page < 0 ? 0 : page, 0, 5);
+  page_ = std::clamp(page < 0 ? 0 : page, 0, 8);
   ApplyEditFont();
   ApplyEditColors();
   ApplyUiThemeFromSettings();
@@ -350,7 +354,7 @@ bool ManagementWindow::visible() const { return ui::Window::visible(); }
 
 void ManagementWindow::FocusWidget(const std::string& id) {
   if (!host_ || !host_->Config().FindWidget(id)) return;
-  selected_widget_id_ = id;
+  if (page_==0 && id!=selected_widget_id_) Remember();
   SetPage(0);
   SelectWidget(id);
   ShowWindow(hwnd_, SW_SHOWNORMAL);
@@ -396,12 +400,14 @@ void ManagementWindow::OnRestored() {
 }
 
 void ManagementWindow::OnDpiChanged() {
+  library_previews_.clear();
   ApplyEditFont();
   ApplyEditColors();
   Invalidate();
 }
 
 void ManagementWindow::OnThemeChanged() {
+  library_previews_.clear();
   ApplyEditColors();
   ApplyEditFont();
   Invalidate();
@@ -571,18 +577,18 @@ RectF ManagementWindow::SidebarRect() const {
   const RectF body = body_rect();
   const float width = body.Width() < 900.0f ? tokens().sizes.sidebar_compact
                                             : tokens().sizes.sidebar;
-  return RectF{body.left, body.top, body.left + width, body.bottom};
+  return RectF{body.left+9, body.top+8, body.left+9+width, body.bottom-8};
 }
 
 RectF ManagementWindow::ContentViewport() const {
   const RectF body = body_rect();
   const RectF sidebar = SidebarRect();
-  const float margin = 24.0f;
+  const float margin = 20.0f;
   // 内容视口末端为滚动条槽预留固定宽度；滚动条不覆盖卡片、文字和输入框。
   const float scroll_gutter = 14.0f;
   const float bar_height = DraftBarVisible() ? 62.0f : 12.0f;
-  return RectF{sidebar.right + margin, body.top + 88.0f,
-               body.right - margin - scroll_gutter, body.bottom - bar_height};
+  return RectF{sidebar.right + margin, body.top + 52.0f,
+               body.right - 7 - scroll_gutter, body.bottom - bar_height};
 }
 
 bool ManagementWindow::DraftBarVisible() const {
@@ -620,9 +626,76 @@ bool ManagementWindow::IsPageNav(int id) const {
   return id >= kNavBase && id < kNavBase + 9;
 }
 
+bool ManagementWindow::HeaderControl(float x,float y) const {
+  return HitTest(x,y)!=nullptr || popup_.owner!=0;
+}
+
+ManagementWindow::Visit ManagementWindow::CurrentVisit() const {
+  return {page_,property_tab_,library_category_,last_focus_,scroll_[page_],list_scroll_,
+          property_scroll_,sidebar_scroll_,selected_widget_id_,library_search_,nav_filter_,
+          screen_id_,ai_selected_id_,library_size_,library_styles_};
+}
+
+void ManagementWindow::Remember() {
+  if (replay_ || capture_mode_) return;
+  if (past_.size()>=100) past_.erase(past_.begin());
+  past_.push_back(CurrentVisit());
+  future_.clear();
+}
+
+bool ManagementWindow::Travel(bool forward) {
+  if (popup_.owner || capture_mode_) return false;
+  auto& source=forward ? future_ : past_;
+  auto& destination=forward ? past_ : future_;
+  while (!source.empty()) {
+    const Visit visit=source.back();
+    source.pop_back();
+    if (visit.page==0 && !visit.widget.empty() &&
+        std::find(widget_ids_.begin(),widget_ids_.end(),visit.widget)==widget_ids_.end()) continue;
+    if (visit.page==4 && !visit.connection.empty() && visit.connection!=ai_selected_id_ && host_->Ai()) {
+      const auto& connections=host_->Ai()->Config().mutable_config().connections;
+      const auto item=std::find_if(connections.begin(),connections.end(),
+          [&](const auto& connection){return connection.id==visit.connection;});
+      if (item==connections.end()) continue;
+      destination.push_back(CurrentVisit());
+      pending_key_.clear();
+      ai_draft_=*item;
+      ai_selected_id_=item->id;
+      ai_draft_new_=false;
+    } else destination.push_back(CurrentVisit());
+    replay_=true;
+    SetPage(visit.page);
+    if (page_==0 && !visit.widget.empty()) SelectWidget(visit.widget);
+    property_tab_=visit.tab;
+    library_search_=visit.search;
+    library_category_=visit.category;
+    library_size_=visit.span;
+    library_styles_=visit.styles;
+    nav_filter_=visit.filter;
+    screen_id_=visit.screen;
+    scroll_[page_]=visit.scroll;
+    metrics_[page_].content_height=std::max(metrics_[page_].content_height,visit.scroll+metrics_[page_].viewport_height);
+    property_scroll_=visit.form;
+    list_scroll_=visit.list;
+    sidebar_scroll_=visit.sidebar;
+    focus_id_=last_focus_=visit.focus;
+    replay_=false;
+    Invalidate();
+    return true;
+  }
+  Invalidate();
+  return false;
+}
+
 void ManagementWindow::SetPage(int page) {
+  library_previews_.clear();
   const int clamped = std::clamp(page, 0, 8);
   if (clamped != page_) {
+    Remember();
+    pending_key_.clear();
+    nav_filter_.clear();
+    sidebar_scroll_=0;
+    focus_id_=last_focus_=NavIdForPage(clamped);
     ClosePopup();
     property_scroll_ = 0.0f;
     active_edit_id_ = 0;
@@ -715,109 +788,128 @@ void ManagementWindow::OnPaint(ui::Canvas& canvas) {
   }
 }
 
-void ManagementWindow::RenderSidebar(ui::Canvas& canvas, const RectF& body) {
-  const ui::Palette& palette = theme().palette;
-  const RectF sidebar = SidebarRect();
-  canvas.FillRect(sidebar, palette.sidebar);
-  canvas.DrawLine(sidebar.right - 0.5f, body.top, sidebar.right - 0.5f, body.bottom,
-                  palette.divider, 1.0f);
-  const float x = sidebar.left + 20.0f;
-  const float top = body.top + 20.0f;
-  const RectF brand_icon{x, top, x + 34.0f, top + 34.0f};
-  canvas.FillRoundRect(brand_icon, 10.0f, palette.accent);
-  const float square = 7.0f;
-  const float gap = 3.0f;
-  const float origin_x = brand_icon.left + 9.0f;
-  const float origin_y = brand_icon.top + 9.0f;
-  for (int row = 0; row < 2; ++row) {
-    for (int column = 0; column < 2; ++column) {
-      canvas.FillRoundRect(RectF{origin_x + column * (square + gap),
-                                 origin_y + row * (square + gap),
-                                 origin_x + column * (square + gap) + square,
-                                 origin_y + row * (square + gap) + square},
-                           2.0f, palette.white);
+void ManagementWindow::RenderSidebar(ui::Canvas& canvas, const RectF&) {
+  const auto& p=theme().palette;
+  const auto side=SidebarRect();
+  const bool zh=i18n::CurrentLocale()==i18n::Locale::kZhCN;
+  canvas.FillRoundRect(side,16,p.sidebar);
+  canvas.StrokeRoundRect(side.Inset(.5f),16,ui::WithAlpha(p.focus,.24f),1);
+  canvas.PushRoundClip(side,16);
+  const float x=side.left+10;
+  const RectF search{x,side.top+53,side.right-10,side.top+81};
+  canvas.FillRoundRect(search,14,theme().dark ? ui::Color{.173f,.196f,.216f,1} : p.control);
+  if (focus_id_==kNavSearch) canvas.DrawFocusRing(search,14,p.focus,1);
+  canvas.StrokeRoundRect({x+10,search.top+9,x+19,search.top+18},4.5f,p.secondary,1.25f);
+  canvas.DrawLine(x+18,search.top+17,x+22,search.top+21,p.secondary,1.25f);
+  DrawTextInput(canvas,kNavSearch,{x+20,search.top,search.right-3,search.bottom},nav_filter_,false,false,64);
+  auto label=ui::BodyStyle(tokens());
+  label.size=13; label.weight=600; label.ellipsis=true;
+  if (nav_filter_.empty() && active_edit_id_!=kNavSearch)
+    canvas.DrawText(zh ? L"搜索" : L"Search",{x+29,search.top,search.right-6,search.bottom},label,p.secondary);
+  const float top=search.bottom+12;
+  canvas.FillCircle(x+25,top+19,19,p.accent);
+  canvas.DrawGlyph(0xE7F4,{x+6,top,x+44,top+38},20,p.white);
+  canvas.DrawText(zh ? L"本地工作区" : L"Local workspace",{x+53,top,side.right-10,top+20},label,p.text);
+  auto caption=ui::CaptionStyle(tokens());
+  caption.size=11;
+  canvas.DrawText(L"Desktop Widget  "+Utf8ToUtf16(host_ ? host_->Version() : ""),
+                  {x+53,top+19,side.right-6,top+37},caption,p.secondary);
+  const RectF list{x,side.top+149,side.right-6,side.bottom-6};
+  const auto categories=widget::Categories();
+  const bool library=page_==1 && nav_filter_.empty();
+  const float extent=nav_filter_.empty() ? 348.f+(library ? static_cast<float>(categories.size()+1)*28.f+8 : 0) : 0.f;
+  sidebar_max_=std::max(0.f,extent-list.Height());
+  sidebar_scroll_=std::clamp(sidebar_scroll_,0.f,sidebar_max_);
+  float y=list.top-sidebar_scroll_;
+  const S items[]={S::kNavDesktop,S::kNavLibrary,S::kNavScreens,S::kNavGeneral,S::kNavServices,
+                   S::kNavAppearance,S::kNavSchemes,S::kNavAdvanced,S::kNavAbout,S::kNavEditor};
+  const wchar_t icons[]={0xE7F4,0xE8F1,0xE7F8,0xE713,0xE774,0xE790,0xE74E,0xE74C,0xE946,0xE70F};
+  const ui::Color colors[]={{.02f,.54f,1,1},{.35f,.35f,.88f,1},{.13f,.61f,.87f,1},
+    {.52f,.53f,.57f,1},{.12f,.74f,.39f,1},{.73f,.31f,.92f,1},{1,.55f,.08f,1},
+    {.26f,.29f,.34f,1},{.03f,.55f,1,1},{.97f,.32f,.29f,1}};
+  current_clip_=list;
+  canvas.PushClip(list);
+  bool found=false;
+  for (int i=0;i<10;++i) {
+    const auto name=WF(items[i]);
+    if (!nav_filter_.empty() && !StrStrIW(name.c_str(),Utf8ToUtf16(nav_filter_).c_str())) continue;
+    found=true;
+    if ((i==3 || i==9) && nav_filter_.empty()) y+=14;
+    const int id=i==9 ? kOpenEditor : NavIdForPage(i);
+    const RectF row{x,y,side.right-27,y+32};
+    const bool selected=i==page_;
+    if (selected || hover_id_==id || pressed_id_==id)
+      canvas.FillRoundRect(row,8,selected ? p.accent : pressed_id_==id ? p.pressed : p.hover);
+    if (focus_id_==id && !selected) canvas.DrawFocusRing(row.Inset(1),8,p.focus,1);
+    const RectF box{x+7,y+6,x+27,y+26};
+    canvas.FillRoundRect(box,5,colors[i]);
+    canvas.DrawGlyph(icons[i],box,14,p.white);
+    canvas.DrawText(name,{x+33,y,row.right-3,y+32},label,selected ? p.white : p.text);
+    AddHit(id,row,name,i==9 ? L"button" : L"tab",true,name);
+    focus_order_.push_back(id);
+    y+=32;
+    if (library && i==1) {
+      for (size_t n=0;n<=categories.size();++n) {
+        const int action=kLibCategoryBase+static_cast<int>(n);
+        const auto title=n==0 ? WF(S::kLibraryAllCategories) : WF(widget::CategoryLabel(categories[n-1]));
+        const RectF chip{x+25,y,row.right,y+28};
+        const bool chosen=static_cast<int>(n)-1==library_category_;
+        if (chosen || hover_id_==action) canvas.FillRoundRect(chip,7,chosen ? p.selected : p.hover);
+        if (focus_id_==action) canvas.DrawFocusRing(chip.Inset(1),7,p.focus,1);
+        canvas.DrawText(title,{chip.left+9,y,chip.right,y+28},caption,chosen ? p.text : p.secondary);
+        AddHit(action,chip,title,L"radio");
+        focus_order_.push_back(action);
+        y+=28;
+      }
+      y+=8;
     }
   }
-  ui::TextStyle name_style = ui::SectionStyle(tokens());
-  name_style.weight = 600;
-  canvas.DrawText(WF(S::kAppTitle), RectF{x + 44.0f, top, sidebar.right - 12.0f, top + 22.0f},
-                  name_style, palette.text);
-  ui::TextStyle caption = ui::CaptionStyle(tokens());
-  canvas.DrawText(L"v" + Utf8ToUtf16(host_ ? host_->Version() : "0.0.0"),
-                  RectF{x + 44.0f, top + 20.0f, sidebar.right - 12.0f, top + 36.0f}, caption,
-                  palette.secondary);
-
-  const float nav_x = sidebar.left + 12.0f;
-  const float nav_width = sidebar.Width() - 24.0f;
-  float nav_y = body.top + 76.0f;
-  const S nav_items[] = {S::kNavDesktop,  S::kNavLibrary,  S::kNavScreens,
-                         S::kNavGeneral,  S::kNavServices, S::kNavAppearance,
-                         S::kNavSchemes,  S::kNavAdvanced, S::kNavAbout};
-  const wchar_t glyphs[] = {0xE7F4, 0xE8F1, 0xE7F8, 0xE713, 0xE774,
-                            0xE790, 0xE74E, 0xE74C, 0xE946};
-  for (int i = 0; i < 9; ++i) {
-    const RectF item{nav_x, nav_y, nav_x + nav_width, nav_y + 36.0f};
-    ui::ControlState state;
-    state.selected = page_ == i;
-    state.hover = hover_id_ == NavIdForPage(i);
-    state.pressed = pressed_id_ == NavIdForPage(i);
-    state.focused = focus_id_ == NavIdForPage(i);
-    ui::DrawNavItem(canvas, palette, item, glyphs[i], WF(nav_items[i]), state, 8.0f);
-    AddHit(NavIdForPage(i), item, WF(nav_items[i]), L"tab", !state.selected,
-           WF(nav_items[i]));
-    if (!state.selected) focus_order_.push_back(NavIdForPage(i));
-    nav_y += 40.0f;
+  if (!found) canvas.DrawText(zh ? L"没有匹配的页面" : L"No matching pages",
+      {x+8,y,list.right,y+32},caption,p.secondary);
+  canvas.PopClip();
+  current_clip_=body_rect();
+  if (sidebar_max_>0) {
+    sidebar_track_={side.right-14,list.top,side.right-3,list.bottom};
+    ui::DrawScrollbar(canvas,p,sidebar_track_,sidebar_scroll_/sidebar_max_,list.Height()/extent);
+    AddHit(kSidebarTrack,sidebar_track_,WF(S::kCommonScrollBar),L"scrollbar");
   }
-
-  const float editor_y = body.bottom - 76.0f;
-  const RectF editor_card{nav_x, editor_y, nav_x + nav_width, editor_y + 60.0f};
-  ui::DrawCard(canvas, palette, editor_card, 10.0f, hover_id_ == kOpenEditor);
-  canvas.FillRoundRect(RectF{editor_card.left + 10.0f, editor_card.top + 14.0f,
-                             editor_card.left + 34.0f, editor_card.top + 38.0f},
-                       7.0f, palette.selected);
-  canvas.DrawGlyph(0xE70F, RectF{editor_card.left + 13.0f, editor_card.top + 17.0f,
-                                editor_card.left + 31.0f, editor_card.top + 35.0f},
-                   14.0f, palette.accent);
-  ui::TextStyle editor_title = ui::BodyStyle(tokens());
-  editor_title.weight = 600;
-  canvas.DrawText(WF(S::kNavEditor),
-                  RectF{editor_card.left + 42.0f, editor_card.top + 10.0f,
-                        editor_card.right - 8.0f, editor_card.top + 32.0f},
-                  editor_title, palette.text);
-  canvas.DrawText(WF(S::kNavEditorShort),
-                  RectF{editor_card.left + 42.0f, editor_card.top + 30.0f,
-                        editor_card.right - 8.0f, editor_card.top + 48.0f},
-                  caption, palette.secondary);
-  AddHit(kOpenEditor, editor_card, WF(S::kNavEditor), L"button");
+  canvas.PopRoundClip();
 }
 
-void ManagementWindow::RenderHeader(ui::Canvas& canvas, const RectF& body, int title_id,
-                                    int subtitle_id, bool desktop_actions) {
-  const ui::Palette& palette = theme().palette;
-  const RectF sidebar = SidebarRect();
-  const float left = sidebar.right + 24.0f;
-  float right = body.right - 24.0f;
-  if (desktop_actions) {
-    const float editor_width = 148.0f;
-    const float add_width = 112.0f;
-    const float gap = 8.0f;
-    const float total = editor_width + add_width + gap;
-    const RectF editor_rect{right - total, body.top + 22.0f, right - add_width - gap,
-                            body.top + 22.0f + 32.0f};
-    const RectF add_rect{right - add_width, body.top + 22.0f, right, body.top + 54.0f};
-    DrawActionButton(canvas, kOpenEditorHeader, editor_rect, WF(S::kEditorOpen),
-                     ui::ButtonKind::kSecondary);
-    DrawActionButton(canvas, kAddWidget, add_rect, L"+ " + WF(S::kNavLibrary),
-                     ui::ButtonKind::kPrimary);
-    right -= total + 16.0f;
+void ManagementWindow::RenderHeader(ui::Canvas& canvas,const RectF& body,int title_id,
+                                    int,bool desktop_actions) {
+  const auto& p=theme().palette;
+  const float x=SidebarRect().right+8;
+  const RectF capsule{x,8,x+73,44};
+  canvas.FillRoundRect(capsule,18,ui::Mix(p.window,p.control,.52f));
+  canvas.StrokeRoundRect(capsule.Inset(.5f),18,ui::WithAlpha(p.focus,.24f),1);
+  canvas.DrawLine(x+36.5f,16,x+36.5f,36,p.divider,1);
+  const bool zh=i18n::CurrentLocale()==i18n::Locale::kZhCN;
+  for (int i=0;i<2;++i) {
+    const bool enabled=i ? !future_.empty() : !past_.empty();
+    const int id=i ? kForward : kBack;
+    const RectF half{x+i*36.5f,8,x+(i+1)*36.5f,44};
+    if (enabled && (hover_id_==id || pressed_id_==id))
+      canvas.FillRoundRect(half.Inset(2),16,pressed_id_==id ? p.pressed : p.hover);
+    if (enabled && focus_id_==id) canvas.DrawFocusRing(half.Inset(2),16,p.focus,1);
+    canvas.DrawChevron({half.left+7,13,half.right-7,39},i!=0,enabled ? p.text : ui::WithAlpha(p.text,.31f),1.5f);
+    const auto name=i ? (zh ? L"前进" : L"Forward") : (zh ? L"返回" : L"Back");
+    AddHit(id,half,name,L"button",enabled,name,!enabled);
+    if (enabled) focus_order_.push_back(id);
   }
-  ui::TextStyle title = ui::TitleStyle(tokens());
-  canvas.DrawText(WF(static_cast<S>(title_id)),
-                  RectF{left, body.top + 20.0f, right, body.top + 50.0f}, title, palette.text);
-  ui::TextStyle subtitle = ui::CaptionStyle(tokens());
-  canvas.DrawText(WF(static_cast<S>(subtitle_id)),
-                  RectF{left, body.top + 50.0f, right, body.top + 70.0f}, subtitle,
-                  palette.secondary);
+  float right=body.right-21;
+  if (desktop_actions) {
+    DrawActionButton(canvas,kAddWidget,{right-110,12,right,40},L"+ "+WF(S::kNavLibrary),ui::ButtonKind::kPrimary);
+    right-=118;
+    if (right-x>360) {
+      DrawActionButton(canvas,kOpenEditorHeader,{right-130,12,right,40},WF(S::kEditorOpen),ui::ButtonKind::kSecondary);
+      right-=138;
+    }
+  }
+  auto title=ui::SectionStyle(tokens());
+  title.size=16;
+  title.weight=700;
+  canvas.DrawText(WF(static_cast<S>(title_id)),{x+85,8,right-6,44},title,p.text);
 }
 
 void ManagementWindow::ShowDraftBar(ui::Canvas& canvas, const RectF& viewport) {
@@ -889,7 +981,7 @@ bool ManagementWindow::DrawActionButton(ui::Canvas& canvas, int id, const RectF&
 }
 
 void ManagementWindow::DrawCard(ui::Canvas& canvas, const RectF& rect) {
-  ui::DrawCard(canvas, theme().palette, rect, tokens().radii.card, false);
+  canvas.FillRoundRect(rect,tokens().radii.card,theme().palette.card);
 }
 
 void ManagementWindow::AddHit(int id, const RectF& rect, const std::wstring& name,
@@ -929,23 +1021,23 @@ void ManagementWindow::DrawTextInput(ui::Canvas& canvas, int id, const RectF& fr
                                      const std::string& value, bool multiline, bool read_only,
                                      int max_chars, bool error) {
   const ui::Palette& palette = theme().palette;
-  const std::string effective = FieldValue(id, value);
+  const std::string effective = id==kAiKeyEdit ? std::string() : id==kNavSearch || id==kLibSearchEdit ? value : FieldValue(id, value);
   ui::ControlState state;
   state.focused = focus_id_ == id;
   state.disabled = read_only;
   state.error = error;
-  ui::DrawInputFrame(canvas, palette, frame, state, tokens().radii.control);
-  if (capture_mode_) {
+  if (id!=kNavSearch) ui::DrawInputFrame(canvas, palette, frame, state, tokens().radii.control);
+  if (capture_mode_ || active_edit_id_!=id) {
     ui::TextStyle style = ui::BodyStyle(tokens());
     style.valign = multiline ? ui::TextVAlign::kTop : ui::TextVAlign::kCenter;
     style.wrap = multiline;
     style.ellipsis = !multiline;
     const RectF inner = frame.Inset(1.5f);
-    canvas.DrawText(Utf8ToUtf16(effective), RectF{inner.left + 9.0f, inner.top + 2.0f,
+    canvas.DrawText(id==kAiKeyEdit && !pending_key_.empty() ? L"••••••••" : Utf8ToUtf16(effective), RectF{inner.left + 9.0f, inner.top + 2.0f,
                                                   inner.right - 9.0f, inner.bottom - 2.0f},
                     style, palette.text);
   }
-  AddHit(id, frame, L"", L"edit", true);
+  AddHit(id, frame, id==kNavSearch || id==kLibSearchEdit ? (i18n::CurrentLocale()==i18n::Locale::kZhCN ? L"搜索" : L"Search") : L"", L"edit", true);
   focus_order_.push_back(id);
   EditSpec spec;
   spec.id = id;
@@ -1007,15 +1099,16 @@ void ManagementWindow::DrawToggleRow(ui::Canvas& canvas, int id, const RectF& re
     canvas.DrawText(label, RectF{rect.left + 8.0f, rect.top, rect.right - 60.0f, rect.bottom},
                     body, disabled ? palette.disabled : palette.text);
   } else {
-    const float block_top = rect.Center().y - 20.0f;
+    const float block_top = rect.top + 4;
     canvas.DrawText(label,
-                    RectF{rect.left + 8.0f, block_top, rect.right - 60.0f, block_top + 24.0f},
+                    RectF{rect.left + 8.0f, block_top, rect.right - 60.0f, block_top + 20.0f},
                     body, disabled ? palette.disabled : palette.text);
     ui::TextStyle caption = ui::CaptionStyle(tokens());
+    caption.size = 11.5f;
     caption.wrap = true;
     caption.valign = ui::TextVAlign::kTop;
     canvas.DrawText(note,
-                    RectF{rect.left + 8.0f, block_top + 24.0f, rect.right - 60.0f,
+                    RectF{rect.left + 8.0f, block_top + 20.0f, rect.right - 60.0f,
                           rect.bottom - 2.0f},
                     caption, palette.secondary);
   }
@@ -1024,8 +1117,7 @@ void ManagementWindow::DrawToggleRow(ui::Canvas& canvas, int id, const RectF& re
   state.pressed = pressed_id_ == id;
   state.focused = focus_id_ == id;
   state.disabled = disabled;
-  const RectF toggle_rect{rect.right - 48.0f, rect.Center().y - 11.0f, rect.right - 10.0f,
-                          rect.Center().y + 11.0f};
+  const RectF toggle_rect{rect.right-48,rect.Center().y-10,rect.right-4,rect.Center().y+10};
   ui::DrawToggle(canvas, palette, toggle_rect, on, state);
   AddHit(id, rect, label, L"checkbox", !disabled, L"", disabled);
   if (!disabled) focus_order_.push_back(id);
@@ -1068,7 +1160,7 @@ void ManagementWindow::DrawChoiceRow(ui::Canvas& canvas, int id, const RectF& re
       choice_style.weight = 600;
       canvas.DrawText(choices[i],
                       RectF{item.left + 8.0f, item.top, item.right - 8.0f, item.bottom},
-                      choice_style, disabled ? palette.disabled : palette.accent);
+                      choice_style, disabled ? palette.disabled : palette.text);
     }
     AddHit(choice_id, item, choices[i], L"radio", !disabled, L"", disabled);
     if (!disabled) focus_order_.push_back(choice_id);
@@ -1096,7 +1188,7 @@ float ManagementWindow::RenderDesktopPage(ui::Canvas& canvas, const RectF& viewp
   DrawCard(canvas, list_card);
 
   ui::TextStyle section = ui::SectionStyle(tokens());
-  canvas.DrawText(WF(S::kNavDesktop),
+  canvas.DrawText(i18n::CurrentLocale()==i18n::Locale::kZhCN ? L"组件" : L"Widgets",
                   RectF{list_card.left + 16.0f, list_card.top + 12.0f,
                         list_card.right - 16.0f, list_card.top + 36.0f},
                   section, palette.text);
@@ -1276,16 +1368,19 @@ void ManagementWindow::RenderDesktopProperties(ui::Canvas& canvas, const RectF& 
     state.hover = hover_id_ == id;
     state.pressed = pressed_id_ == id;
     state.focused = focus_id_ == id;
-    if (state.selected) {
-      canvas.FillRoundRect(tab, 7.0f, palette.selected);
-      canvas.StrokeRoundRect(tab, 7.0f, WithAlpha(palette.accent, 0.75f), 1.0f);
-      ui::TextStyle tab_style = ui::CaptionStyle(tokens());
-      tab_style.align = ui::TextAlign::kCenter;
-      tab_style.weight = 600;
-      canvas.DrawText(WF(tabs[i]), tab.Inset(4.0f), tab_style, palette.accent);
-    } else {
-      ui::DrawTab(canvas, palette, tab, WF(tabs[i]), state, 7.0f);
-    }
+    if (state.selected || state.hover || state.pressed)
+      canvas.FillRoundRect(tab,7,state.selected ? palette.selected : state.pressed ? palette.pressed : palette.hover);
+    if (state.selected || state.focused)
+      canvas.StrokeRoundRect(tab.Inset(.5f),7,state.focused ? palette.focus : palette.accent,1);
+    auto tab_style=ui::CaptionStyle(tokens());
+    tab_style.align=ui::TextAlign::kCenter;
+    tab_style.weight=600;
+    const wchar_t* compact[]={L"内容",L"外观",L"位置",L"交互",L"层级",L"参数"};
+    const wchar_t* short_en[]={L"Item",L"Style",L"Pos",L"Input",L"Layer",L"More"};
+    const auto title=tab_width<84 ? std::wstring(i18n::CurrentLocale()==i18n::Locale::kZhCN ?
+        compact[i] : short_en[i]) : WF(tabs[i]);
+    if (tab_width<44) tab_style.size=10;
+    canvas.DrawText(title,tab,tab_style,state.selected ? palette.text : palette.secondary);
     AddHit(id, tab, WF(tabs[i]), L"tab");
     focus_order_.push_back(id);
   }
@@ -1705,6 +1800,8 @@ float ManagementWindow::RenderPropertiesForTab(ui::Canvas& canvas, const RectF& 
           widget.type == Type::kMedia         ? (en ? L"Vinyl" : L"黑胶唱片")
           : widget.type == Type::kQuickLaunch ? (en ? L"Icon grid" : L"图标宫格")
           : widget.type == Type::kSlideshow   ? (en ? L"Album captions" : L"相册回忆")
+          : widget.type == Type::kAnalogClock || widget.type == Type::kClock
+              ? (en ? L"Dark analog dial" : L"深色模拟表盘")
           : widget.type == Type::kBattery     ? (en ? L"Ring on large cards" : L"大卡使用电量环")
                                               : nullptr;
       if (style) {
@@ -2076,12 +2173,6 @@ float ManagementWindow::RenderExtensionsPage(ui::Canvas& canvas, const RectF& vi
                                              float scroll) {
   const ui::Palette& palette = theme().palette;
   float y = viewport.top - scroll;
-  ui::TextStyle hint = ui::BodyStyle(tokens());
-  hint.wrap = true;
-  canvas.DrawText(WF(S::kExtHint),
-                  RectF{viewport.left, y, viewport.right, y + 48.0f}, hint,
-                  palette.secondary);
-  y += 56.0f;
   const auto plugins = host_->Plugins();
   const float row_height = 44.0f;
   const float table_height = 44.0f + std::max(1, static_cast<int>(plugins.size())) * row_height;
@@ -2151,175 +2242,103 @@ float ManagementWindow::RenderExtensionsPage(ui::Canvas& canvas, const RectF& vi
                    RectF{viewport.left + 158.0f, y, viewport.left + 316.0f, y + 30.0f},
                    WF(S::kExtOpenFolder), ui::ButtonKind::kSecondary);
   y += 38.0f;
-  ui::TextStyle isolation = ui::CaptionStyle(tokens());
-  isolation.wrap = true;
-  canvas.DrawText(WF(S::kExtIsolation),
-                  RectF{viewport.left, y, viewport.right, y + 52.0f}, isolation,
-                  palette.secondary);
-  return y + 52.0f - viewport.top + scroll;
+  return y - viewport.top + scroll;
 }
 
 float ManagementWindow::RenderSettingsPage(ui::Canvas& canvas, const RectF& viewport,
                                            float scroll) {
   const ui::Palette& palette = theme().palette;
   float y = viewport.top - scroll;
-  const float card_gap = 12.0f;
+  const float card_gap=10;
+  auto caption=ui::CaptionStyle(tokens());
+  caption.size=11.5f;
+  caption.wrap=true;
+  auto body=ui::BodyStyle(tokens());
+  body.size=13;
+  body.weight=600;
+  const float x=viewport.left+12,right=viewport.right-12;
+  const auto divider=[&](float line) { canvas.DrawLine(x,line,right,line,palette.divider,1); };
+  constexpr float row_h=44;
+  DrawCard(canvas,{viewport.left,y,viewport.right,y+row_h+44});
+  const RectF icon{x,y+9,x+26,y+35};
+  canvas.FillRoundRect(icon,7,palette.accent);
+  canvas.DrawGlyph(0xE768,icon,16,palette.white);
+  DrawToggleRow(canvas,kAutostartToggle,{x+30,y+2,right+4,y+row_h},
+                WF(S::kSettingsAutostart),L"",host_->Settings().autostart);
+  y+=row_h;
+  divider(y);
+  DrawToggleRow(canvas,kOpenManagerToggle,{x-8,y,right+4,y+44},
+                WF(S::kSettingsOpenManager),L"",host_->Settings().open_manager_on_start);
+  y+=44+card_gap;
+  constexpr float language_h=44;
+  DrawCard(canvas,{viewport.left,y,viewport.right,y+language_h+44});
+  auto choices=[&](int id,const std::wstring& name,const std::vector<std::wstring>& values,int selected,float h) {
+    const float end=right-198;
+    canvas.DrawText(name,{x,y,end,y+(h==44 ? h : 27)},body,palette.text);
+    DrawChoiceRow(canvas,id,{end+6,y+h/2-16,right,y+h/2+16},L"",values,selected);
+  };
+  choices(kLangBase,WF(S::kSettingsLanguage),{W(i18n::LocaleNativeName(i18n::Locale::kZhCN)),
+          W(i18n::LocaleNativeName(i18n::Locale::kEnUS))},i18n::CurrentLocale()==i18n::Locale::kEnUS ? 1 : 0,language_h);
+  y+=language_h;
+  divider(y);
+  choices(kWeekBase,WF(S::kSettingsWeekStart),{WF(S::kSettingsMonday),WF(S::kSettingsSunday)},
+          host_->Settings().week_start==calendar::WeekStart::kSunday ? 1 : 0,44);
+  y+=44+card_gap;
+  DrawCard(canvas,{viewport.left,y,viewport.right,y+48});
+  canvas.DrawText(WF(S::kSettingsSectionAppearance),{x,y,right-134,y+48},body,palette.text);
+  DrawActionButton(canvas,kSettingsOpenAppearance,{right-124,y+12,right,y+36},WF(S::kNavAppearance),
+                   ui::ButtonKind::kSecondary);
+  y+=48+card_gap;
 
-  ui::TextStyle caption = ui::CaptionStyle(tokens());
-  const RectF general{viewport.left, y, viewport.right, y + 330.0f};
-  DrawCard(canvas, general);
-  DrawSectionTitle(canvas,
-                   RectF{general.left + 16.0f, general.top + 12.0f,
-                         general.right - 16.0f, general.top + 60.0f},
-                   WF(S::kSettingsSectionGeneralStartup), WF(S::kSettingsLanguageNote));
-  const int language = i18n::CurrentLocale() == i18n::Locale::kEnUS ? 1 : 0;
-  DrawChoiceRow(canvas, kLangBase,
-                RectF{general.left + 16.0f, general.top + 64.0f, general.right - 16.0f,
-                      general.top + 112.0f},
-                WF(S::kSettingsLanguage),
-                {W(i18n::LocaleNativeName(i18n::Locale::kZhCN)),
-                 W(i18n::LocaleNativeName(i18n::Locale::kEnUS))},
-                language);
-  const int week = host_->Settings().week_start == calendar::WeekStart::kSunday ? 1 : 0;
-  DrawChoiceRow(canvas, kWeekBase,
-                RectF{general.left + 16.0f, general.top + 120.0f, general.right - 16.0f,
-                      general.top + 168.0f},
-                WF(S::kSettingsWeekStart), {WF(S::kSettingsMonday), WF(S::kSettingsSunday)},
-                week);
-  DrawToggleRow(canvas, kOpenManagerToggle,
-                RectF{general.left + 16.0f, general.top + 178.0f, general.right - 16.0f,
-                      general.top + 228.0f},
-                WF(S::kSettingsOpenManager), L"", host_->Settings().open_manager_on_start);
-  DrawToggleRow(canvas, kAutostartToggle,
-                RectF{general.left + 16.0f, general.top + 232.0f, general.right - 16.0f,
-                      general.top + 294.0f},
-                WF(S::kSettingsAutostart), WF(S::kSettingsAutostartNote),
-                host_->Settings().autostart);
-  y += general.Height() + card_gap;
+  // 共用操作列右边界，只有数据目录保留第二行。
+  const float column=std::min(184.f,(right-x-16)/3);
+  auto action=[&](int id,S title,int index) {
+    const float end=right-(column+8)*index;
+    DrawActionButton(canvas,id,{end-column,y+10,end,y+34},WF(title),ui::ButtonKind::kSecondary);
+  };
+  constexpr float edit_h=44;
+  DrawCard(canvas,{viewport.left,y,viewport.right,y+edit_h+44});
+  DrawToggleRow(canvas,kEditMode,{x-8,y,right+4,y+edit_h},
+                WF(S::kAppearanceEditMode),L"",host_->IsEditMode());
+  y+=edit_h;
+  divider(y);
+  action(kFindOffscreen,S::kSettingsFindOffscreen,2);
+  action(kShowAll,S::kAppearanceShowAll,1);
+  action(kHideAll,S::kAppearanceHideAll,0);
+  y+=44+card_gap;
 
-  const RectF appearance{viewport.left, y, viewport.right, y + 130.0f};
-  DrawCard(canvas, appearance);
-  DrawSectionTitle(canvas,
-                   RectF{appearance.left + 16.0f, appearance.top + 12.0f,
-                         appearance.right - 16.0f, appearance.top + 60.0f},
-                   WF(S::kSettingsSectionAppearance), WF(S::kPageAppearanceSubtitle));
-  DrawActionButton(canvas, kSettingsOpenAppearance,
-                   RectF{appearance.left + 16.0f, appearance.top + 70.0f,
-                         appearance.left + 206.0f, appearance.top + 102.0f},
-                   WF(S::kNavAppearance), ui::ButtonKind::kSecondary);
-  y += appearance.Height() + card_gap;
-
-  const RectF desktop{viewport.left, y, viewport.right, y + 212.0f};
-  DrawCard(canvas, desktop);
-  DrawSectionTitle(canvas,
-                   RectF{desktop.left + 16.0f, desktop.top + 12.0f,
-                         desktop.right - 16.0f, desktop.top + 60.0f},
-                   WF(S::kSettingsSectionDesktop), WF(S::kEditModeNote));
-  DrawToggleRow(canvas, kEditMode,
-                RectF{desktop.left + 16.0f, desktop.top + 64.0f, desktop.right - 16.0f,
-                      desktop.top + 112.0f},
-                WF(S::kAppearanceEditMode), L"", host_->IsEditMode());
-  DrawActionButton(canvas, kFindOffscreen,
-                   RectF{desktop.left + 16.0f, desktop.top + 120.0f,
-                         desktop.left + 216.0f, desktop.top + 152.0f},
-                   WF(S::kSettingsFindOffscreen), ui::ButtonKind::kSecondary);
-  DrawActionButton(canvas, kShowAll,
-                   RectF{desktop.left + 16.0f, desktop.top + 160.0f,
-                         desktop.left + 166.0f, desktop.top + 190.0f},
-                   WF(S::kAppearanceShowAll), ui::ButtonKind::kSecondary);
-  DrawActionButton(canvas, kHideAll,
-                   RectF{desktop.left + 174.0f, desktop.top + 160.0f,
-                         desktop.left + 324.0f, desktop.top + 190.0f},
-                   WF(S::kAppearanceHideAll), ui::ButtonKind::kSecondary);
-  y += desktop.Height() + card_gap;
-
-  const RectF shortcut{viewport.left, y, viewport.right, y + 128.0f};
-  DrawCard(canvas, shortcut);
-  DrawSectionTitle(canvas,
-                   RectF{shortcut.left + 16.0f, shortcut.top + 12.0f,
-                         shortcut.right - 16.0f, shortcut.top + 60.0f},
-                   WF(S::kSettingsSectionShortcut), WF(S::kSettingsHotkeyHint));
-  canvas.DrawText(WF(S::kSettingsHotkey),
-                  RectF{shortcut.left + 16.0f, shortcut.top + 68.0f,
-                        shortcut.left + 152.0f, shortcut.top + 94.0f},
-                  caption, palette.secondary);
-  DrawTextInput(canvas, kHotkeyEdit,
-                RectF{shortcut.left + 156.0f, shortcut.top + 64.0f,
-                      shortcut.right - 150.0f, shortcut.top + 96.0f},
-                host_->Settings().edit_shortcut);
-  DrawActionButton(canvas, kHotkeyApply,
-                   RectF{shortcut.right - 142.0f, shortcut.top + 64.0f,
-                         shortcut.right - 16.0f, shortcut.top + 96.0f},
-                   WF(S::kSettingsApplyHotkey), ui::ButtonKind::kPrimary);
-  y += shortcut.Height() + card_gap;
-
-  const RectF data{viewport.left, y, viewport.right, y + 190.0f};
-  DrawCard(canvas, data);
-  DrawSectionTitle(canvas,
-                   RectF{data.left + 16.0f, data.top + 12.0f, data.right - 16.0f,
-                         data.top + 54.0f},
-                   WF(S::kSettingsSectionData), WF(S::kSettingsDataDir));
-  ui::TextStyle path_style = ui::CaptionStyle(tokens());
-  path_style.ellipsis = true;
-  canvas.DrawText(Utf8ToUtf16(host_->DataDir()),
-                  RectF{data.left + 16.0f, data.top + 56.0f, data.right - 16.0f,
-                        data.top + 80.0f},
-                  path_style, palette.secondary);
-  DrawActionButton(canvas, kOpenData,
-                   RectF{data.left + 16.0f, data.top + 88.0f, data.left + 190.0f,
-                         data.top + 118.0f},
-                   WF(S::kSettingsOpenData), ui::ButtonKind::kSecondary);
-  DrawActionButton(canvas, kOpenConfig,
-                   RectF{data.left + 198.0f, data.top + 88.0f, data.left + 382.0f,
-                         data.top + 118.0f},
-                   WF(S::kAboutOpenConfig), ui::ButtonKind::kSecondary);
-  ui::TextStyle data_note = ui::CaptionStyle(tokens());
-  data_note.wrap = true;
-  canvas.DrawText(WF(S::kSettingsDataDir),
-                  RectF{data.left + 16.0f, data.top + 126.0f, data.right - 16.0f,
-                        data.top + 166.0f},
-                  data_note, palette.secondary);
-  y += data.Height() + card_gap;
-
-  const RectF extension{viewport.left, y, viewport.right, y + 128.0f};
-  DrawCard(canvas, extension);
-  DrawSectionTitle(canvas,
-                   RectF{extension.left + 16.0f, extension.top + 12.0f,
-                         extension.right - 16.0f, extension.top + 60.0f},
-                   WF(S::kSettingsSectionExtensionAbout), WF(S::kPageExtensionsSubtitle));
-  DrawActionButton(canvas, kExtReset,
-                   RectF{extension.left + 16.0f, extension.top + 68.0f,
-                         extension.left + 176.0f, extension.top + 100.0f},
-                   WF(S::kExtReset), ui::ButtonKind::kSecondary);
-  DrawActionButton(canvas, kExtOpen,
-                   RectF{extension.left + 184.0f, extension.top + 68.0f,
-                         extension.left + 344.0f, extension.top + 100.0f},
-                   WF(S::kExtOpenFolder), ui::ButtonKind::kSecondary);
-  DrawActionButton(canvas, kSettingsOpenExtensions,
-                   RectF{extension.left + 352.0f, extension.top + 68.0f,
-                         extension.left + 512.0f, extension.top + 100.0f},
-                   WF(S::kNavExtensions), ui::ButtonKind::kSecondary);
-  y += extension.Height() + card_gap;
-
-  const RectF about{viewport.left, y, viewport.right, y + 128.0f};
-  DrawCard(canvas, about);
-  DrawSectionTitle(canvas,
-                   RectF{about.left + 16.0f, about.top + 12.0f, about.right - 16.0f,
-                         about.top + 60.0f},
-                   WF(S::kSettingsSectionAboutDiag), WF(S::kPageAboutSubtitle));
-  DrawActionButton(canvas, kCopyDiag,
-                   RectF{about.left + 16.0f, about.top + 68.0f, about.left + 176.0f,
-                         about.top + 100.0f},
-                   WF(S::kAboutCopyDiag), ui::ButtonKind::kSecondary);
-  DrawActionButton(canvas, kExportDiag,
-                   RectF{about.left + 184.0f, about.top + 68.0f, about.left + 344.0f,
-                         about.top + 100.0f},
-                   WF(S::kAboutExportDiag), ui::ButtonKind::kSecondary);
-  DrawActionButton(canvas, kSettingsOpenAbout,
-                   RectF{about.left + 352.0f, about.top + 68.0f, about.left + 512.0f,
-                         about.top + 100.0f},
-                   WF(S::kMenuAboutDiagnostics), ui::ButtonKind::kSecondary);
-  y += about.Height();
+  auto group=[&](S title,const std::wstring& detail,bool path=false) {
+    auto style=caption;
+    style.wrap=!path;
+    style.ellipsis=path;
+    const float height=path ? 54.f : 40.f;
+    DrawCard(canvas,{viewport.left,y,viewport.right,y+height+44});
+    canvas.DrawText(WF(title),{x,y+4,right,y+(path?26:36)},body,palette.text);
+    if (path) canvas.DrawText(detail,{x,y+24,right,y+height-5},style,palette.secondary);
+    y+=height;
+    divider(y);
+  };
+  group(S::kSettingsSectionShortcut,L"");
+  canvas.DrawText(WF(S::kSettingsHotkey),{x,y,x+126,y+44},caption,palette.secondary);
+  DrawTextInput(canvas,kHotkeyEdit,{x+130,y+7,right-134,y+37},
+                pending_hotkey_.empty() ? host_->Settings().edit_shortcut : pending_hotkey_);
+  DrawActionButton(canvas,kHotkeyApply,{right-126,y+10,right,y+34},
+                   WF(S::kSettingsApplyHotkey),ui::ButtonKind::kPrimary);
+  y+=44+card_gap;
+  group(S::kSettingsDataDir,Utf8ToUtf16(host_->DataDir()),true);
+  action(kOpenData,S::kSettingsOpenData,1);
+  action(kOpenConfig,S::kAboutOpenConfig,0);
+  y+=44+card_gap;
+  group(S::kSettingsSectionExtensionAbout,L"");
+  action(kExtReset,S::kExtReset,2);
+  action(kExtOpen,S::kExtOpenFolder,1);
+  action(kSettingsOpenExtensions,S::kNavExtensions,0);
+  y+=44+card_gap;
+  group(S::kSettingsSectionAboutDiag,L"");
+  action(kCopyDiag,S::kAboutCopyDiag,2);
+  action(kExportDiag,S::kAboutExportDiag,1);
+  action(kSettingsOpenAbout,S::kMenuAboutDiagnostics,0);
+  y+=44;
   return y - viewport.top + scroll;
 }
 
@@ -2327,12 +2346,26 @@ float ManagementWindow::RenderAboutPage(ui::Canvas& canvas, const RectF& viewpor
                                         float scroll) {
   const ui::Palette& palette = theme().palette;
   float y = viewport.top - scroll;
-  const RectF info{viewport.left, y, viewport.right, y + 372.0f};
-  DrawCard(canvas, info);
-  DrawSectionTitle(canvas,
-                   RectF{info.left + 16.0f, info.top + 12.0f, info.right - 16.0f,
-                         info.top + 54.0f},
-                   WF(S::kNavAbout), WF(S::kPageAboutSubtitle));
+  // 展示项目自己的桌面图标，所有属性均来自当前宿主。
+  const float center=viewport.Center().x;
+  y+=30;
+  canvas.FillRoundRect({center-61,y,center+61,y+84},5,{.035f,.04f,.05f,1});
+  canvas.FillRect({center-57,y+4,center+57,y+73},palette.accent);
+  for (int i=0;i<4;++i) {
+    const float x=center-43+(i%2)*26.f,top=y+14+(i/2)*26.f;
+    canvas.FillRoundRect({x,top,x+(i%2 ? 60 : 22),top+22},5,ui::WithAlpha(palette.white,.85f-.13f*i));
+  }
+  canvas.FillRoundRect({center-62,y+74,center+62,y+85},3,palette.secondary);
+  canvas.FillRect({center-8,y+85,center+8,y+97},palette.secondary);
+  canvas.FillRoundRect({center-23,y+97,center+23,y+100},1.5f,palette.secondary);
+  auto heading=ui::TitleStyle(tokens());
+  heading.align=ui::TextAlign::kCenter;
+  heading.size=24;
+  heading.weight=700;
+  canvas.DrawText(L"Desktop Widget",{viewport.left,y+104,viewport.right,y+144},heading,palette.text);
+  y+=162;
+  const RectF info{viewport.left,y,viewport.right,y+9*37+46};
+  DrawCard(canvas,info);
   const struct {
     S label;
     std::string value;
@@ -2347,64 +2380,37 @@ float ManagementWindow::RenderAboutPage(ui::Canvas& canvas, const RectF& viewpor
       {S::kAboutDataDir, host_->DataDir()},
       {S::kAboutConfigDir, host_->ConfigDir()},
   };
-  float row_y = info.top + 60.0f;
+  float row_y=info.top;
+  auto label=ui::BodyStyle(tokens());
+  label.size=13;
+  auto value=label;
+  value.align=ui::TextAlign::kRight;
+  value.ellipsis=true;
   for (const auto& row : rows) {
-    ui::TextStyle label = ui::CaptionStyle(tokens());
-    canvas.DrawText(WF(row.label),
-                    RectF{info.left + 16.0f, row_y, info.left + 132.0f, row_y + 22.0f},
-                    label, palette.secondary);
-    ui::TextStyle value = ui::BodyStyle(tokens());
-    value.ellipsis = true;
-    canvas.DrawText(Utf8ToUtf16(row.value),
-                    RectF{info.left + 136.0f, row_y, info.right - 16.0f, row_y + 22.0f},
-                    value, palette.text);
-    row_y += 24.0f;
+    canvas.DrawText(WF(row.label),{info.left+12,row_y,info.left+158,row_y+37},label,palette.text);
+    canvas.DrawText(Utf8ToUtf16(row.value),{info.left+162,row_y,info.right-12,row_y+37},value,palette.secondary);
+    row_y+=37;
+    canvas.DrawLine(info.left+12,row_y,info.right-12,row_y,palette.divider,1);
   }
-  DrawActionButton(canvas, kCopyDiag,
-                   RectF{info.left + 16.0f, info.bottom - 46.0f, info.left + 166.0f,
-                         info.bottom - 14.0f},
-                   WF(S::kAboutCopyDiag), ui::ButtonKind::kSecondary);
-  DrawActionButton(canvas, kExportDiag,
-                   RectF{info.left + 174.0f, info.bottom - 46.0f, info.left + 324.0f,
-                         info.bottom - 14.0f},
-                   WF(S::kAboutExportDiag), ui::ButtonKind::kSecondary);
-  DrawActionButton(canvas, kOpenConfig,
-                   RectF{info.left + 332.0f, info.bottom - 46.0f, info.left + 482.0f,
-                         info.bottom - 14.0f},
-                   WF(S::kAboutOpenConfig), ui::ButtonKind::kSecondary);
+  const int ids[]={kCopyDiag,kExportDiag,kOpenConfig};
+  const S names[]={S::kAboutCopyDiag,S::kAboutExportDiag,S::kAboutOpenConfig};
+  const float stride=std::min(158.f,(info.Width()-16)/3);
+  for (int i=0;i<3;++i) {
+    const float x=info.right-12-(3-i)*stride+8;
+    DrawActionButton(canvas,ids[i],{x,row_y+11,x+stride-8,row_y+35},WF(names[i]),ui::ButtonKind::kSecondary);
+  }
   y += info.Height() + 12.0f;
 
-  const RectF deferred{viewport.left, y, viewport.right, y + 112.0f};
-  DrawCard(canvas, deferred);
-  DrawSectionTitle(canvas,
-                   RectF{deferred.left + 16.0f, deferred.top + 10.0f,
-                         deferred.right - 16.0f, deferred.top + 58.0f},
-                   WF(S::kAboutLimitations), WF(S::kAddDeferred));
-  ui::TextStyle deferred_style = ui::CaptionStyle(tokens());
-  deferred_style.wrap = true;
-  canvas.DrawText(WF(S::kAboutDeferred),
-                  RectF{deferred.left + 16.0f, deferred.top + 60.0f,
-                        deferred.right - 16.0f, deferred.bottom - 8.0f},
-                  deferred_style, palette.secondary);
-  y += deferred.Height() + 12.0f;
-
   const auto& trash = host_->Content().trash();
-  const float trash_height = 92.0f + std::max(1, static_cast<int>(trash.size())) * 42.0f;
+  const float trash_height = 92.0f + static_cast<int>(trash.size()) * 42.0f;
   const RectF trash_card{viewport.left, y, viewport.right, y + trash_height};
   DrawCard(canvas, trash_card);
   DrawSectionTitle(canvas,
                    RectF{trash_card.left + 16.0f, trash_card.top + 10.0f,
                          trash_card.right - 16.0f, trash_card.top + 58.0f},
-                   WF(S::kTrashTitle),
-                   std::to_wstring(trash.size()) + L" " + WF(S::kTrashEmptyHint));
-  float trash_y = trash_card.top + 60.0f;
-  if (trash.empty()) {
-    ui::TextStyle empty = ui::BodyStyle(tokens());
-    canvas.DrawText(WF(S::kTrashEmptyHint),
-                    RectF{trash_card.left + 16.0f, trash_y, trash_card.right - 16.0f,
-                          trash_y + 34.0f},
-                    empty, palette.secondary);
-  } else {
+                   WF(S::kTrashTitle) + L"  " + std::to_wstring(trash.size()), L"");
+  float trash_y = trash_card.top + 44.0f;
+  if (!trash.empty()) {
     for (size_t i = 0; i < trash.size(); ++i) {
       const auto& entry = trash[i];
       std::wstring kind = entry.kind == "note" ? WF(S::kTypeNote) : WF(S::kTypeTodo);
@@ -2443,6 +2449,17 @@ void ManagementWindow::SyncNativeEdits() {
       }
     }
   }
+  if (active) {
+    for (const auto& hit : hits_) {
+      if (hit.id!=active->id) continue;
+      if (active->frame.top<hit.clip.top || active->frame.bottom>hit.clip.bottom) {
+        active_edit_id_=0;
+        active=nullptr;
+        Invalidate();
+      }
+      break;
+    }
+  }
   if (!active) {
     for (const auto& item : edits_) {
       if (item.second) DestroyWindow(item.second);
@@ -2462,7 +2479,8 @@ void ManagementWindow::SyncNativeEdits() {
       style |= ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL;
     }
     if (active->read_only) style |= ES_READONLY;
-    edit = CreateWindowExW(WS_EX_TOOLWINDOW, L"EDIT", Utf8ToUtf16(active->value).c_str(),
+    if (active->id==kAiKeyEdit) style |= ES_PASSWORD;
+    edit = CreateWindowExW(WS_EX_TOOLWINDOW, L"EDIT", Utf8ToUtf16(active->id==kAiKeyEdit ? pending_key_ : active->value).c_str(),
                            style, 0, 0, 10, 10, edit_parent_, nullptr,
                            GetModuleHandleW(nullptr), nullptr);
     if (edit) {
@@ -2510,7 +2528,7 @@ void ManagementWindow::SyncNativeEdits() {
   SetWindowPos(edit, HWND_TOP, x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
   const bool focused = GetFocus() == edit;
   if (!focused && dirty_edits_.find(active->id) == dirty_edits_.end()) {
-    const std::wstring desired = Utf8ToUtf16(active->value);
+    const std::wstring desired = Utf8ToUtf16(active->id==kAiKeyEdit ? pending_key_ : active->value);
     const int length = GetWindowTextLengthW(edit);
     std::wstring current(static_cast<size_t>(std::max(0, length)) + 1, L'\0');
     if (length > 0) GetWindowTextW(edit, current.data(), length + 1);
@@ -2564,7 +2582,14 @@ void ManagementWindow::ApplyEditColors() {
 }
 
 void ManagementWindow::FocusId(int id) {
+  if (!IsPageNav(id) && id!=kBack && id!=kForward) last_focus_=id;
   focus_id_ = id;
+  for (const auto& hit : hits_) {
+    if (hit.id!=id || hit.clip.left!=SidebarRect().left+10 || hit.clip.top!=SidebarRect().top+149) continue;
+    const float delta=std::min(0.f,hit.rect.top-hit.clip.top)+std::max(0.f,hit.rect.bottom-hit.clip.bottom);
+    sidebar_scroll_=std::clamp(sidebar_scroll_+delta,0.f,sidebar_max_);
+    break;
+  }
   active_edit_id_ = id;
   auto it = edits_.find(id);
   if (it == edits_.end()) {
@@ -2619,6 +2644,8 @@ void ManagementWindow::HandleEditEscape(int id) {
     ClosePopup();
   } else {
     SetFocus(hwnd_);
+    active_edit_id_=0;
+    SyncNativeEdits();
     focus_id_ = 0;
     Invalidate();
   }
@@ -2730,7 +2757,8 @@ void ManagementWindow::UpdateScrollDrag(float y) {
     if (track.Height() <= 1.0f) return 0.0f;
     return std::clamp((y - track.top) / track.Height(), 0.0f, 1.0f);
   };
-  if (scroll_drag_ == kPageScrollTrack) {
+  if (scroll_drag_ == kSidebarTrack) { sidebar_scroll_=fraction(sidebar_track_)*sidebar_max_; }
+  else if (scroll_drag_ == kPageScrollTrack) {
     const float max_scroll =
         std::max(0.0f, metrics_[page_].content_height - metrics_[page_].viewport_height);
     scroll_[page_] = fraction(page_track_) * max_scroll;
@@ -2811,13 +2839,15 @@ bool ManagementWindow::OnMouseDown(float x, float y, int button) {
     active_edit_id_ = 0;
     SyncNativeEdits();
   }
-  if (target->id == kPageScrollTrack || target->id == kListScrollTrack ||
+  if (target->id == kSidebarTrack || target->id == kPageScrollTrack || target->id == kListScrollTrack ||
       target->id == kPropertyScrollTrack) {
     scroll_drag_ = target->id;
     SetCapture(hwnd_);
     UpdateScrollDrag(y);
     return true;
   }
+  if (!IsPageNav(target->id) && target->id!=kBack && target->id!=kForward)
+    last_focus_=target->id;
   focus_id_ = target->id;
   pressed_id_ = target->id;
   SetCapture(hwnd_);
@@ -2868,6 +2898,7 @@ void ManagementWindow::OnMouseDoubleClick(float x, float y) {
   if (target->id >= kWidgetRowBase && target->id < kWidgetRowBase + 200) {
     const int index = target->id - kWidgetRowBase;
     if (index >= 0 && index < static_cast<int>(widget_ids_.size())) {
+      if (selected_widget_id_!=widget_ids_[static_cast<size_t>(index)]) Remember();
       SelectWidget(widget_ids_[static_cast<size_t>(index)]);
       const config::Widget* widget = SelectedWidget();
       if (widget && widget->type == config::WidgetType::kNote && !widget->note_id.empty()) {
@@ -2878,6 +2909,11 @@ void ManagementWindow::OnMouseDoubleClick(float x, float y) {
 }
 
 void ManagementWindow::OnMouseWheel(float x, float y, int delta) {
+  if (!popup_.owner && SidebarRect().Contains(x,y)) {
+    sidebar_scroll_=std::clamp(sidebar_scroll_-delta*48.f/WHEEL_DELTA,0.f,sidebar_max_);
+    Invalidate();
+    return;
+  }
   (void)y;
   if (popup_.owner != 0) {
     const float step = static_cast<float>(delta) / WHEEL_DELTA * 32.0f;
@@ -2949,21 +2985,20 @@ bool ManagementWindow::OnKeyDown(UINT virtual_key, UINT repeat_count, UINT flags
     return false;
   }
   if (virtual_key == VK_TAB) {
-    FocusNext((GetKeyState(VK_SHIFT) & 0x8000) != 0);
+    const bool reverse=(GetKeyState(VK_SHIFT)&0x8000)!=0;
+    if (GetKeyState(VK_CONTROL)&0x8000) SetPage((page_+(reverse ? 8 : 1))%9);
+    else FocusNext(reverse);
     return true;
   }
   if (virtual_key == VK_ESCAPE) {
     SetFocus(hwnd_);
+    active_edit_id_=0;
+    SyncNativeEdits();
     focus_id_ = 0;
     Invalidate();
     return true;
   }
-  if ((flags & (1u << 29)) != 0 && (GetKeyState(VK_CONTROL) & 0x8000)) {
-    if (virtual_key == VK_TAB) {
-      SetPage((page_ + 1) % 9);
-      return true;
-    }
-  }
+  (void)flags;
   if (virtual_key == VK_PRIOR || virtual_key == VK_NEXT || virtual_key == VK_HOME ||
       virtual_key == VK_END) {
     const float max_scroll =
@@ -2980,7 +3015,7 @@ bool ManagementWindow::OnKeyDown(UINT virtual_key, UINT repeat_count, UINT flags
     Invalidate();
     return true;
   }
-  if ((virtual_key == VK_UP || virtual_key == VK_DOWN) && property_extent_ >
+  if (page_==0 && (virtual_key == VK_UP || virtual_key == VK_DOWN) && property_extent_ >
       property_form_.Height()) {
     const float max_scroll = std::max(0.0f, property_extent_ - property_form_.Height());
     property_scroll_ = std::clamp(
@@ -3056,6 +3091,13 @@ bool ManagementWindow::OnClose() {
 }
 
 LRESULT ManagementWindow::OnMessage(UINT message, WPARAM wparam, LPARAM lparam) {
+  if ((message==WM_SYSKEYDOWN && (lparam&(1LL<<29)) && (wparam==VK_LEFT || wparam==VK_RIGHT)) ||
+      message==WM_XBUTTONUP) {
+    if (!popup_.owner && !edits_.count(active_edit_id_)) {
+      Travel(message==WM_XBUTTONUP ? HIWORD(wparam)==XBUTTON2 : wparam==VK_RIGHT);
+      return TRUE;
+    }
+  }
   if (message == kMsgSyncEdits) {
     sync_pending_ = false;
     SyncNativeEdits();
@@ -3086,7 +3128,23 @@ LRESULT ManagementWindow::OnMessage(UINT message, WPARAM wparam, LPARAM lparam) 
       }
     }
     if (code == EN_CHANGE && edits_.count(id) && !syncing_edits_) {
-      WidgetDraft* draft = CurrentDraft();
+      if (id==kNavSearch || id==kLibSearchEdit) {
+        if (id==kNavSearch) { nav_filter_=ReadEdit(id); sidebar_scroll_=0; }
+        else { library_search_=ReadEdit(id); scroll_[1]=0; }
+        Invalidate();
+        return 0;
+      }
+      switch (id) {
+        case kHotkeyEdit: pending_hotkey_=ReadEdit(id); break;
+        case kSchemeNameEdit: scheme_name_=ReadEdit(id); break;
+        case kAiNameEdit: ai_draft_.name=ReadEdit(id); break;
+        case kAiBaseEdit: ai_draft_.base_url=ReadEdit(id); break;
+        case kAiChatEdit: ai_draft_.chat_url=ReadEdit(id); break;
+        case kAiModelsEdit: ai_draft_.models_url=ReadEdit(id); break;
+        case kAiModelEdit: ai_draft_.model=ReadEdit(id); break;
+        case kAiKeyEdit: pending_key_=ReadEdit(id); break;
+      }
+      WidgetDraft* draft = page_==0 ? CurrentDraft() : nullptr;
       if (draft) {
         draft->fields[id] = ReadEdit(id);
         MarkDraftDirty();
@@ -3128,6 +3186,7 @@ LRESULT ManagementWindow::OnMessage(UINT message, WPARAM wparam, LPARAM lparam) 
 }
 
 void ManagementWindow::Activate(int id) {
+  if (id==kBack || id==kForward) { Travel(id==kForward); return; }
   if (IsPageNav(id)) {
     SetPage(id - kNavBase);
     return;
@@ -3166,6 +3225,7 @@ void ManagementWindow::Activate(int id) {
   if (id >= kWidgetRowBase && id < kWidgetRowBase + 200) {
     const int index = id - kWidgetRowBase;
     if (index >= 0 && index < static_cast<int>(widget_ids_.size())) {
+      if (selected_widget_id_!=widget_ids_[static_cast<size_t>(index)]) Remember();
       SelectWidget(widget_ids_[static_cast<size_t>(index)]);
     }
     return;
@@ -3178,6 +3238,7 @@ void ManagementWindow::Activate(int id) {
     return;
   }
   if (id >= kPropTabBase && id < kPropTabBase + 6) {
+    if (property_tab_!=id-kPropTabBase) Remember();
     property_tab_ = id - kPropTabBase;
     // 切换标签不销毁草稿：字段原始值保存在 WidgetDraft.fields 中。
     Invalidate();
@@ -4088,7 +4149,6 @@ void ManagementWindow::AddWidget(config::WidgetType type) {
     return;
   }
   if (!host_->Config().widgets.empty()) selected_widget_id_ = host_->Config().widgets.back().id;
-  page_ = 0;
   SetPage(0);
   RebuildFromHost();
   SetStatus(WF(S::kStatusApplied));
@@ -4197,7 +4257,7 @@ void ManagementWindow::SetAllVisibility(bool visible) {
 
 void ManagementWindow::ApplyHotkey() {
   std::string error;
-  if (!host_->ApplyHotkey(ReadEdit(kHotkeyEdit), &error)) {
+  if (!host_->ApplyHotkey(pending_hotkey_.empty() ? host_->Settings().edit_shortcut : pending_hotkey_, &error)) {
     SetStatusError(error);
     return;
   }
@@ -4323,11 +4383,13 @@ void ManagementWindow::OnContentChanged() {
 }
 
 void ManagementWindow::OnConfigChanged() {
+  library_previews_.clear();
   if (!hwnd_) return;
   RebuildFromHost();
 }
 
 void ManagementWindow::OnLanguageChanged() {
+  library_previews_.clear();
   if (!hwnd_) return;
   ApplyEditFont();
   ApplyEditColors();
@@ -4384,34 +4446,39 @@ bool ManagementWindow::CapturePageToPng(const std::filesystem::path& path, int p
   const int saved_page = page_;
   const int saved_tab = property_tab_;
   const bool saved_capture = capture_mode_;
-  const float saved_scroll = scroll_[page_];
+  const float saved_scroll = scroll_[page];
+  const bool saved_dirty=dirty_;
   const std::string saved_status = status_;
   status_ = T(S::kStatusLoaded);
   SetTheme(theme_preference, "");
   capture_mode_ = true;
   page_ = page;
   property_tab_ = 0;
-  scroll_[page_] = 0.0f;
+  if (path.filename().wstring().find(L"history-")!=0) scroll_[page_] = 0;
   dirty_ = false;
   DestroyNativeEdits();
   SetCaptureLayout(width_dip, height_dip);
 
   ui::Canvas canvas(target.Get(), render_device_->dwrite_factory(), tokens());
   target->BeginDraw();
-  canvas.Clear(theme().palette.window);
+  canvas.Clear({0,0,0,0});
+  const RectF bounds{0,0,width_dip,height_dip};
+  canvas.PushRoundClip(bounds,tokens().radii.window);
+  canvas.FillRoundRect(bounds,tokens().radii.window,theme().palette.window);
   OnPaint(canvas);
-  const S titles[] = {S::kNavDesktop, S::kNavLibrary, S::kNavScreens,  S::kNavGeneral,
-                      S::kNavServices, S::kNavAppearance, S::kNavSchemes,
-                      S::kNavAdvanced, S::kNavAbout};
-  const std::wstring title =
-      Utf8ToUtf16(std::string(T(S::kAppTitle)) + " - " + T(titles[page]));
-  ui::DrawChrome(canvas, theme().palette, tokens(), ui::LayoutChrome(width_dip, tokens()), title,
-                 true, false, false, ui::ChromeAction::kNone, ui::ChromeAction::kNone);
+  const bool menu=path.filename().wstring().find(L"tile-menu")!=std::wstring::npos;
+  ui::DrawChrome(canvas,theme().palette,tokens(),ui::LayoutChrome(width_dip,tokens(),true),L"",
+                 true,false,menu,menu ? ui::ChromeAction::kMaximize : ui::ChromeAction::kNone,ui::ChromeAction::kNone);
+  if (menu) DrawTileMenu(canvas,0);
+  canvas.StrokeRoundRect(bounds.Inset(.5f),tokens().radii.window,{0,0,0,.72f},1);
+  canvas.StrokeRoundRect(bounds.Inset(1.5f),tokens().radii.window-1,{1,1,1,.13f},1);
+  canvas.PopRoundClip();
   const HRESULT end = target->EndDraw();
   capture_mode_ = saved_capture;
   page_ = saved_page;
   property_tab_ = saved_tab;
-  scroll_[saved_page] = saved_scroll;
+  scroll_[page] = saved_scroll;
+  dirty_=saved_dirty;
   status_ = saved_status;
   if (FAILED(end)) {
     if (error) *error = "capture EndDraw failed";
@@ -4464,6 +4531,56 @@ bool ManagementWindow::RunInteractionSelfTest(std::string* error) {
     return false;
   }
   SetPage(0);
+  // 用实际窗口消息验收绿键菜单，随后恢复测试窗口。
+  RECT before{},after{},expected{};
+  MONITORINFO monitor{};
+  monitor.cbSize=sizeof(monitor);
+  const int scale=static_cast<int>(dpi());
+  if (GetMonitorInfoW(MonitorFromWindow(hwnd_,MONITOR_DEFAULTTONEAREST),&monitor) &&
+      ui::TileBounds(monitor.rcWork,0,MulDiv(800,scale,96),MulDiv(560,scale,96),&expected)) {
+    GetWindowRect(hwnd_,&before);
+    auto point=[&](int x,int y){return MAKELPARAM(MulDiv(x,scale,96),MulDiv(y,scale,96));};
+    SendMessageW(hwnd_,WM_MOUSEMOVE,0,point(73,26));
+    SendMessageW(hwnd_,WM_TIMER,0x9401,0);
+    SendMessageW(hwnd_,WM_MOUSEMOVE,0,point(76,90));
+    SendMessageW(hwnd_,WM_LBUTTONDOWN,MK_LBUTTON,point(76,90));
+    SendMessageW(hwnd_,WM_LBUTTONUP,0,point(76,90));
+    GetWindowRect(hwnd_,&after);
+    SetWindowPos(hwnd_,nullptr,before.left,before.top,before.right-before.left,before.bottom-before.top,
+                 SWP_NOZORDER|SWP_NOACTIVATE);
+    if (!EqualRect(&after,&expected)) {
+      if (error) *error="green button did not tile to the left work area";
+      return false;
+    }
+    LogInfo("management.tile.verified",{{"width",std::to_string(after.right-after.left)}});
+  }
+  past_.clear();
+  future_.clear();
+  SetPage(1);
+  library_search_="天气";
+  scroll_[1]=48;
+  sidebar_scroll_=92;
+  last_focus_=kLibSearchEdit;
+  SetPage(1);
+  SetPage(5);
+  SetPage(4);
+  SendMessageW(hwnd_,WM_SYSKEYDOWN,VK_LEFT,1L<<29);
+  if (page_!=5 || past_.size()!=2 ||
+      !SendMessageW(hwnd_,WM_XBUTTONUP,MAKEWPARAM(0,XBUTTON1),0) ||
+      page_!=1 || library_search_!="天气" || scroll_[1]!=48 ||
+      sidebar_scroll_!=92 || focus_id_!=kLibSearchEdit || !Travel(true) || page_!=5) {
+    if (error) *error="navigation state did not survive history traversal";
+    return false;
+  }
+  SetPage(8);
+  if (!future_.empty() || Travel(true)) {
+    if (error) *error="forward history survived a branch";
+    return false;
+  }
+  library_search_.clear();
+  scroll_[1]=0;
+  SetPage(0);
+  past_.clear();
   const config::Widget* link = nullptr;
   for (const config::Widget& widget : host_->Config().widgets) {
     if (widget.type == config::WidgetType::kLinks) link = &widget;
@@ -4755,8 +4872,17 @@ bool ManagementWindow::RunInteractionSelfTest(std::string* error) {
     if (error) *error = "library type card hit is missing";
     return false;
   }
-  if (!HandlePageAction(kLibSizeBase)) {
-    if (error) *error = "library could not select the 1x1 size";
+  const auto preview_matches = [this](layout::Span expected) {
+    const auto it = library_previews_.find(library_visible_.front());
+    if (it == library_previews_.end() || !(it->second.first == expected)) return false;
+    const auto& sample = it->second.second;
+    return sample.width > 0 && sample.height > 0 && !sample.scene.commands.empty() &&
+           (expected.columns > expected.rows ? sample.width > sample.height : sample.width == sample.height);
+  };
+  if (!click(kLibSizeBase + 5) || !preview_matches({4, 2}) ||
+      !click(kLibCardSizeBase) || !preview_matches({1, 1}) || !(library_size_ == layout::Span{1, 1}) ||
+      !(LibrarySpan(config::WidgetType::kTranslate) == layout::Span{4, 2})) {
+    if (error) *error = "library global, card, or fallback size did not synchronize";
     return false;
   }
   if (!click(kLibAdd)) {
@@ -4861,6 +4987,49 @@ bool ManagementWindow::CapturePages(const std::filesystem::path& directory,
   const ui::ThemePreference themes[] = {ui::ThemePreference::kDark, ui::ThemePreference::kLight};
   const char* theme_names[] = {"dark", "light"};
   const i18n::Locale locales[] = {i18n::Locale::kZhCN, i18n::Locale::kEnUS};
+  const int initial_page=page_;
+  SetPage(0);
+  past_.clear();
+  future_.clear();
+  auto snapshot=[&](const wchar_t* name) {
+    return CapturePageToPng(directory/name,page_,themes[0],locales[0],800,560,96,error);
+  };
+  if (!snapshot(L"history-01-desktop.png")) return false;
+  SetPage(1);
+  library_search_="天气";
+  sidebar_scroll_=92;
+  focus_id_=last_focus_=kLibSearchEdit;
+  if (!snapshot(L"history-02-library.png")) return false;
+  SetPage(5);
+  if (!snapshot(L"history-03-appearance.png")) return false;
+  SetPage(4);
+  if (!snapshot(L"history-04-services.png") ||
+      !Travel(false) || !snapshot(L"history-05-back.png") ||
+      !Travel(false) || !snapshot(L"history-06-restored.png") ||
+      !Travel(true) || !snapshot(L"history-07-forward.png")) return false;
+  SetPage(8);
+  if (!snapshot(L"history-08-branch.png")) return false;
+  library_search_.clear();
+  SetPage(3);
+  for (int page : {3,8,9}) {
+    if (page==8) SetPage(8);
+    const auto file=page==3 ? L"settings.png" : page==8 ? L"about.png" : L"tile-menu.png";
+    if (!CapturePageToPng(directory/file,page==9 ? 8 : page,themes[0],locales[0],725,625,96,error)) return false;
+  }
+  SetPage(3);
+  scroll_[3]=10000;
+  if (!snapshot(L"history-09-scroll.png")) return false;
+  scroll_[3]=0;
+  for (int page:{4,8}) {
+    SetPage(page);
+    scroll_[page]=10000;
+    if (!CapturePageToPng(directory/(page==4?L"history-services-bottom.png":L"history-about-bottom.png"),
+                          page,themes[0],locales[0],1080,760,144,error)) return false;
+    scroll_[page]=0;
+  }
+  SetPage(initial_page);
+  past_.clear();
+  future_.clear();
   for (int t = 0; t < 2; ++t) {
     i18n::SetLocale(locales[0]);
     for (int page = 0; page < 9; ++page) {
@@ -4890,7 +5059,7 @@ bool ManagementWindow::CapturePages(const std::filesystem::path& directory,
     }
     // 小工作区/DPI 矩阵：固定 800×560 DIP，验证滚动与紧凑导航。实际显示器测试另记。
     const int dpi_values[] = {96, 120, 144, 168, 192};
-    const int responsive_pages[] = {0, 2, 4};
+    const int responsive_pages[] = {0, 1, 2, 3, 4, 5, 6, 7, 8};
     for (int dpi_value : dpi_values) {
       for (int page : responsive_pages) {
         std::filesystem::path path =
@@ -4919,7 +5088,7 @@ int ManagementWindow::AccessibleChildCount() const {
 
 bool ManagementWindow::AccessibleChild(int index, ui::AccessibleNode* node) const {
   if (!node || index < 0 || index >= AccessibleChildCount()) return false;
-  const ui::ChromeLayout chrome = ui::LayoutChrome(body_rect().Width(), tokens());
+  const ui::ChromeLayout chrome = ui::LayoutChrome(body_rect().Width(), tokens(),true);
   if (index < 3) {
     const ui::RectF rects[] = {chrome.close, chrome.minimize, chrome.maximize};
     const S labels[] = {S::kTrafficClose, S::kTrafficMinimize, S::kTrafficMaximize};
@@ -4960,6 +5129,13 @@ bool ManagementWindow::AccessibleChild(int index, ui::AccessibleNode* node) cons
     node->selected = property_tab_ == hit.id - kPropTabBase;
   } else if (hit.id >= kNavBase && hit.id < kNavBase + 9) {
     node->selected = page_ == hit.id - kNavBase;
+  } else if (hit.id >= kLibSizeBase && hit.id < kLibSizeBase + kLibSpanCount) {
+    node->selected = library_size_ == kLibSpans[hit.id - kLibSizeBase];
+  } else if (hit.id >= kLibCardSizeBase && hit.id < kLibCardSizeBase + 64 * kLibSpanCount) {
+    const int offset = hit.id - kLibCardSizeBase;
+    const size_t row = offset / kLibSpanCount;
+    node->selected = row < library_visible_.size() &&
+        LibrarySpan(library_visible_[row]) == kLibSpans[offset % kLibSpanCount];
   } else if (hit.id >= kLibCategoryBase && hit.id < kLibCategoryBase + 16) {
     node->selected = (hit.id == kLibCategoryBase && library_category_ < 0) ||
                      (hit.id > kLibCategoryBase &&
@@ -5036,7 +5212,7 @@ bool ManagementWindow::AccessibleChild(int index, ui::AccessibleNode* node) cons
 
 bool ManagementWindow::AccessibleHitTest(float x, float y, int* action_id) const {
   if (!action_id) return false;
-  const ui::ChromeLayout chrome = ui::LayoutChrome(body_rect().Width(), tokens());
+  const ui::ChromeLayout chrome = ui::LayoutChrome(body_rect().Width(), tokens(),true);
   const ui::ChromeAction action = ui::HitTestChrome(chrome, x, y);
   if (action != ui::ChromeAction::kNone) {
     *action_id = kAccessibleTrafficBase + static_cast<int>(action) - 1;

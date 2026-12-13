@@ -7,6 +7,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -19,6 +20,9 @@ struct WeatherHour {
   std::string time;  // HH:MM
   double temperature = 0;
   int code = 0;
+  int rain_chance = -1;
+  int daylight = -1;
+  std::string local_stamp;
 };
 
 struct WeatherDay {
@@ -27,6 +31,12 @@ struct WeatherDay {
   double maximum = 0;
   int code = 0;
   int weekday = -1;
+  std::string sunrise;
+  std::string sunset;
+  int rain_chance = -1;
+  std::string local_date;
+  int slot = 0;
+  std::optional<double> precipitation;
 };
 
 // 功能：不可变天气快照。UI 只读；status 为 stale 时必须同时展示 error 与时间。
@@ -38,7 +48,12 @@ struct WeatherSnapshot {
   std::string unit = "celsius";
   std::string timezone;
   double temperature = 0;
-  double wind_speed = 0;
+  std::string observed;
+  std::optional<double> direction, gust, dew;
+  double wind_speed = -1;
+  std::optional<double> humidity, apparent, pressure, rainfall, uv, visibility;
+  int utc_offset = 0;
+  bool local_time_known = false;
   int daylight = -1;
   int code = 0;
   double daily_minimum = 0;
@@ -62,6 +77,18 @@ struct WeatherRequest {
 
 // 功能：按 (纬度,经度,单位) 共享的真实天气服务。相同 key 的多个卡片只发起一次
 // 请求；失败保留旧快照并标 stale；TTL 后刷新。只由后台线程做 HTTP/解析。
+struct CityResult {
+  WeatherRequest city;
+  std::string region;
+};
+
+struct CitySearch {
+  uint64_t id = 0;
+  bool done = false;
+  bool failed = false;
+  std::vector<CityResult> results;
+};
+
 class WeatherProvider {
  public:
   using Callback = std::function<void(const std::shared_ptr<const WeatherSnapshot>&)>;
@@ -75,6 +102,8 @@ class WeatherProvider {
 
   bool Start(Callback callback, std::string* error);
   void Stop();
+  uint64_t SearchCities(const std::string& name, bool chinese);
+  CitySearch SearchState() const;
   void Request(const WeatherRequest& request);
   std::shared_ptr<const WeatherSnapshot> Get(const std::string& key) const;
   static std::string MakeKey(double latitude, double longitude, const std::string& unit);
@@ -85,6 +114,9 @@ class WeatherProvider {
 
  private:
   void Run();
+  void Lookup(std::string url, uint64_t id, Transport transport);
+  std::string search_url_;
+  CitySearch search_;
   std::shared_ptr<const WeatherSnapshot> Fetch(const WeatherRequest& request);
   bool FetchHttp(const std::string& url, std::string* body, std::string* error) const;
   static bool ParseForecast(const std::string& body, const WeatherRequest& request,

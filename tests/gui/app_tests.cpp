@@ -465,7 +465,18 @@ TEST_CASE(AppCapturesManagementAndEditorShellSamples) {
   for (const auto& entry : std::filesystem::directory_iterator(shots, ec)) {
     if (entry.is_regular_file() && entry.path().extension() == L".png") ++png_count;
   }
-  CHECK_EQ(png_count, 70);
+  // 36 张管理页、90 张小窗口、4 张编辑器、3 张同尺寸参考和 9 张历史状态及 2 张设置页底部截图。
+  CHECK_EQ(png_count, 144);
+  for (const auto* file : {L"tile-menu.png",L"settings.png",L"about.png",L"history-06-restored.png",
+                           L"history-08-branch.png",L"history-09-scroll.png",
+                           L"history-services-bottom.png",L"history-about-bottom.png"})
+    CHECK(std::filesystem::file_size(shots/file,ec)>0 && !ec);
+  for (const auto* theme : {"dark", "light"}) {
+    for (int dpi : {96, 120, 144, 168, 192}) {
+      const auto name = std::string("responsive-") + theme + "-p1-dpi" + std::to_string(dpi) + ".png";
+      CHECK(std::filesystem::file_size(shots / name, ec) > 0 && !ec);
+    }
+  }
   CHECK(path::PathExists(shots / L"manager-dark-zh-p0.png"));
   CHECK(path::PathExists(shots / L"manager-dark-zh-p6.png"));
   CHECK(path::PathExists(shots / L"manager-dark-zh-p7.png"));

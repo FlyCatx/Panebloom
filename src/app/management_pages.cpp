@@ -29,8 +29,6 @@ namespace {
 
 using ui::RectF;
 
-constexpr int kLibSearchEdit = 20001;
-constexpr int kSchemeNameEdit = 20002;
 constexpr int kLibScreen = 20011;
 constexpr int kSchemeApplyBase = 20310;
 constexpr int kSchemeExportBase = 20350;
@@ -48,12 +46,6 @@ constexpr int kScreenReset = 20431;
 constexpr int kUnplacedPlaceBase = 20450;
 constexpr int kSchemeExportPick = 20369;
 constexpr int kServicesOpenAdvanced = 20380;
-constexpr int kAiNameEdit = 21001;
-constexpr int kAiBaseEdit = 21002;
-constexpr int kAiChatEdit = 21003;
-constexpr int kAiModelsEdit = 21004;
-constexpr int kAiModelEdit = 21005;
-constexpr int kAiKeyEdit = 21006;
 constexpr int kAiProtocol = 21010;
 constexpr int kAiThinking = 21011;
 constexpr int kAiDefault = 21022;
@@ -76,20 +68,6 @@ std::string TrimAscii(const std::string& text) {
   size_t end = text.size();
   while (end > start && (text[end - 1] == ' ' || text[end - 1] == '\t')) --end;
   return text.substr(start, end - start);
-}
-
-std::string SizeListText(const widget::WidgetDefinition& definition) {
-  std::string text;
-  for (const layout::Span& span : definition.spans) {
-    if (!text.empty()) text += "  ";
-    text += layout::SpanName(span);
-  }
-  return text;
-}
-
-bool SpanSupported(const widget::WidgetDefinition& definition, int columns, int rows) {
-  return std::find(definition.spans.begin(), definition.spans.end(),
-                   layout::Span{columns, rows}) != definition.spans.end();
 }
 
 // 功能：把参数规范值映射为当前语言的显示文本；未知值原样显示，便于诊断。
@@ -129,7 +107,7 @@ float ManagementWindow::RenderComponentSettingsPage(ui::Canvas& canvas, const Re
   if (widget::List(widget.type)) {
     return RenderListSettingsPage(canvas, area, widget);
   }
-  if (widget.type == config::WidgetType::kStack ||
+  if (config::IsStack(widget.type) ||
       widget.type == config::WidgetType::kGroup) {
     json::Document document;
     cJSON* root = nullptr;
@@ -375,7 +353,7 @@ bool ManagementWindow::HandleComponentSettingAction(int id) {
   if (id == kContainerAdd) {
     std::vector<PopupEntry> entries;
     for (const widget::WidgetDefinition& definition : widget::All()) {
-      if (definition.type == config::WidgetType::kStack ||
+      if (config::IsStack(definition.type) ||
           definition.type == config::WidgetType::kGroup) {
         continue;
       }
@@ -426,7 +404,7 @@ bool ManagementWindow::HandleComponentSettingAction(int id) {
                 cJSON_AddStringToObject(child, "id", child_id.c_str());
                 cJSON_AddStringToObject(child, "type", type_name.c_str());
                 cJSON_AddItemToObject(child, "settings", cJSON_CreateObject());
-                if (updated.type == config::WidgetType::kStack) {
+                if (config::IsStack(updated.type)) {
                   cJSON_AddNumberToObject(child, "columns", updated.span_columns);
                   cJSON_AddNumberToObject(child, "rows", updated.span_rows);
                 }
@@ -560,6 +538,36 @@ bool ManagementWindow::HandleComponentSettingAction(int id) {
   return false;
 }
 
+// 功能：预览、选中态和实际添加共用尺寸解析。当前比例不可用时显示类型的默认值。
+// 各类形态沿用已有配置标识。预览和落地从同一选择读取。
+struct LibraryStyle { const char* id; const wchar_t* zh; const wchar_t* en; };
+static const std::vector<LibraryStyle>& LibraryStyles(config::WidgetType type) {
+  using T=config::WidgetType;
+  static const std::vector<LibraryStyle> normal{{"",L"默认",L"Default"}};
+  static const std::vector<LibraryStyle> weather{{"",L"综合",L"Auto"},{"current",L"实况",L"Now"},
+    {"daily",L"多日",L"Daily"},{"hourly",L"逐时",L"Hourly"},{"rain",L"降水",L"Rain"}};
+  static const std::vector<LibraryStyle> clock{{"",L"默认",L"Default"},{"ticks",L"刻度",L"Ticks"},
+    {"analog",L"指针",L"Analog"},{"split",L"分栏",L"Split"},{"digital",L"数字",L"Digital"}};
+  static const std::vector<LibraryStyle> note{{"",L"单篇",L"Note"},{"recent",L"最近",L"Recent"}};
+  static const std::vector<LibraryStyle> dial{{"",L"白盘",L"White"},{"alt",L"黑盘",L"Dark"},{"world",L"世界",L"World"}};
+  static const std::vector<LibraryStyle> media{{"",L"封面",L"Cover"},{"alt",L"黑胶",L"Vinyl"}};
+  static const std::vector<LibraryStyle> slides{{"",L"照片",L"Photo"},{"alt",L"回忆",L"Album"}};
+  switch(type) {
+    case T::kWeather:return weather;
+    case T::kClock:return clock;
+    case T::kAnalogClock:return dial;
+    case T::kMedia:return media;
+    case T::kSlideshow:return slides;
+    case T::kNote:return note;
+    default:return normal;
+  }
+}
+
+layout::Span ManagementWindow::LibrarySpan(config::WidgetType type) const {
+  const auto* definition = widget::Find(type);
+  return !definition || widget::Supports(type, library_size_) ? library_size_ : definition->default_span;
+}
+
 float ManagementWindow::RenderLibraryPage(ui::Canvas& canvas, const RectF& viewport,
                                           float scroll) {
   if (!host_) return 0.0f;
@@ -573,13 +581,13 @@ float ManagementWindow::RenderLibraryPage(ui::Canvas& canvas, const RectF& viewp
     }
   }
   float y = viewport.top - scroll;
-  const RectF search_card{viewport.left, y, viewport.right, y + 60.0f};
-  DrawCard(canvas, search_card);
-  DrawTextInput(canvas, kLibSearchEdit,
-                RectF{search_card.left + 14.0f, search_card.top + 14.0f,
-                      search_card.right - 14.0f, search_card.top + 46.0f},
-                library_search_);
-  y += search_card.Height() + 12.0f;
+  const float toolbar_split = viewport.left + viewport.Width() * .56f;
+  DrawTextInput(canvas, kLibSearchEdit, RectF{viewport.left, y, toolbar_split - 6, y + 34}, library_search_);
+  if (library_search_.empty() && active_edit_id_!=kLibSearchEdit)
+    canvas.DrawText(i18n::CurrentLocale()==i18n::Locale::kZhCN ? L"搜索组件" : L"Search widgets",
+                    {viewport.left+11,y,toolbar_split-12,y+34},ui::BodyStyle(tokens()),palette.secondary);
+  library_screen_anchor_ = RectF{toolbar_split + 6, y, viewport.right, y + 34};
+  y += 44;
 
   const std::vector<widget::Category> categories = widget::Categories();
   const std::vector<ScreenView> screens = host_->Screens();
@@ -594,48 +602,11 @@ float ManagementWindow::RenderLibraryPage(ui::Canvas& canvas, const RectF& viewp
   std::wstring screen_value = screen_id_.empty()
                                   ? (screens.empty() ? L"-" : W(screens.front().label))
                                   : W(screen_id_);
-  const int category_columns = viewport.Width() >= 520.0f ? 3 : 2;
-  const float category_gap = 8.0f;
-  const float category_chip_width =
-      (viewport.Width() - 28.0f - category_gap * (category_columns - 1)) / category_columns;
-  const int category_count = static_cast<int>(categories.size()) + 1;
-  const int category_rows = (category_count + category_columns - 1) / category_columns;
-  const float category_card_height = 16.0f + category_rows * 36.0f + 10.0f;
-  const RectF category_card{viewport.left, y, viewport.right, y + category_card_height};
-  DrawCard(canvas, category_card);
-  for (int index = 0; index < category_count; ++index) {
-    const int column = index % category_columns;
-    const int row = index / category_columns;
-    const RectF chip{category_card.left + 14.0f + column * (category_chip_width + category_gap),
-                     category_card.top + 8.0f + row * 36.0f,
-                     category_card.left + 14.0f + column * (category_chip_width + category_gap) +
-                         category_chip_width,
-                     category_card.top + 38.0f + row * 36.0f};
-    const bool all = index == 0;
-    const int category_index = index - 1;
-    const bool selected = all ? library_category_ < 0 : library_category_ == category_index;
-    const std::wstring label = all ? WF(i18n::S::kLibraryAllCategories)
-                                   : WF(widget::CategoryLabel(
-                                         categories[static_cast<size_t>(category_index)]));
-    ui::ControlState state;
-    state.selected = selected;
-    state.hover = hover_id_ == kLibCategoryBase + index;
-    state.pressed = pressed_id_ == kLibCategoryBase + index;
-    ui::DrawButton(canvas, palette, chip, label, state, ui::ButtonKind::kSecondary,
-                   tokens().radii.control);
-    AddHit(kLibCategoryBase + index, chip, label, L"radio");
-    focus_order_.push_back(kLibCategoryBase + index);
-  }
-  y += category_card.Height() + 12.0f;
-
-  const RectF filter_card{viewport.left, y, viewport.right, y + 52.0f};
-  DrawCard(canvas, filter_card);
-  library_screen_anchor_ = RectF{filter_card.left + 14.0f, filter_card.top + 10.0f,
-                                 filter_card.right - 14.0f, filter_card.top + 42.0f};
+  for (const auto& screen : screens)
+    if (screen.id == screen_id_) screen_value = W(screen.label);
   DrawSelector(canvas, kLibScreen, library_screen_anchor_, screen_value);
-  y += filter_card.Height() + 12.0f;
 
-  // 尺寸选择器：只列出该类型支持的七档；不支持的档位不可添加。
+  // 顶部选择全局比例，各卡片只显示自身支持的档位。
   library_visible_.clear();
   for (const widget::WidgetDefinition& definition : widget::All()) {
     if (library_category_ >= 0 && library_category_ < static_cast<int>(categories.size()) &&
@@ -653,37 +624,36 @@ float ManagementWindow::RenderLibraryPage(ui::Canvas& canvas, const RectF& viewp
     library_visible_.push_back(definition.type);
   }
 
-  const RectF size_card{viewport.left, y, viewport.right, y + 92.0f};
-  DrawCard(canvas, size_card);
-  DrawSectionTitle(canvas,
-                   RectF{size_card.left + 14.0f, size_card.top + 8.0f,
-                         size_card.right - 14.0f, size_card.top + 34.0f},
-                   WF(i18n::S::kPropGridSize), L"");
-  const layout::Span spans[7] = {{1, 1}, {1, 2}, {2, 1}, {2, 2},
-                                 {2, 4}, {4, 2}, {4, 4}};
+  const RectF size_card{viewport.left, y, viewport.right, y + 40.0f};
+  if (library_screen_ != screen_id_) {
+    library_screen_ = screen_id_;
+    library_previews_.clear();
+  }
+  const auto& spans = kLibSpans;
   const float chip_width = (size_card.Width() - 28.0f - 6 * 6.0f) / 7.0f;
   for (int i = 0; i < 7; ++i) {
     const RectF chip{size_card.left + 14.0f + i * (chip_width + 6.0f),
-                     size_card.top + 40.0f,
+                     size_card.top + 2.0f,
                      size_card.left + 14.0f + i * (chip_width + 6.0f) + chip_width,
-                     size_card.top + 78.0f};
-    const bool selected = library_size_columns_ == spans[i].columns &&
-                          library_size_rows_ == spans[i].rows;
+                     size_card.top + 36.0f};
+    const bool selected = library_size_ == spans[i];
     ui::ControlState state;
     state.selected = selected;
+    state.focused = focus_id_ == kLibSizeBase + i;
     state.hover = hover_id_ == kLibSizeBase + i;
     state.pressed = pressed_id_ == kLibSizeBase + i;
     ui::DrawButton(canvas, palette, chip, W(layout::SpanName(spans[i])), state,
-                   ui::ButtonKind::kSecondary, tokens().radii.control);
+                   selected ? ui::ButtonKind::kPrimary : ui::ButtonKind::kSecondary, tokens().radii.control);
+    focus_order_.push_back(kLibSizeBase + i);
     AddHit(kLibSizeBase + i, chip,
            Utf8ToUtf16(layout::SpanName(spans[i])), L"radio");
   }
   y += size_card.Height() + 12.0f;
 
   const float gap = 12.0f;
-  const int columns = viewport.Width() > 760.0f ? 3 : 2;
+  const int columns = viewport.Width() >= 1032 ? 3 : viewport.Width() >= 652 ? 2 : 1;
   const float card_width = (viewport.Width() - gap * (columns - 1)) / columns;
-  const float card_height = 176.0f;
+  const float card_height = 196.0f;
   for (size_t i = 0; i < library_visible_.size(); ++i) {
     const widget::WidgetDefinition* definition = widget::Find(library_visible_[i]);
     if (!definition) continue;
@@ -693,35 +663,40 @@ float ManagementWindow::RenderLibraryPage(ui::Canvas& canvas, const RectF& viewp
                      y + row * (card_height + gap),
                      viewport.left + column * (card_width + gap) + card_width,
                      y + row * (card_height + gap) + card_height};
-    const bool selected = library_type_ == definition->type;
     DrawCard(canvas, card);
-    if (selected) {
-      canvas.DrawFocusRing(card, tokens().radii.card, palette.focus, 2.0f);
+    const auto span = LibrarySpan(definition->type);
+    const int index = static_cast<int>(i);
+    const auto name = Utf8ToUtf16(i18n::T(definition->name));
+    const auto& styles = LibraryStyles(definition->type);
+    const auto& style = styles[library_styles_[definition->type]];
+    const float edge = card.right - (styles.size()>1 ? 94.f : 0.f);
+    if (styles.size()>1) {
+      const auto label = i18n::CurrentLocale()==i18n::Locale::kZhCN ? style.zh : style.en;
+      DrawActionButton(canvas,kLibStyleBase+index,{edge,card.top+5,card.right-10,card.top+33},
+                       std::wstring(label)+L"  ›",ui::ButtonKind::kSecondary);
     }
+    AddHit(kLibTypeBase + index, {card.left, card.top, edge, card.top + 34}, name, L"button");
     ui::TextStyle title = ui::SectionStyle(tokens());
     title.weight = 600;
     canvas.DrawText(Utf8ToUtf16(i18n::T(definition->name)),
-                    RectF{card.left + 12.0f, card.top + 10.0f, card.right - 12.0f,
+                    RectF{card.left + 12.0f, card.top + 10.0f, edge - 12.0f,
                           card.top + 34.0f},
                     title, palette.text);
-    const bool supported = SpanSupported(*definition, library_size_columns_,
-                                         library_size_rows_);
-    if (selected && supported) {
-      canvas.DrawText(WF(i18n::S::kLibraryPreview),
-                      RectF{card.left + card.Width() * 0.56f, card.top + 10, card.right - 8, card.top + 34},
-                      ui::CaptionStyle(tokens()), palette.secondary);
-    }
-    if (selected && supported && render_device_ &&
-        card.top < viewport.bottom && card.bottom > viewport.top) {
-      const auto preview = host_->BuildLibraryPreview(definition->type, screen_id_,
-          {library_size_columns_, library_size_rows_});
+    const float split = card.left + card.Width() * .49f;
+    const float preview_width = split - card.left - 20;
+    if (render_device_ && card.top < viewport.bottom && card.bottom > viewport.top) {
+      // 每种类型只保留一个固定样例，避免悬停和滚动反复枚举显示器。
+      auto& cached = library_previews_[definition->type];
+      if (!(cached.first == span) || cached.second.width <= 0)
+        cached = {span, host_->BuildLibraryPreview(definition->type, screen_id_, span, style.id)};
+      const auto& preview = cached.second;
       if (preview.width > 0 && preview.height > 0) {
         const float width = static_cast<float>(preview.width);
         const float height = static_cast<float>(preview.height);
-        const float scale = std::min({1.0f, (card.Width() - 24) / width, 100.0f / height});
+        const float scale = std::min(preview_width / width, 112.0f / height);
         if (scale > 0) {
-          const float x = card.left + (card.Width() - width * scale) / 2;
-          const float top = card.top + 36 + (100 - height * scale) / 2;
+          const float x = card.left + 12 + (preview_width - width * scale) / 2;
+          const float top = card.top + 36 + (112 - height * scale) / 2;
           auto* target = canvas.target();
           D2D1::Matrix3x2F original;
           target->GetTransform(&original);
@@ -736,23 +711,35 @@ float ManagementWindow::RenderLibraryPage(ui::Canvas& canvas, const RectF& viewp
           canvas.PopRoundClip();
         }
       }
-    } else {
-      canvas.DrawText(W(SizeListText(*definition)),
-                      RectF{card.left + 12.0f, card.top + 54.0f, card.right - 12.0f,
-                            card.top + 96.0f},
-                      ui::CaptionStyle(tokens()), palette.secondary);
     }
-    const std::wstring size_label =
-        std::to_wstring(library_size_columns_) + L"×" + std::to_wstring(library_size_rows_);
-    AddHit(kLibTypeBase + static_cast<int>(i), card,
-           Utf8ToUtf16(i18n::T(definition->name)), L"button");
-    DrawActionButton(canvas, kLibAdd + static_cast<int>(i),
-                     RectF{card.left + 12.0f, card.bottom - 34.0f, card.right - 12.0f,
-                           card.bottom - 8.0f},
-                     (supported ? L"+ " + WF(i18n::S::kLibraryAddHere) + L"  " + size_label
-                                : WF(i18n::S::kSizeNotSupported)),
-                     supported ? ui::ButtonKind::kPrimary : ui::ButtonKind::kSecondary,
-                     !supported);
+    // 比例键按注册表支持的顺序排列，最多三列；命中编号保留全局比例索引。
+    const float key_width = (card.right - split - 24) / 3;
+    const int rows = (static_cast<int>(definition->spans.size()) + 2) / 3;
+    int n = 0;
+    for (int j = 0; j < kLibSpanCount; ++j) {
+      if (!widget::Supports(definition->type, spans[j])) continue;
+      const int id = kLibCardSizeBase + index * kLibSpanCount + j;
+      const float x = split + (n % 3) * (key_width + 6);
+      const float top = card.top + 92 - (rows * 34 - 6) / 2.0f + (n / 3) * 34;
+      const RectF key{x, top, x + key_width, top + 28};
+      const auto label = W(layout::SpanName(spans[j]));
+      ui::ControlState state;
+      state.selected = span == spans[j];
+      state.hover = hover_id_ == id;
+      state.pressed = pressed_id_ == id;
+      state.focused = focus_id_ == id;
+      ui::DrawButton(canvas, palette, key, label, state,
+                     state.selected ? ui::ButtonKind::kPrimary : ui::ButtonKind::kSecondary,
+                     tokens().radii.control);
+      AddHit(id, key, name + L" " + label, L"radio");
+      focus_order_.push_back(id);
+      ++n;
+    }
+    const auto size_label = std::to_wstring(span.columns) + L"×" + std::to_wstring(span.rows);
+    DrawActionButton(canvas, kLibAdd + index,
+                     {card.left + 12, card.bottom - 40, card.right - 12, card.bottom - 10},
+                     L"+ " + WF(i18n::S::kLibraryAddHere) + L"  " + size_label,
+                     ui::ButtonKind::kPrimary);
   }
   const int rows = library_visible_.empty()
                        ? 0
@@ -998,23 +985,32 @@ float ManagementWindow::RenderServicesPage(ui::Canvas& canvas, const RectF& view
                    WF(i18n::S::kBtnDelete), ui::ButtonKind::kDanger);
   y += list_card.Height() + 12.0f;
 
-  const RectF form{viewport.left, y, viewport.right, y + 520.0f};
+  const float control_height = ui_standard::ControlHeight(tokens());
+  // 设置行由 DirectWrite 真实测量文字高度后交给 ui_standard 布局；窄窗口自动
+  // 改为标签在上、操作区在下，避免左标签压到右侧输入框。
+  auto measure_row = [&](const std::wstring& label) {
+    const float available = std::max(1.0f, viewport.Width());
+    const float measured =
+        std::max(20.0f, canvas.MeasureText(label, ui::BodyStyle(tokens()), available * 0.45f)
+                            .height);
+    const ui_standard::RowLayout row = ui_standard::LayoutSettingRow(
+        available, ui_standard::Metrics(tokens()), measured, control_height);
+    return row;
+  };
+  // 预量七行，包括密钥；状态、探测结果、按钮各自占一行。
+  float form_height = 40 + 50 + 24 + 84;
+  for (auto id : {i18n::S::kAiName,i18n::S::kAiBaseUrl,i18n::S::kAiChatUrl,
+                  i18n::S::kAiModelsUrl,i18n::S::kAiModel,i18n::S::kAiProtocol,i18n::S::kAiKey})
+    form_height += std::max(measure_row(WF(id)).height, control_height + 12.0f);
+  const RectF form{viewport.left, y, viewport.right, y + form_height};
   DrawCard(canvas, form);
   DrawSectionTitle(canvas,
                    RectF{form.left + 16.0f, form.top + 8.0f, form.right - 16.0f,
                          form.top + 34.0f},
                    WF(i18n::S::kAiConnectionForm), L"");
   float field = form.top + 40.0f;
-  const float control_height = ui_standard::ControlHeight(tokens());
-  // 设置行由 DirectWrite 真实测量文字高度后交给 ui_standard 布局；窄窗口自动
-  // 改为标签在上、操作区在下，避免左标签压到右侧输入框。
   auto field_row = [&](const std::wstring& label) {
-    const float available = std::max(1.0f, form.Width());
-    const float measured =
-        std::max(20.0f, canvas.MeasureText(label, ui::BodyStyle(tokens()), available * 0.45f)
-                            .height);
-    const ui_standard::RowLayout row = ui_standard::LayoutSettingRow(
-        available, ui_standard::Metrics(tokens()), measured, control_height);
+    const auto row = measure_row(label);
     const float top = field;
     canvas.DrawText(label,
                     RectF{form.left + row.text.left, top + row.text.top,
@@ -1216,6 +1212,8 @@ bool ManagementWindow::HandlePageAction(int id) {
     ai::Config& config = service->Config().mutable_config();
     const int index = id - kAiRowBase;
     if (index < static_cast<int>(config.connections.size())) {
+      if (config.connections[static_cast<size_t>(index)].id!=ai_selected_id_) Remember();
+      pending_key_.clear();
       ai_draft_ = config.connections[static_cast<size_t>(index)];
       ai_selected_id_ = ai_draft_.id;
       ai_draft_new_ = false;
@@ -1227,6 +1225,7 @@ bool ManagementWindow::HandlePageAction(int id) {
   if (id == kAiAdd) {
     ai::Service* service = host_->Ai();
     if (!service) return true;
+    pending_key_.clear();
     ai_draft_ = ai::Connection{};
     ai_draft_.id = ai::NewConnectionId(service->Config().config());
     ai_draft_.name = "新连接";
@@ -1317,13 +1316,15 @@ bool ManagementWindow::HandlePageAction(int id) {
     page_status_ = i18n::T(i18n::S::kStatusSaved);
     page_status_error_ = false;
     const std::string key =
-        edits_.count(kAiKeyEdit) != 0 ? TrimAscii(ReadEdit(kAiKeyEdit)) : std::string();
+        TrimAscii(pending_key_);
     if (!key.empty()) {
       std::string key_error;
       if (!service->Config().SetCredential(connection, key, &key_error)) {
         page_status_ = "密钥未保存: " + key_error;
         page_status_error_ = true;
-      } else if (edits_.count(kAiKeyEdit) != 0) {
+      } else {
+        pending_key_.clear();
+        if (edits_.count(kAiKeyEdit))
         SetWindowTextW(edits_[kAiKeyEdit], L"");
       }
     }
@@ -1385,6 +1386,7 @@ bool ManagementWindow::HandlePageAction(int id) {
     page_status_ = "已删除连接；默认连接需要重新选择";
     page_status_error_ = false;
     ai_selected_id_.clear();
+    pending_key_.clear();
     ai_draft_ = ai::Connection{};
     ai_draft_new_ = false;
     Invalidate();
@@ -1439,44 +1441,45 @@ bool ManagementWindow::HandlePageAction(int id) {
               });
     return true;
   }
-  if (id >= kLibSizeBase && id < kLibSizeBase + 7) {
-    const layout::Span spans[7] = {{1, 1}, {1, 2}, {2, 1}, {2, 2},
-                                   {2, 4}, {4, 2}, {4, 4}};
-    library_size_columns_ = spans[id - kLibSizeBase].columns;
-    library_size_rows_ = spans[id - kLibSizeBase].rows;
-    library_size_ = layout::SpanName(spans[id - kLibSizeBase]);
+  if (id >= kLibSizeBase && id < kLibSizeBase + kLibSpanCount) {
+    library_size_ = kLibSpans[id - kLibSizeBase];
+    Invalidate();
+    return true;
+  }
+  if (id >= kLibCardSizeBase && id < kLibCardSizeBase + 64 * kLibSpanCount) {
+    const int offset = id - kLibCardSizeBase;
+    const size_t index = offset / kLibSpanCount;
+    const auto span = kLibSpans[offset % kLibSpanCount];
+    if (index >= library_visible_.size() || !widget::Supports(library_visible_[index], span))
+      return false;
+    library_size_ = span;
+    Invalidate();
+    return true;
+  }
+  if (id >= kLibStyleBase && id < kLibStyleBase+64) {
+    const size_t index=id-kLibStyleBase;
+    if (index>=library_visible_.size()) return false;
+    const auto type=library_visible_[index];
+    auto& current=library_styles_[type];
+    current=(current+1)%LibraryStyles(type).size();
+    library_previews_.erase(type);
     Invalidate();
     return true;
   }
   if (id >= kLibTypeBase && id < kLibTypeBase + 64) {
-    const int index = id - kLibTypeBase;
-    if (index >= 0 && index < static_cast<int>(library_visible_.size())) {
-      library_type_ = library_visible_[static_cast<size_t>(index)];
-      const widget::WidgetDefinition* definition = widget::Find(library_type_);
-      if (definition &&
-          !SpanSupported(*definition, library_size_columns_, library_size_rows_)) {
-        library_size_columns_ = definition->default_span.columns;
-        library_size_rows_ = definition->default_span.rows;
-        library_size_ = layout::SpanName(definition->default_span);
-      }
-      Invalidate();
-      return true;
-    }
-    return false;
+    const size_t index = id - kLibTypeBase;
+    if (index >= library_visible_.size()) return false;
+    library_size_ = LibrarySpan(library_visible_[index]);
+    Invalidate();
+    return true;
   }
   if (id >= kLibAdd && id < kLibAdd + 64) {
-    const int add_index = id - kLibAdd;
-    if (add_index >= 0 && add_index < static_cast<int>(library_visible_.size())) {
-      library_type_ = library_visible_[static_cast<size_t>(add_index)];
-    }
-    const widget::WidgetDefinition* definition = widget::Find(library_type_);
+    const size_t index = id - kLibAdd;
+    if (index >= library_visible_.size()) return false;
+    const auto* definition = widget::Find(library_visible_[index]);
     if (!definition) return false;
-    if (!SpanSupported(*definition, library_size_columns_, library_size_rows_)) {
-      page_status_ = i18n::T(i18n::S::kSizeNotSupported);
-      page_status_error_ = true;
-      Invalidate();
-      return true;
-    }
+    const auto span = LibrarySpan(definition->type);
+    library_size_ = span;
     std::string error;
     const std::vector<ScreenView> screens = host_->Screens();
     if (screens.empty()) {
@@ -1486,8 +1489,8 @@ bool ManagementWindow::HandlePageAction(int id) {
       return true;
     }
     const std::string screen = screen_id_.empty() ? screens.front().id : screen_id_;
-    const layout::Span span{library_size_columns_, library_size_rows_};
-    if (!host_->AddWidgetOnScreen(definition->type, screen, span, &error)) {
+    if (!host_->AddWidgetOnScreen(definition->type, screen, span, &error,
+        LibraryStyles(definition->type)[library_styles_[definition->type]].id)) {
       page_status_ = error;
       page_status_error_ = true;
     } else {

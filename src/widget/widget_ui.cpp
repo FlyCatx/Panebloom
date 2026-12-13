@@ -157,7 +157,7 @@ BuildResult Build(const UiContext& context) {
     case config::WidgetType::kMinesweeper:
     case config::WidgetType::kTicTacToe:
       return BuildGameWidgets(context);
-    case config::WidgetType::kStack:
+    case config::WidgetType::kSmartStack: case config::WidgetType::kStack:
     case config::WidgetType::kGroup:
       return BuildContainerWidgets(context);
     default:
@@ -196,7 +196,7 @@ bool ApplyStateAction(config::Widget* widget, const std::string& action, std::st
     case config::WidgetType::kMinesweeper:
     case config::WidgetType::kTicTacToe:
       return ApplyGameAction(widget, action, error);
-    case config::WidgetType::kStack:
+    case config::WidgetType::kSmartStack: case config::WidgetType::kStack:
     case config::WidgetType::kGroup:
       return ApplyContainerAction(widget, action, error);
     default:
@@ -430,15 +430,25 @@ void AddPanel(const UiContext& context, BuildResult* result) {
   }
   AddRoundRect(&result->scene, 0, 0, context.width, context.height, radius, color);
   using Type = config::WidgetType;
+  if ((widget.type == Type::kDate || widget.type == Type::kSchedule) &&
+      !context.widget_light_mode && widget.background_color.empty()) {
+    auto& panel = result->scene.commands.back();
+    panel.gradient = true;
+    panel.gradient_end = {.18f,.18f,.18f,color.a};
+  }
   if ((widget.type == Type::kHabit || widget.type == Type::kGoal || widget.type == Type::kQuote) &&
       widget.background_color.empty() && !result->scene.commands.empty()) {
     const auto& colors = CardTokens(context).surfaces;
     const auto tone = widget.type == Type::kHabit   ? colors.mint
-                      : widget.type == Type::kQuote ? colors.orange
+                      : widget.type == Type::kQuote ? colors.ice
                                                     : colors.sky;
     auto& panel = result->scene.commands.back();
     panel.gradient = true;
     panel.gradient_end = Mix(color, {tone.r, tone.g, tone.b, color.a}, .26);
+    if (widget.type==Type::kQuote && !context.widget_light_mode) {
+      panel.color = {.27f,.29f,.40f,color.a};
+      panel.gradient_end = {.12f,.13f,.22f,color.a};
+    }
   }
 }
 

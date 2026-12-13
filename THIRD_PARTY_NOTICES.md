@@ -33,3 +33,10 @@ by the project; it contains no third-party artwork.
 ## Project license
 
 New project code is MIT; see the root `LICENSE`.
+
+## Natural Earth
+
+World clock land outlines use Natural Earth 1:110m physical land polygons (public domain),
+quantized to hundredths of a degree from
+https://github.com/nvkelso/natural-earth-vector/blob/master/geojson/ne_110m_land.geojson .
+https://www.naturalearthdata.com/about/terms-of-use/

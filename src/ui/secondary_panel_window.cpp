@@ -32,13 +32,15 @@ bool SecondaryPanelWindow::Show(HWND owner, const std::wstring& title,
   const UINT safe_dpi = std::max<UINT>(48, dpi);
   Window::Options options;
   options.class_name = kPanelClass;
+  options.tiling = content_.full_bleed;
+  options.inset_sidebar = content_.full_bleed;
   options.title = title;
   options.width_dip = static_cast<int>(
       std::lround((physical_rect.right - physical_rect.left) * 96.0 / safe_dpi));
   options.height_dip = static_cast<int>(
       std::lround((physical_rect.bottom - physical_rect.top) * 96.0 / safe_dpi));
-  options.min_width_dip = 320;
-  options.min_height_dip = 240;
+  options.min_width_dip = content_.full_bleed ? content_.minimum : 320;
+  options.min_height_dip = content_.full_bleed ? 360 : 240;
   options.close_hides = false;
   options.render_device = nullptr;
   if (!Create(owner, options, error)) return false;
@@ -49,6 +51,7 @@ bool SecondaryPanelWindow::Show(HWND owner, const std::wstring& title,
                SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
   SetForegroundWindow(hwnd());
   SetFocus(hwnd());
+  if (content_.tick) SetTimer(hwnd(), 915, 125, nullptr);
   armed_ = true;
   return true;
 }
@@ -70,6 +73,10 @@ void SecondaryPanelWindow::ClosePanel() { RequestClose(); }
 
 void SecondaryPanelWindow::OnPaint(Canvas& canvas) {
   const RectF body = body_rect();
+  if (content_.full_bleed) {
+    if (content_.paint) content_.paint(canvas, body);
+    return;
+  }
   const Palette& palette = theme().palette;
   const RectF panel = body.Inset(12.0f);
   DrawCard(canvas, palette, panel, tokens().radii.card, false);
@@ -86,6 +93,7 @@ bool SecondaryPanelWindow::OnMouseDown(float x, float y, int button) {
 bool SecondaryPanelWindow::OnKeyDown(UINT virtual_key, UINT repeat_count, UINT flags) {
   (void)repeat_count;
   (void)flags;
+  if (content_.key && content_.key(virtual_key)) return true;
   if (virtual_key == VK_ESCAPE) {
     RequestClose();
     return true;
@@ -94,6 +102,16 @@ bool SecondaryPanelWindow::OnKeyDown(UINT virtual_key, UINT repeat_count, UINT f
 }
 
 LRESULT SecondaryPanelWindow::OnMessage(UINT message, WPARAM wparam, LPARAM lparam) {
+  if (message==WM_MOUSEHWHEEL && content_.wheel) {
+    POINT pt{static_cast<short>(LOWORD(lparam)),static_cast<short>(HIWORD(lparam))};
+    ScreenToClient(hwnd(),&pt);
+    content_.wheel(pt.x*96.f/dpi(),pt.y*96.f/dpi(),GET_WHEEL_DELTA_WPARAM(wparam),true);
+    return 1;
+  }
+  if (message == WM_TIMER && wparam == 915 && content_.tick && !IsIconic(hwnd())) {
+    content_.tick();
+    return 1;
+  }
   if (message == WM_ACTIVATE && armed_ && auto_close_ &&
       LOWORD(wparam) == WA_INACTIVE) {
     // 不吞掉点击目标应用的事件；只在本窗口已失去激活后异步关闭。

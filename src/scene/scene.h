@@ -63,6 +63,11 @@ struct Command {
   // 后台解码完成的系统图片；绘制路径只上传，不 stat、不 WIC 解码。
   std::shared_ptr<const HostImage> image_data;
   // 仅宿主生成，沿贝塞尔填充区纵向渐变；不从插件协议读取。
+  bool monochrome = false;
+  // 选中日期与勾选标记在玻璃态保留反向字形。
+  float numeral_scale_y = 1;  // 主机数字钟字面调整，插件命令保持原比例。
+  bool reverse_ink = false;
+  bool emphasis = false;
   bool gradient = false;
   Color gradient_end;
   std::string fit = "stretch";  // contain | stretch | none

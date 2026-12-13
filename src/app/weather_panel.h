@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <string>
@@ -18,13 +19,15 @@ namespace dw::app {
 // 生命周期：PanelService 拥有；窗口关闭后实例由服务在下一次切换时替换。
 class WeatherPanel final : public runtime::PanelInstance {
  public:
-  WeatherPanel(data::WeatherProvider* provider, data::WeatherRequest request,
-               ui::ThemePreference theme, std::string accent,
-               std::function<void(const data::WeatherRequest&)> on_save);
+  WeatherPanel(data::WeatherProvider* provider, data::WeatherRequest request, ui::ThemePreference theme,
+               std::string accent, std::filesystem::path cities,
+               std::function<bool(const data::WeatherRequest&)> on_save);
+  std::function<bool(const data::WeatherRequest&, POINT)> create_card;
+  bool CaptureLayouts(IDWriteFactory* factory, const std::filesystem::path& directory,
+                      std::string* error);
   ~WeatherPanel() override;
 
-  bool Open(const runtime::PanelSpec& spec, std::function<void()> on_closed,
-            std::string* error) override;
+  bool Open(const runtime::PanelSpec& spec, std::function<void()> on_closed, std::string* error) override;
   void Close() override;
   void Reposition(const runtime::PanelSpec& spec) override;
   void Refresh() override;
@@ -40,12 +43,37 @@ class WeatherPanel final : public runtime::PanelInstance {
   bool Click(float x, float y);
   void EditLocation();
   void RequestRefresh();
+  void Select(data::WeatherRequest city);
+  void ReadCities();
+  void ChangeFavorite(int action);
+  void Action(int id);
+  void Poll();
+  std::filesystem::path file_;
+  data::WeatherRequest bound_;
+  std::vector<data::WeatherRequest> cities_;
+  std::vector<data::CityResult> results_;
+  uint64_t search_id_ = 0;
+  uint64_t next_check_ = 0;
+  int start_hour_ = 0;
+  void Scroll(float delta, bool sidebar);
+  void Menu();
+  void ToggleSidebar();
+  int last_hour_ = 0, focus_ = 0, drag_id_ = 0;
+  float scroll_ = 0, cities_scroll_ = 0, cities_max_ = 0, pan_ = 0, drag_y_ = 0, drag_start_ = 0;
+  bool sidebar_ = true, overlay_ = false;
+  ui::RectF hourly_{}, thumb_{};
+  std::optional<data::WeatherRequest> dragging_;
+  bool animate_ = true;
+  uint64_t phase_ = 0, tick_ = 0;
+  bool motion_ = true;
+  bool searching_ = false;
+  bool storage_error_ = false;
 
   data::WeatherProvider* provider_ = nullptr;
   data::WeatherRequest request_;
   ui::ThemePreference theme_;
   std::string accent_;
-  std::function<void(const data::WeatherRequest&)> on_save_;
+  std::function<bool(const data::WeatherRequest&)> on_save_;
   std::unique_ptr<ui::SecondaryPanelWindow> window_;
   std::vector<Hit> hits_;
   std::string status_;

@@ -13,6 +13,7 @@
 
 #include <windows.h>
 #include <d2d1_1.h>
+#include <d3d11.h>
 #include <wrl/client.h>
 
 #include <cstdint>
@@ -28,6 +29,7 @@ class RenderDevice;
 // 说明：draw_* 与监视器同坐标系；tile 为真时按 draw_width 横向/纵向重复。
 // 所有权：bgra 由调用方持有，必须活到 Render 返回。
 struct LiquidGlassSource {
+  ID3D11Texture2D* texture = nullptr;  // 动态帧由宿主持有，仅在本次烘焙借用。
   const uint8_t* bgra = nullptr;
   uint64_t bytes = 0;
   UINT width = 0;
@@ -113,7 +115,7 @@ class LiquidGlassMaterial {
   bool EnsureContext(std::string* error);
   bool BuildCrop(const LiquidGlassSource& source, int card_x, int card_y, int width_px,
                  int height_px, std::string* error);
-  bool Bake(const LiquidGlassPreset& preset, float scale, int width_px, int height_px,
+  bool Bake(ID2D1Bitmap1* gpu_crop, const LiquidGlassPreset& preset, float scale, int width_px, int height_px,
             float radius_dip, Microsoft::WRL::ComPtr<ID2D1Bitmap1>* baked,
             std::string* error);
   static std::wstring CacheKey(const LiquidGlassSource& source, const LiquidGlassPreset& preset,

@@ -1,3 +1,4 @@
+#include "window/card_material.h"
 #include "window/widget_window.h"
 
 #include <d2d1.h>
@@ -87,6 +88,15 @@ bool WidgetWindow::Create(gfx::RenderDevice* device, const config::Widget& widge
     DestroyWindow(hwnd_);
     hwnd_ = nullptr;
     return false;
+  }
+  // 首次提交前确定该屏状态，避免先显示原色再切换玻璃。
+  if (HWND active = GetForegroundWindow()) {
+    wchar_t cls[128]{};
+    GetClassNameW(active, cls, 128);
+    attention_away_ = active != GetShellWindow() && !IsIconic(active) &&
+        wcscmp(cls, L"WorkerW") && wcscmp(cls, L"Progman") && wcscmp(cls, L"Shell_TrayWnd") &&
+        wcscmp(cls, L"Shell_SecondaryTrayWnd") &&
+        MonitorFromWindow(active, MONITOR_DEFAULTTONULL) == MonitorFromRect(&rect, MONITOR_DEFAULTTONULL);
   }
   UpdateWindowShape();
   if (initially_visible) ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
@@ -445,7 +455,9 @@ void WidgetWindow::RenderNow() {
     // 位图在贝塞尔圆角遮罩内绘制，再叠加半透明底色与前景。
     std::string error;
     RECT screen_rect{};
-    const bool has_background = config::ResolveMaterial(widget_, global_glass_.mode) != "solid" &&
+    const bool mono = UseFocusGlass(attention_away_, widget_.focus_glass && widget_.panel,
+                      edit_mode_ || inline_editing_ || dragging_started_,pointer_inside_,GetFocus()==hwnd_);
+    const bool has_background = (mono || config::ResolveMaterial(widget_, global_glass_.mode) != "solid") &&
                                 wallpaper_ && widget_.panel && wallpaper_->available() &&
                                 GetWindowRect(hwnd_, &screen_rect) != FALSE;
     const double width_dip = static_cast<double>(width_px_) / DpiScale();
@@ -458,6 +470,7 @@ void WidgetWindow::RenderNow() {
     if (has_background && !dragging_started_) {
       auto params = glass_params_;
       params.light_mode = light_mode_;
+      if (mono) params.plain = false;
       if (widget_.type != config::WidgetType::kGlass) {
         params.tint = light_mode_ ? 0.10f : 0.12f;
         params.highlight = light_mode_ ? 0.62f : 0.72f;
@@ -466,6 +479,7 @@ void WidgetWindow::RenderNow() {
                                        params, &material_error);
     }
     const bool glass_drawn = glass != nullptr;
+    if (mono) ApplyFocusGlass(built,width_dip,height_dip,light_mode_,glass_drawn);
     if (widget_.panel) {
       ok = surface_->DrawWithMaskedBackground(
           [&](ID2D1RenderTarget* target, std::string* draw_error) {
@@ -473,7 +487,7 @@ void WidgetWindow::RenderNow() {
             if (glass) {
               // 原生玻璃输出形状 Alpha；背景透明度作为最终混合不透明度。
               const float glass_opacity =
-                  std::clamp(glass_params_.background_opacity, 0.0f, 1.0f);
+                  mono ? 1.f : std::clamp(glass_params_.background_opacity, 0.0f, 1.0f);
               target->DrawBitmap(glass.Get(), D2D1::RectF(0, 0, static_cast<float>(width_dip),
                                   static_cast<float>(height_dip)), glass_opacity,
                                   D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
@@ -638,9 +652,8 @@ void WidgetWindow::UpdateGlassSettings() {
   plain_glass_ = glass_params_.plain;
 }
 
-// 功能：从实际客户区生成与绘制相同的贝塞尔轮廓，供 WM_NCHITTEST 使用。
-// 圆角抗锯齿像素必须留在窗口内，因此不再用逐行 HRGN 做视觉裁切；窗口保持完整
-// 矩形，圆角外由 WM_NCHITTEST 返回 HTTRANSPARENT，让桌面图标/下层窗口接收输入。
+// 功能：创建或改变尺寸时在 UI 线程同步命中曲线和桌面窗口的外包区域。
+// 只排除整像素透明的角落，部分覆盖像素仍由 D2D 抗锯齿。移动时复用区域。
 void WidgetWindow::UpdateWindowShape() {
   window_shape_.Reset();
   SetWindowRgn(hwnd_, nullptr, TRUE);
@@ -652,6 +665,39 @@ void WidgetWindow::UpdateWindowShape() {
   if (FAILED(ui::CreateBezierRoundedRect(
           device_->d2d_factory(), D2D1::RectF(0, 0, client.right / scale, client.bottom / scale),
           radius, &window_shape_))) return;
+  const int w = client.right, h = client.bottom;
+  const int limit = std::min({w / 2, h / 2, static_cast<int>(std::ceil(radius * scale))});
+  HRGN region = CreateRectRgn(0, 0, w, h);
+  if (!region) return;
+  int x = limit;
+  for (int y = 0; y < limit && x > 0; ++y) {
+    // 在每个像素靠中心的一角采样；曲线单调，整段扫描只需约两倍半径次查询。
+    while (x > 0) {
+      BOOL inside = FALSE;
+      if (FAILED(window_shape_->FillContainsPoint(
+              D2D1::Point2F((x + .05f) / scale, (y + 1.05f) / scale),
+              nullptr, .01f / scale, &inside))) {
+        DeleteObject(region);
+        return;
+      }
+      if (!inside) break;
+      --x;
+    }
+    if (!x) break;
+    for (int top : {y, h - 1 - y}) {
+      for (int left : {0, w - x}) {
+        HRGN corner = CreateRectRgn(left, top, left + x, top + 1);
+        if (!corner || CombineRgn(region, region, corner, RGN_DIFF) == ERROR) {
+          if (corner) DeleteObject(corner);
+          DeleteObject(region);
+          return;
+        }
+        DeleteObject(corner);
+      }
+    }
+  }
+  // 成功后区域归系统所有，失败则保留矩形窗口和精确的命中测试。
+  if (!SetWindowRgn(hwnd_, region, TRUE)) DeleteObject(region);
 }
 
 RECT WidgetWindow::DragRect(POINT cursor) const {
@@ -888,7 +934,16 @@ LRESULT WidgetWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPAR
       SendPluginEvent(1, point.x / DpiScale(), point.y / DpiScale());
       return 0;
     }
+    case WM_MOUSELEAVE:
+      pointer_inside_ = false;
+      if (attention_away_ && widget_.focus_glass) RequestRender(0);
+      return 0;
     case WM_MOUSEMOVE: {
+      if (!pointer_inside_ && widget_.input != config::InputMode::kNone) {
+        TRACKMOUSEEVENT track{sizeof(TRACKMOUSEEVENT), TME_LEAVE, hwnd, 0};
+        pointer_inside_ = TrackMouseEvent(&track) != FALSE;
+        if (pointer_inside_ && attention_away_ && widget_.focus_glass) RequestRender(0);
+      }
       if (!slider_.action.empty()) {
         UpdateSlider(GET_X_LPARAM(lparam) / DpiScale(), !(wparam & MK_LBUTTON));
         return 0;
@@ -934,6 +989,7 @@ LRESULT WidgetWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPAR
       return 0;
     }
     case WM_NCHITTEST: {
+      if (!edit_mode_ && widget_.input == config::InputMode::kNone) return HTTRANSPARENT;
       if (window_shape_) {
         POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
         ScreenToClient(hwnd, &point);
@@ -974,6 +1030,13 @@ LRESULT WidgetWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPAR
       RequestRender(0);
       return 0;
     }
+    case WM_WINDOWPOSCHANGING: {
+      // Explorer 子窗口的旧客户区可能含桌面或相邻组件的像素，移动和吸附均禁止位块复制。
+      auto* pos = reinterpret_cast<WINDOWPOS*>(lparam);
+      if (pos && (!(pos->flags & SWP_NOMOVE) || !(pos->flags & SWP_NOSIZE)))
+        pos->flags |= SWP_NOCOPYBITS;
+      break;
+    }
     case WM_WINDOWPOSCHANGED:
       return DefWindowProcW(hwnd, message, wparam, lparam);
     case WM_GETOBJECT: {
@@ -1002,7 +1065,7 @@ LRESULT WidgetWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPAR
           return 0;
         }
       }
-      if (widget_.type == config::WidgetType::kStack && !edit_mode_ && callbacks_.on_action) {
+      if (config::IsStack(widget_.type) && !edit_mode_ && callbacks_.on_action) {
         callbacks_.on_action(this, GET_WHEEL_DELTA_WPARAM(wparam) > 0 ? "stack.prev" : "stack.next");
         return 0;
       }
@@ -1042,7 +1105,7 @@ LRESULT WidgetWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPAR
         if (current != scene_hits_.end()) {
           AccessibleInvoke(static_cast<int>(current - scene_hits_.begin()) + 1);
         }
-      } else if (widget_.type == config::WidgetType::kStack && callbacks_.on_action) {
+      } else if (config::IsStack(widget_.type) && callbacks_.on_action) {
         if (wparam == VK_LEFT) callbacks_.on_action(this, "stack.prev");
         if (wparam == VK_RIGHT) callbacks_.on_action(this, "stack.next");
       } else if (widget_.type == config::WidgetType::kGame2048 && callbacks_.on_action) {

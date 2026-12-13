@@ -107,6 +107,8 @@ std::vector<WidgetDefinition> BuildDefinitions() {
 
   add(WidgetType::kStack, "stack", i18n::S::kTypeStack, Category::kContainers,
       {{2, 2}, {2, 4}, {4, 2}, {4, 4}}, {4, 2});
+  add(WidgetType::kSmartStack, "smart-stack", i18n::S::kTypeSmartStack, Category::kContainers,
+      {{2, 2}, {2, 4}, {4, 2}, {4, 4}}, {4, 2});
   add(WidgetType::kGroup, "group", i18n::S::kTypeGroup, Category::kContainers,
       {{4, 2}, {4, 4}}, {4, 2});
   add(WidgetType::kGlass, "glass", i18n::S::kTypeGlass, Category::kVisual,

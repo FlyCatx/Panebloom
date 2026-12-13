@@ -8,6 +8,8 @@
 
 #include <d2d1helper.h>
 #include <windowsx.h>
+#include <shellscalingapi.h>
+#include "i18n/localization.h"
 
 #include <algorithm>
 #include <cmath>
@@ -252,8 +254,8 @@ void Window::SetMinimumSize(int width_dip, int height_dip) {
 }
 
 void Window::SetCaptureLayout(float width_dip, float height_dip) {
-  chrome_ = LayoutChrome(width_dip, tokens_);
-  body_rect_ = RectF{0.0f, tokens_.sizes.titlebar, width_dip, height_dip};
+  chrome_ = LayoutChrome(width_dip, tokens_, options_.inset_sidebar);
+  body_rect_ = RectF{0.0f, options_.inset_sidebar ? 0.f : tokens_.sizes.titlebar, width_dip, height_dip};
 }
 
 float Window::ToDipX(int px) const { return static_cast<float>(px) * 96.0f / dpi_; }
@@ -273,8 +275,8 @@ void Window::PaintFrame() {
   BeginPaint(hwnd_, &paint);
   const float width = ToDipX(client.right);
   const float height = ToDipY(client.bottom);
-  chrome_ = LayoutChrome(width, tokens_);
-  body_rect_ = RectF{0.0f, tokens_.sizes.titlebar, width, height};
+  chrome_ = LayoutChrome(width, tokens_, options_.inset_sidebar);
+  body_rect_ = RectF{0.0f, options_.inset_sidebar ? 0.f : tokens_.sizes.titlebar, width, height};
   auto draw = [this](ID2D1RenderTarget* target, std::string* error) {
     if (!target) {
       if (error) *error = "null render target";
@@ -296,9 +298,12 @@ void Window::PaintFrame() {
       canvas_->FillRoundRect(window_rect, tokens_.radii.window, background);
     }
     OnPaint(*canvas_);
-    DrawDivider(*canvas_, theme_.palette, 0.0f, size.right, tokens_.sizes.titlebar - 0.5f);
-    DrawChrome(*canvas_, theme_.palette, tokens_, chrome_, options_.title, active_,
+    if (!options_.inset_sidebar) DrawDivider(*canvas_, theme_.palette, 0.0f, size.right, tokens_.sizes.titlebar - 0.5f);
+    DrawChrome(*canvas_, theme_.palette, tokens_, chrome_, options_.inset_sidebar ? L"" : options_.title, active_,
                IsZoomed(hwnd_) == TRUE, group_hover_, hot_action_, pressed_action_);
+    if (tile_open_) DrawTileMenu(*canvas_,tile_hot_);
+    canvas_->StrokeRoundRect(window_rect.Inset(.5f),tokens_.radii.window,Color{0,0,0,.72f},1);
+    canvas_->StrokeRoundRect(window_rect.Inset(1.5f),tokens_.radii.window-1,Color{1,1,1,.13f},1);
     canvas_->PopRoundClip();
     return true;
   };
@@ -360,6 +365,103 @@ void Window::UpdateCursor() {
   SetCursor(LoadCursorW(nullptr, hand ? IDC_HAND : IDC_ARROW));
 }
 
+namespace {
+constexpr UINT_PTR kTileTimer=0x9401;
+constexpr RectF kTileMenu{45,46,243,222};
+RectF TileCell(int i) {
+  if (i==8) return {54,188,234,216};
+  const float x=55+45.f*(i%4),y=i<4 ? 72.f : 145.f;
+  return {x,y,x+42,y+37};
+}
+int TileAt(float x,float y) {
+  for (int i=0;i<=8;++i) if (TileCell(i).Contains(x,y)) return i;
+  return -1;
+}
+BOOL CALLBACK CollectDisplays(HMONITOR monitor,HDC,LPRECT,LPARAM data) {
+  reinterpret_cast<std::vector<HMONITOR>*>(data)->push_back(monitor);
+  return TRUE;
+}
+}
+
+// 使用目标屏幕的实际工作区，跨屏时按目标 DPI 检查最小尺寸。
+bool Window::TileTarget(int slot,RECT* result) const {
+  auto monitor=MonitorFromWindow(hwnd_,MONITOR_DEFAULTTONEAREST);
+  if (slot==8) {
+    std::vector<HMONITOR> monitors;
+    EnumDisplayMonitors(nullptr,nullptr,CollectDisplays,reinterpret_cast<LPARAM>(&monitors));
+    if (monitors.size()<2) return false;
+    auto it=std::find(monitors.begin(),monitors.end(),monitor);
+    monitor=it==monitors.end() || ++it==monitors.end() ? monitors.front() : *it;
+  }
+  MONITORINFO info{};
+  info.cbSize=sizeof(info);
+  if (!GetMonitorInfoW(monitor,&info)) return false;
+  UINT dx=static_cast<UINT>(dpi_),dy=dx;
+  if (FAILED(GetDpiForMonitor(monitor,MDT_EFFECTIVE_DPI,&dx,&dy))) dx=dy=static_cast<UINT>(dpi_);
+  if (!TileBounds(info.rcWork,slot,MulDiv(min_width_dip_,dx,96),MulDiv(min_height_dip_,dy,96),result)) return false;
+  if (slot==8) {
+    RECT source{};
+    GetWindowRect(hwnd_,&source);
+    const LONG width=std::min(result->right-result->left,static_cast<LONG>(MulDiv(source.right-source.left,dx,static_cast<int>(dpi_))));
+    const LONG height=std::min(result->bottom-result->top,static_cast<LONG>(MulDiv(source.bottom-source.top,dy,static_cast<int>(dpi_))));
+    result->left+=(result->right-result->left-width)/2;
+    result->top+=(result->bottom-result->top-height)/2;
+    result->right=result->left+width;
+    result->bottom=result->top+height;
+  }
+  return true;
+}
+
+void Window::CloseTiles() {
+  KillTimer(hwnd_,kTileTimer);
+  if (tile_open_) {
+    tile_open_=false;
+    tile_hot_=tile_pressed_=-1;
+    Invalidate();
+  }
+}
+void Window::ApplyTile(int slot) {
+  RECT r{};
+  if (!TileTarget(slot,&r)) return;
+  CloseTiles();
+  if (IsZoomed(hwnd_)) ShowWindow(hwnd_,SW_RESTORE);
+  SetWindowPos(hwnd_,nullptr,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOZORDER|SWP_NOACTIVATE);
+}
+
+void Window::DrawTileMenu(Canvas& canvas,int hot) {
+  const auto& p=theme_.palette;
+  const bool zh=i18n::CurrentLocale()==i18n::Locale::kZhCN;
+  canvas.FillRoundRect(kTileMenu.Inset(-2),14,Color{0,0,0,.28f});
+  canvas.FillRoundRect(kTileMenu,12,WithAlpha(p.sidebar,.99f));
+  canvas.DrawLine(66,46,73,38,p.border,1);
+  canvas.DrawLine(73,38,80,46,p.border,1);
+  for (float line=0;line<=8;++line)
+    canvas.DrawLine(73-line*.88f,39+line,73+line*.88f,39+line,p.sidebar,1.4f);
+  canvas.StrokeRoundRect(kTileMenu.Inset(.5f),12,WithAlpha(p.border,.72f),1);
+  auto text=CaptionStyle(tokens_);
+  text.size=11;
+  canvas.DrawText(zh ? L"移动与调整大小" : L"Move and resize",{60,52,234,73},text,p.secondary);
+  canvas.DrawLine(60,116,228,116,p.divider,1);
+  canvas.DrawText(zh ? L"四分屏" : L"Quarters",{60,120,234,144},text,p.secondary);
+  for (int i=0;i<=8;++i) {
+    RECT target{};
+    const bool enabled=TileTarget(i,&target);
+    const auto ink=enabled ? p.text : WithAlpha(p.text,.3f);
+    const auto cell=TileCell(i);
+    if (i==hot && enabled) canvas.FillRoundRect(cell,7,p.hover);
+    if (i==8) {
+      text.align=TextAlign::kCenter;
+      canvas.DrawText(zh ? L"移至下一台显示器" : L"Move to next display",cell,text,ink);
+      continue;
+    }
+    const auto c=cell.Center();
+    canvas.StrokeRoundRect({c.x-12,c.y-9,c.x+12,c.y+9},3,ink,1.5f);
+    RECT fill{};
+    TileBounds({0,0,20,14},i,0,0,&fill);
+    canvas.FillRoundRect({c.x-10+fill.left,c.y-7+fill.top,c.x-10+fill.right,c.y-7+fill.bottom},1.4f,ink);
+  }
+}
+
 void Window::PerformChromeAction(ChromeAction action) {
   switch (action) {
     case ChromeAction::kClose: PostMessageW(hwnd_, WM_CLOSE, 0, 0); break;
@@ -398,9 +500,11 @@ LRESULT Window::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpa
       ScreenToClient(hwnd, &point);
       RECT client{};
       GetClientRect(hwnd, &client);
-      chrome_ = LayoutChrome(ToDipX(client.right), tokens_);
-      return HitTestFrame(hwnd, chrome_, ToDipX(point.x), ToDipY(point.y),
-                          ToDipY(client.bottom));
+      chrome_ = LayoutChrome(ToDipX(client.right), tokens_, options_.inset_sidebar);
+      const float x=ToDipX(point.x), y=ToDipY(point.y);
+      const auto hit=HitTestFrame(hwnd,chrome_,x,y,ToDipY(client.bottom));
+      if (hit==HTCAPTION && (HeaderControl(x,y) || (tile_open_ && kTileMenu.Inset(-18).Contains(x,y)))) return HTCLIENT;
+      return hit;
     }
     case WM_NCACTIVATE:
       // 内部 EDIT/对话框/菜单拥有前台时，标题栏仍保持激活外观。
@@ -410,6 +514,7 @@ LRESULT Window::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpa
     case WM_NCPAINT:
       return 0;
     case WM_ACTIVATE:
+      if (LOWORD(wparam)==WA_INACTIVE) CloseTiles();
       active_ = IsInternalForeground(hwnd);
       InvalidateRect(hwnd, nullptr, FALSE);
       break;
@@ -469,6 +574,16 @@ LRESULT Window::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpa
       return 0;
     case WM_ERASEBKGND:
       return 1;
+    case WM_TIMER:
+      if (wparam==kTileTimer) {
+        KillTimer(hwnd,kTileTimer);
+        if (hot_action_==ChromeAction::kMaximize && CanTile() && !GetCapture()) {
+          tile_open_=true;
+          Invalidate();
+        }
+        return 0;
+      }
+      break;
     case WM_MOUSEMOVE: {
       const float x = ToDipX(GET_X_LPARAM(lparam));
       const float y = ToDipY(GET_Y_LPARAM(lparam));
@@ -482,7 +597,14 @@ LRESULT Window::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpa
       }
       const bool in_group = chrome_.group.Inset(-4.0f).Contains(x, y);
       const ChromeAction hot = in_group ? HitTestChrome(chrome_, x, y) : ChromeAction::kNone;
+      if (tile_open_ && kTileMenu.Inset(-18).Contains(x,y) && hot==ChromeAction::kNone) {
+        const int slot=TileAt(x,y);
+        if (tile_hot_!=slot) { tile_hot_=slot; Invalidate(); }
+        return 0;
+      }
       if (in_group != group_hover_ || hot != hot_action_) {
+        if (hot==ChromeAction::kMaximize && options_.tiling && CanTile()) SetTimer(hwnd,kTileTimer,420,nullptr);
+        else CloseTiles();
         group_hover_ = in_group;
         hot_action_ = hot;
         Invalidate();
@@ -492,6 +614,7 @@ LRESULT Window::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpa
       return 0;
     }
     case WM_MOUSELEAVE:
+      CloseTiles();
       tracking_leave_ = false;
       if (group_hover_) {
         group_hover_ = false;
@@ -503,6 +626,11 @@ LRESULT Window::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpa
     case WM_LBUTTONDOWN: {
       const float x = ToDipX(GET_X_LPARAM(lparam));
       const float y = ToDipY(GET_Y_LPARAM(lparam));
+      if (tile_open_ && kTileMenu.Contains(x,y)) {
+        tile_pressed_=TileAt(x,y);
+        return 0;
+      }
+      CloseTiles();
       const ChromeAction action = HitTestChrome(chrome_, x, y);
       if (action != ChromeAction::kNone) {
         pressed_action_ = action;
@@ -516,6 +644,12 @@ LRESULT Window::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpa
     case WM_LBUTTONUP: {
       const float x = ToDipX(GET_X_LPARAM(lparam));
       const float y = ToDipY(GET_Y_LPARAM(lparam));
+      if (tile_open_) {
+        const int slot=TileAt(x,y);
+        if (slot>=0 && tile_pressed_==slot) ApplyTile(slot);
+        tile_pressed_=-1;
+        return 0;
+      }
       if (pressed_action_ != ChromeAction::kNone) {
         const ChromeAction action = HitTestChrome(chrome_, x, y);
         const ChromeAction pressed = pressed_action_;
@@ -554,6 +688,19 @@ LRESULT Window::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpa
       }
       return 0;
     case WM_KEYDOWN:
+      if (options_.tiling && CanTile() && wparam==VK_F10 && (GetKeyState(VK_CONTROL)&0x8000)) {
+        tile_open_=true; tile_hot_=0; Invalidate(); return 0;
+      }
+      if (tile_open_) {
+        if (wparam==VK_ESCAPE) CloseTiles();
+        else if (wparam==VK_RETURN || wparam==VK_SPACE) ApplyTile(tile_hot_);
+        else if (wparam==VK_LEFT || wparam==VK_RIGHT || wparam==VK_UP || wparam==VK_DOWN || wparam==VK_TAB) {
+          const int delta=wparam==VK_UP ? -4 : wparam==VK_DOWN ? 4 : wparam==VK_LEFT ? -1 : 1;
+          tile_hot_=(std::max(0,tile_hot_)+delta+9)%9;
+          Invalidate();
+        }
+        return 0;
+      }
       if (OnKeyDown(static_cast<UINT>(wparam), static_cast<UINT>(lparam & 0xFFFF),
                     static_cast<UINT>(lparam))) {
         return 0;
@@ -639,9 +786,9 @@ bool Window::CaptureFrame(std::vector<uint8_t>* pixels, UINT* width, UINT* heigh
     }
     canvas_->Clear(theme_.palette.window);
     OnPaint(*canvas_);
-    DrawDivider(*canvas_, theme_.palette, 0.0f, body_rect_.right,
+    if (!options_.inset_sidebar) DrawDivider(*canvas_, theme_.palette, 0.0f, body_rect_.right,
                 tokens_.sizes.titlebar - 0.5f);
-    DrawChrome(*canvas_, theme_.palette, tokens_, chrome_, options_.title, true,
+    DrawChrome(*canvas_, theme_.palette, tokens_, chrome_, options_.inset_sidebar ? L"" : options_.title, true,
                IsZoomed(hwnd_) == TRUE, false, ChromeAction::kNone, ChromeAction::kNone);
     return true;
   };

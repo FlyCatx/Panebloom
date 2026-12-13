@@ -110,6 +110,7 @@
           "enabled": { "type": "boolean" },
           "material": { "enum": ["follow", "auto", "glass", "tinted", "solid", "plain"] },
           "alternate_style": { "type": "boolean" },
+          "focus_glass": { "type": "boolean" },
           "recent_notes": { "type": "boolean" },
           "background_color": { "type": "string", "pattern": "^#[0-9A-Fa-f]{8}$" },
           "background_opacity": { "type": "number", "minimum": 0, "maximum": 1 },

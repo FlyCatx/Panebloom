@@ -23,14 +23,27 @@ Color SymbolColor(const Color& dot) {
 
 }  // namespace
 
-ChromeLayout LayoutChrome(float width, const Tokens& tokens) {
+bool TileBounds(RECT work,int slot,int min_w,int min_h,RECT* result) {
+  if (!result || slot<0 || slot>8) return false;
+  const LONG x=work.left+(work.right-work.left)/2;
+  const LONG y=work.top+(work.bottom-work.top)/2;
+  if (slot==0 || slot==4 || slot==6) work.right=x;
+  if (slot==1 || slot==5 || slot==7) work.left=x;
+  if (slot==2 || slot==4 || slot==5) work.bottom=y;
+  if (slot==3 || slot==6 || slot==7) work.top=y;
+  if (work.right-work.left<min_w || work.bottom-work.top<min_h) return false;
+  *result=work;
+  return true;
+}
+
+ChromeLayout LayoutChrome(float width, const Tokens& tokens, bool inset) {
   ChromeLayout layout;
   const float dot = tokens.sizes.traffic_dot;
   const float step = tokens.sizes.traffic_step;
   const float hit_width = tokens.sizes.traffic_hit_width;
   const float hit_height = tokens.sizes.traffic_hit_height;
-  const float center_y = tokens.sizes.titlebar * 0.5f;
-  const float first_center = 16.0f + dot * 0.5f;
+  const float center_y = inset ? 26.f : tokens.sizes.titlebar * 0.5f;
+  const float first_center = (inset ? 20.f : 16.f) + dot * 0.5f;
   const float centers[3] = {first_center, first_center + step, first_center + step * 2.0f};
   layout.close = RectF{centers[0] - hit_width * 0.5f, center_y - hit_height * 0.5f,
                        centers[0] + hit_width * 0.5f, center_y + hit_height * 0.5f};
@@ -40,7 +53,7 @@ ChromeLayout LayoutChrome(float width, const Tokens& tokens) {
                           centers[2] + hit_width * 0.5f, center_y + hit_height * 0.5f};
   layout.group = RectF{layout.close.left, layout.close.top, layout.maximize.right,
                        layout.maximize.bottom};
-  layout.titlebar = RectF{0.0f, 0.0f, width, tokens.sizes.titlebar};
+  layout.titlebar = RectF{0.0f, 0.0f, width, inset ? 52.f : tokens.sizes.titlebar};
   // 标题在整个窗口水平居中，同时与左侧按钮组保持避让。
   layout.title = RectF{layout.group.right + 16.0f, center_y - 12.0f,
                        width - layout.group.right - 16.0f, center_y + 12.0f};
@@ -91,6 +104,7 @@ void DrawChrome(Canvas& canvas, const Palette& palette, const Tokens& tokens,
   draw_dot(ChromeAction::kMinimize, layout.minimize, tokens.traffic.minimize, min_dot);
   draw_dot(ChromeAction::kMaximize, layout.maximize, tokens.traffic.maximize, max_dot);
 
+  if (title.empty()) return;
   TextStyle title_style = SectionStyle(canvas.tokens());
   title_style.weight = 600;
   title_style.align = TextAlign::kCenter;

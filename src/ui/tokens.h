@@ -14,8 +14,8 @@ struct TypeStyle {
 };
 
 struct Typography {
-  std::string cjk_family = "Microsoft YaHei UI";
-  std::string latin_family = "Segoe UI";
+  std::string cjk_family = "Microsoft YaHei";
+  std::string latin_family = "Microsoft YaHei";
   TypeStyle body{14.0f, 400};
   TypeStyle caption{12.0f, 400};
   TypeStyle section{16.0f, 600};
@@ -23,7 +23,7 @@ struct Typography {
 };
 
 struct Radii {
-  float window = 16.0f;
+  float window = 24.0f;
   float card = 12.0f;
   float control = 8.0f;
   float menu = 10.0f;
@@ -31,12 +31,12 @@ struct Radii {
 
 struct Sizes {
   float titlebar = 44.0f;
-  float sidebar = 200.0f;
-  float sidebar_compact = 168.0f;
+  float sidebar = 215.0f;
+  float sidebar_compact = 215.0f;
   float control = 32.0f;
   float setting_row_min = 56.0f;
-  float traffic_dot = 12.0f;
-  float traffic_step = 20.0f;
+  float traffic_dot = 14.0f;
+  float traffic_step = 23.0f;
   float traffic_hit_width = 20.0f;
   float traffic_hit_height = 24.0f;
   float margin = 24.0f;
@@ -49,18 +49,18 @@ struct Sizes {
 struct WidgetCardTokens {
   struct Foreground { Color text, secondary, accent; };
   Foreground dark, light;
-  float date_size = 84, temperature_size = 52;
+  float date_size = 72, temperature_size = 43;
   struct Surfaces {
     Color paper{255/255.f, 255/255.f, 255/255.f, 245/255.f};
-    Color charcoal{25/255.f, 25/255.f, 27/255.f, 245/255.f};
+    Color charcoal{66/255.f, 67/255.f, 67/255.f, 245/255.f};
     Color red{236/255.f, 69/255.f, 69/255.f, 255/255.f};
     Color night{19/255.f, 31/255.f, 66/255.f, 242/255.f};
     Color blue{41/255.f, 124/255.f, 194/255.f, 242/255.f};
     Color sky{98/255.f, 166/255.f, 218/255.f, 242/255.f};
-    Color rain{103/255.f, 117/255.f, 138/255.f, 242/255.f};
-    Color storm{53/255.f, 66/255.f, 88/255.f, 245/255.f};
+    Color rain{40/255.f, 40/255.f, 51/255.f, 248/255.f};
+    Color storm{57/255.f, 57/255.f, 68/255.f, 248/255.f};
     Color orange{1.f, 152/255.f, 45/255.f, 1.f};
-    Color sun{255/255.f, 214/255.f, 91/255.f, 255/255.f};
+    Color sun{254/255.f, 208/255.f, 0, 1};
     Color ice{113/255.f, 218/255.f, 255/255.f, 255/255.f};
     Color mint{129/255.f, 218/255.f, 209/255.f, 255/255.f};
     Color up{250/255.f, 96/255.f, 83/255.f, 255/255.f};
@@ -79,7 +79,7 @@ struct WidgetCardTokens {
   float glass_plain = 0.6f;
   float phase_tint = 0.22f;
   float radius = 26;
-  float inset = 12;
+  float inset = 16;
   float compact_inset = 6;
   float gap = 6;
   float primary_text = 44;
@@ -136,6 +136,10 @@ struct Tokens {
   Sizes sizes;
   Typography typography;
   WidgetCardTokens widget_card;
+  struct WeatherStyle {
+    float city=24, temperature=56, extremes=34, radius=16;
+    Color panel{.14f,.16f,.18f,.62f}, accent{.38f,.84f,.90f,1};
+  } weather;
   Palette dark;
   Palette light;
   TrafficColors traffic;

@@ -554,6 +554,41 @@ BuildResult BuildMedia(const UiContext& context) {
                 width >= 150 && height >= 95 ? (width * .58 - 3 * style.gap) / 3 : 30.0});
   const double gap = style.gap;
   const bool vinyl = context.widget->alternate_style;
+  // 有效横版封面使用等比裁切，播放和切歌按钮保持独立命中。
+  if (!vinyl && context.width>=260 && context.height>=120 && context.rows==2 &&
+      context.image_cache && !media->cover_path.empty()) {
+    const auto* cache=static_cast<const gfx::HostImageCache*>(context.image_cache);
+    if (const auto image=cache->Get(media->cover_path)) {
+      scene::Command cover;
+      cover.op=scene::Op::kImage;
+      cover.width=context.width;
+      cover.height=context.height;
+      cover.image_data=image;
+      cover.fit="cover";
+      cover.radius=style.radius;
+      result.scene.commands.push_back(std::move(cover));
+      AddRoundRect(&result.scene,0,context.height*.28,context.width,context.height*.72,
+                   .1,RGBA(0x00000000));
+      result.scene.commands.back().gradient=true;
+      result.scene.commands.back().gradient_end=RGBA(0x000000DB);
+      const double bottom=context.height-inset;
+      double end=context.width-inset;
+      auto control=[&](bool enabled,const char* icon,S label,const char* action,double d) {
+        if (!enabled) return;
+        end-=d;
+        AddCircle(&result.scene,end+d/2,bottom-20,d/2,RGBA(0xFFFFFF55));
+        AddSvgIcon(&result.scene,end+d*.25,bottom-20-d*.25,d*.5,d*.5,icon,RGBA(0xFFFFFFFF));
+        AddHit(&result,end,bottom-20-d/2,d,d,action,i18n::T(label));
+        end-=6;
+      };
+      control(media->can_play_pause,playback_icon,playback_label,"media.playpause",40);
+      control(media->can_next,"next",S::kMediaNext,"media.next",28);
+      control(media->can_previous,"previous",S::kMediaPrevious,"media.previous",28);
+      AddCardText(&result,context,inset,bottom-43,end-inset,24,title,18,650,RGBA(0xFFFFFFFF));
+      AddCardText(&result,context,inset,bottom-19,end-inset,19,media->artist,12,500,RGBA(0xFFFFFFDC));
+      return result;
+    }
+  }
   const auto artwork = [&](double left, double top, double side) {
     if (vinyl) {
       AddCircle(&result.scene, left + side / 2, top + side / 2, side / 2, RGBA(0x101013FF));

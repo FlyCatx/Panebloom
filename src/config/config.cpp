@@ -145,6 +145,7 @@ bool ParseWidgetType(const std::string& name, WidgetType* type) {
       {"game-2048", WidgetType::kGame2048},
       {"minesweeper", WidgetType::kMinesweeper},
       {"tic-tac-toe", WidgetType::kTicTacToe},
+      {"smart-stack", WidgetType::kSmartStack},
       {"stack", WidgetType::kStack},
       {"group", WidgetType::kGroup},
       {"glass", WidgetType::kGlass},
@@ -201,6 +202,7 @@ const char* WidgetTypeName(WidgetType type) {
     case WidgetType::kGame2048: return "game-2048";
     case WidgetType::kMinesweeper: return "minesweeper";
     case WidgetType::kTicTacToe: return "tic-tac-toe";
+    case WidgetType::kSmartStack: return "smart-stack";
     case WidgetType::kStack: return "stack";
     case WidgetType::kGroup: return "group";
     case WidgetType::kGlass: return "glass";
@@ -667,9 +669,14 @@ bool ReadSettings(const cJSON* widget, const cJSON* settings, Widget* out,
     double radius = out->panel_radius;
     if (get_number("radius", &radius) && radius >= 0 && radius <= 128) out->panel_radius = radius;
   } else if (out->type == WidgetType::kWeather) {
-    reject_unknown({"location", "latitude", "longitude", "unit", "refresh_minutes",
+    reject_unknown({"view", "location", "latitude", "longitude", "unit", "refresh_minutes",
                     "font_family", "font_size", "font_weight", "align", "color",
                     "opacity", "radius", "panel", "padding"});
+    if (get_string("view", &out->weather_view) && out->weather_view != "auto" &&
+        out->weather_view != "current" && out->weather_view != "hourly" &&
+        out->weather_view != "daily" && out->weather_view != "rain")
+      errors->push_back(MakeError("widget.json", settings_path + ".view", "weather view",
+                                  out->weather_view, "invalid weather view"));
     std::string location;
     if (get_string("location", &location)) {
       if (location.empty() || location.size() > 96) {
@@ -1230,6 +1237,10 @@ bool ReadWidget(const cJSON* root, const std::string& path, const std::string& f
   }
   if (!ReadOptionalBool(root, "alternate_style", path, &out->alternate_style, &error)) {
     errors->push_back(MakeError(file, path + ".alternate_style", "boolean", "", error));
+  }
+  if (!ReadOptionalBool(root, "focus_glass", path, &out->focus_glass, &error)) {
+    errors->push_back(MakeError(file, path + ".focus_glass", "boolean", "", error));
+    return false;
   }
   if (!ReadOptionalBool(root, "recent_notes", path, &out->recent_notes, &error)) {
     errors->push_back(MakeError(file, path + ".recent_notes", "boolean", "", error));
@@ -1883,6 +1894,10 @@ std::string SerializeWidget(const Widget& widget, std::string* error) {
     AppendKey(&out, "alternate_style");
     out += "true,\n      ";
   }
+  if (!widget.focus_glass) {
+    AppendKey(&out, "focus_glass");
+    out += "false,\n      ";
+  }
   if (widget.recent_notes) {
     AppendKey(&out, "recent_notes");
     out += "true,\n      ";
@@ -2018,6 +2033,7 @@ std::string SerializeWidget(const Widget& widget, std::string* error) {
       add_color();
       break;
     case WidgetType::kWeather:
+      AppendStringSetting(&out, "view", widget.weather_view, &first);
       AppendStringSetting(&out, "location", widget.weather_location, &first);
       AppendNumberSetting(&out, "latitude", widget.weather_latitude, &first);
       AppendNumberSetting(&out, "longitude", widget.weather_longitude, &first);

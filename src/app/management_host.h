@@ -70,9 +70,9 @@ class ManagementHost {
   virtual void UpdateWidgetPreviewSize(config::Widget* draft) const = 0;
   virtual bool AddWidget(config::WidgetType type, std::string* error) = 0;
   virtual bool AddWidgetOnScreen(config::WidgetType type, const std::string& screen_id,
-                         const layout::Span& span, std::string* error) = 0;
+                         const layout::Span& span, std::string* error, const std::string& style = {}) = 0;
   virtual LibraryPreview BuildLibraryPreview(config::WidgetType type, const std::string& screen_id,
-                                     const layout::Span& span) const = 0;
+                                     const layout::Span& span, const std::string& style = {}) const = 0;
   virtual bool SetWidgetPlacement(const std::string& id, const std::string& screen_id,
                                   const std::string& region_id,
                                   const layout::Placement& placement,

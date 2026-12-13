@@ -35,6 +35,8 @@ struct UiContext {
   const data::Snapshot* data = nullptr;
   const data::WeatherSnapshot* weather = nullptr;
   const content::Store* content = nullptr;
+  int64_t stopwatch_elapsed = -1;
+  bool stopwatch_running = false;
   const config::UserSettings* settings = nullptr;
   int64_t now_ms = 0;
   double width = 0.0;

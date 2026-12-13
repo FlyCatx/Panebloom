@@ -1,5 +1,5 @@
 /*
- * 功能：GlassClone 液态玻璃材质的 CPU 裁块、D2D 效果链与输出缓存。
+ * 功能：GlassClone 液态玻璃材质的 动态纹理裁块与静态像素采样、D2D 效果链与输出缓存。
  * 结构：Render 计算卡片裁块与缓存键 → 未命中时按壁纸显示方式做双线性采样 →
  * GaussianBlur（预置叠加）→ GlassClone 自定义效果 → 烘焙成 PREMULTIPLIED 位图。
  * 参数：长度类预设以 DIP 传入，内部乘设备像素比，并按卡片短边相对克隆工程
@@ -191,7 +191,7 @@ bool LiquidGlassMaterial::BuildCrop(const LiquidGlassSource& source, int card_x,
   return true;
 }
 
-bool LiquidGlassMaterial::Bake(const LiquidGlassPreset& preset, float scale, int width_px,
+bool LiquidGlassMaterial::Bake(ID2D1Bitmap1* gpu_crop, const LiquidGlassPreset& preset, float scale, int width_px,
                                int height_px, float radius_dip,
                                Microsoft::WRL::ComPtr<ID2D1Bitmap1>* baked,
                                std::string* error) {
@@ -204,8 +204,9 @@ bool LiquidGlassMaterial::Bake(const LiquidGlassPreset& preset, float scale, int
       D2D1_BITMAP_OPTIONS_NONE,
       D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
       kDefaultDpi, kDefaultDpi);
-  Microsoft::WRL::ComPtr<ID2D1Bitmap1> crop;
-  HRESULT hr = context_->CreateBitmap(
+  Microsoft::WRL::ComPtr<ID2D1Bitmap1> crop = gpu_crop;
+  HRESULT hr = S_OK;
+  if (!crop) hr = context_->CreateBitmap(
       D2D1::SizeU(static_cast<UINT32>(crop_width), static_cast<UINT32>(crop_height)),
       crop_.data(), static_cast<UINT32>(crop_width * 4), input_properties, &crop);
   if (FAILED(hr) || !crop) {
@@ -383,6 +384,55 @@ void LiquidGlassMaterial::DrawCached(ID2D1RenderTarget* target, ID2D1Bitmap1* bi
   target->DrawBitmap(bitmap, destination, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
 }
 
+// UI 线程从本设备抓帧纹理裁出可见交集。跨屏边缘用钳位画刷延展，避免越界复制。
+// 失败时不发布位图，交由宿主回退普通模糊。
+static bool CopyLiveCrop(RenderDevice* device, ID2D1DeviceContext* dc,
+                         const LiquidGlassSource& source, int x, int y, int w, int h,
+                         Microsoft::WRL::ComPtr<ID2D1Bitmap1>* result) {
+  using Microsoft::WRL::ComPtr;
+  D3D11_TEXTURE2D_DESC desc{};
+  source.texture->GetDesc(&desc);
+  if (!desc.Width || !desc.Height || desc.Format!=DXGI_FORMAT_B8G8R8A8_UNORM ||
+      desc.SampleDesc.Count!=1 || source.draw_width<=0 || source.draw_height<=0) return false;
+  const float sx=desc.Width/source.draw_width, sy=desc.Height/source.draw_height;
+  D3D11_BOX box{};
+  box.left=static_cast<UINT>(std::clamp(std::floor(x*sx),0.f,float(desc.Width)));
+  box.top=static_cast<UINT>(std::clamp(std::floor(y*sy),0.f,float(desc.Height)));
+  box.right=static_cast<UINT>(std::clamp(std::ceil((x+w)*sx),0.f,float(desc.Width)));
+  box.bottom=static_cast<UINT>(std::clamp(std::ceil((y+h)*sy),0.f,float(desc.Height)));
+  box.back=1;
+  if (box.left>=box.right || box.top>=box.bottom) return false;
+  desc.Width=box.right-box.left;
+  desc.Height=box.bottom-box.top;
+  desc.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+  ComPtr<ID3D11Texture2D> crop;
+  if (FAILED(device->d3d_device()->CreateTexture2D(&desc,nullptr,&crop))) return false;
+  device->immediate_context()->CopySubresourceRegion(crop.Get(),0,0,0,0,source.texture,0,&box);
+  ComPtr<IDXGISurface> surface;
+  ComPtr<ID2D1Bitmap1> sample;
+  auto props=D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE,
+      D2D1::PixelFormat(desc.Format,D2D1_ALPHA_MODE_PREMULTIPLIED),96,96);
+  if (FAILED(crop.As(&surface)) ||
+      FAILED(dc->CreateBitmapFromDxgiSurface(surface.Get(),&props,&sample))) return false;
+  if (sx==1 && sy==1 && desc.Width==UINT(w) && desc.Height==UINT(h)) {
+    *result=sample;
+    return true;
+  }
+  props.bitmapOptions=D2D1_BITMAP_OPTIONS_TARGET;
+  ComPtr<ID2D1BitmapBrush> brush;
+  if (FAILED(dc->CreateBitmap(D2D1::SizeU(w,h),nullptr,0,props,result->GetAddressOf())) ||
+      FAILED(dc->CreateBitmapBrush(sample.Get(),&brush))) return false;
+  brush->SetTransform(D2D1::Matrix3x2F::Scale(1/sx,1/sy) *
+                      D2D1::Matrix3x2F::Translation(box.left/sx-x,box.top/sy-y));
+  dc->SetTarget(result->Get());
+  dc->BeginDraw();
+  dc->Clear(D2D1::ColorF(0,0.f));
+  dc->FillRectangle(D2D1::RectF(0,0,float(w),float(h)),brush.Get());
+  const HRESULT hr=dc->EndDraw();
+  dc->SetTarget(nullptr);
+  return SUCCEEDED(hr);
+}
+
 bool LiquidGlassMaterial::BakeToBitmap(const RECT& monitor_rect, const RECT& window_px,
                                        float dpi, float width_dip, float height_dip,
                                        float radius_dip, const LiquidGlassSource& source,
@@ -419,12 +469,18 @@ bool LiquidGlassMaterial::BakeToBitmap(const RECT& monitor_rect, const RECT& win
       CacheKey(source, preset, scale, width_px, height_px, radius_dip, card_x, card_y);
   auto found = cache_.find(key);
   if (found == cache_.end()) {
-    if (!BuildCrop(source, card_x, card_y, width_px, height_px, error)) {
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1> gpu_crop;
+    if (source.texture) {
+      if (!CopyLiveCrop(device_,context_.Get(),source,card_x,card_y,width_px,height_px,&gpu_crop)) {
+        if (error) *error="动态壁纸纹理裁切失败";
+        return false;
+      }
+    } else if (!BuildCrop(source, card_x, card_y, width_px, height_px, error)) {
       last_error_ = error ? *error : std::string("液态玻璃裁块失败");
       return false;
     }
     Microsoft::WRL::ComPtr<ID2D1Bitmap1> baked;
-    if (!Bake(preset, scale, width_px, height_px, radius_dip, &baked, error)) {
+    if (!Bake(gpu_crop.Get(), preset, scale, width_px, height_px, radius_dip, &baked, error)) {
       last_error_ = error ? *error : std::string("液态玻璃合成失败");
       return false;
     }

@@ -35,6 +35,40 @@ bool WaitFor(const std::function<bool()>& condition, int timeout_ms) {
 
 }  // namespace
 
+TEST_CASE(WeatherExtendedDataAndCityLookup) {
+  data::WeatherProvider provider;
+  std::string error;
+  provider.SetTransportForTesting([](const std::string& url, std::string* body, std::string*) {
+    if (url.find("geocoding-api") != std::string::npos) {
+      if (url.find("%E5%8C%97%E4%BA%AC") == std::string::npos) return false;
+      *body = R"({"results":[{"name":"bad","latitude":190,"longitude":1},{"name":"北京","latitude":39.9,"longitude":116.4,"country":"中国"}]})";
+      return true;
+    }
+    *body = R"({"utc_offset_seconds":28800,
+      "current":{"temperature_2m":10,"weather_code":2,"relative_humidity_2m":71,"apparent_temperature":8,"uv_index":null,"precipitation":0},
+      "hourly":{"time":["2026-12-13T12:00"],"temperature_2m":[13],"weather_code":[3],"precipitation_probability":[65]},
+      "daily":{"time":["2026-12-13"],"temperature_2m_min":[4],"temperature_2m_max":[15],"weather_code":[3],
+               "sunrise":["2026-12-13T07:16"],"sunset":["2026-12-13T17:15"],"precipitation_probability_max":[102]}})";
+    return true;
+  });
+  CHECK(provider.Start([](auto){}, &error));
+  auto id = provider.SearchCities("北京", true);
+  CHECK(WaitFor([&]{ return provider.SearchState().done; }, 2000));
+  const auto cities = provider.SearchState();
+  CHECK(cities.id == id && !cities.failed && cities.results.size() == 1);
+  const auto city = cities.results.front().city;
+  CHECK(city.location == "北京");
+  provider.Request(city);
+  const auto key = data::WeatherProvider::MakeKey(city.latitude,city.longitude,city.unit);
+  CHECK(WaitFor([&]{ return provider.Get(key) != nullptr; }, 2000));
+  const auto s = provider.Get(key);
+  CHECK(s->local_time_known && s->utc_offset == 28800 && s->humidity == 71 && !s->uv);
+  CHECK(s->apparent == 8 && s->rainfall == 0 && s->wind_speed < 0);
+  CHECK(s->daily.size() == 1 && s->daily[0].sunrise == "07:16" && s->daily[0].sunset == "17:15");
+  CHECK(s->daily[0].rain_chance < 0 && s->hourly.size() == 1 && s->hourly[0].rain_chance == 65);
+  provider.Stop();
+}
+
 TEST_CASE(WeatherProviderSharesRequestsAndParsesRealShape) {
   data::WeatherProvider provider;
   std::atomic<int> transport_calls{0};
@@ -167,5 +201,28 @@ TEST_CASE(WeatherProviderReportsParseFailureWithoutFakeValues) {
   provider.Request(request);
   CHECK(WaitFor([&] { return delivered.load() == 2; }, 2000));
   CHECK(provider.Get(key)->status == data::WeatherStatus::kError);
+  provider.Stop();
+}
+
+// 缺测日保留空位，第十一天不补进来。
+TEST_CASE(WeatherTenDayWindow) {
+  data::WeatherProvider provider;
+  std::string error;
+  provider.SetTransportForTesting([](const std::string& url,std::string* body,std::string*) {
+    if (url.find("forecast_days=10")==std::string::npos) return false;
+    *body=R"({"current":{"temperature_2m":4,"weather_code":1,"wind_direction_10m":270},
+      "daily":{"time":["01","02","03","04","05","06","07","08","09","10","11"],
+      "weather_code":[1,1,1,1,1,1,1,1,1,1,1],"temperature_2m_min":[1,null,1,1,1,1,1,1,1,1,1],
+      "temperature_2m_max":[5,5,5,5,5,5,5,5,5,5,5],"precipitation_sum":[0]}})";
+    return true;
+  });
+  CHECK(provider.Start([](auto){},&error));
+  data::WeatherRequest city;
+  provider.Request(city);
+  auto key=data::WeatherProvider::MakeKey(city.latitude,city.longitude,city.unit);
+  CHECK(WaitFor([&]{return provider.Get(key)!=nullptr;},2000));
+  auto s=provider.Get(key);
+  CHECK(s->daily.size()==9 && s->daily.back().slot==9 && s->daily[1].slot==2);
+  CHECK(s->direction==270 && s->daily.front().precipitation==0 && !s->daily.back().precipitation);
   provider.Stop();
 }

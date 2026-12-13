@@ -6,6 +6,8 @@
 #include "gfx/scene_painter.h"
 
 #include <d2d1helper.h>
+#include <d2d1_1.h>
+#include <d2d1effects.h>
 
 #include <algorithm>
 #include <cmath>
@@ -40,7 +42,7 @@ uint32_t ColorKey(const scene::Color& color) {
 
 std::wstring FamilyWide(const std::string& family) {
   std::wstring wide = Utf8ToUtf16(family);
-  if (wide.empty()) wide = L"Segoe UI";
+  if (wide.empty()) wide = L"Microsoft YaHei";
   return wide;
 }
 
@@ -82,7 +84,7 @@ Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> ScenePainter::Brush(const scene::Co
 
 Microsoft::WRL::ComPtr<IDWriteTextFormat> ScenePainter::Format(const std::string& family,
                                                               float size, int weight) {
-  const std::string key = (family.empty() ? std::string("Segoe UI") : family) + "|" +
+  const std::string key = (family.empty() ? std::string("Microsoft YaHei") : family) + "|" +
                           FormatDouble(size, 3) + "|" + std::to_string(weight);
   auto it = formats_.find(key);
   if (it != formats_.end()) return it->second;
@@ -99,7 +101,7 @@ Microsoft::WRL::ComPtr<IDWriteTextFormat> ScenePainter::Format(const std::string
 
 Microsoft::WRL::ComPtr<IDWriteTextLayout> ScenePainter::Layout(const scene::Command& command) {
   const std::string format_key =
-      (command.font_family.empty() ? std::string("Segoe UI") : command.font_family) + "|" +
+      (command.font_family.empty() ? std::string("Microsoft YaHei") : command.font_family) + "|" +
       FormatDouble(command.font_size, 3) + "|" + std::to_string(command.font_weight);
   const std::string key = format_key + "|" + FormatDouble(command.width, 2) + "x" +
                           FormatDouble(command.height, 2) + "|" + command.align + "|" +
@@ -127,8 +129,34 @@ Microsoft::WRL::ComPtr<IDWriteTextLayout> ScenePainter::Layout(const scene::Comm
                                                     DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
   if (command.wrap) {
     layout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+    if (command.top_aligned) {
+      // 只在创建缓存布局时测量完整行，避免便签底边露出半行。
+      UINT32 count = 0;
+      layout->GetLineMetrics(nullptr,0,&count);
+      if (count && count<=4096) {
+        std::vector<DWRITE_LINE_METRICS> lines(count);
+        if (SUCCEEDED(layout->GetLineMetrics(lines.data(),count,&count))) {
+          float height=0;
+          for (const auto& line:lines) {
+            if (height+line.height>command.height+.01) break;
+            height+=line.height;
+          }
+          if (height>0) layout->SetMaxHeight(height);
+        }
+      }
+    }
   } else {
     layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    // 时间不能截断。按实际字体的 DirectWrite 度量保留所有数字。
+    if ((wide.size() == 5 || wide.size() == 8) && wide[2] == L':' &&
+        wide.find_first_not_of(L"0123456789:") == std::wstring::npos) {
+      DWRITE_TEXT_METRICS metrics{};
+      if (SUCCEEDED(layout->GetMetrics(&metrics)) && metrics.width > command.width &&
+          command.width > 0) {
+        const float fit = static_cast<float>(command.font_size * command.width * .98 / metrics.width);
+        layout->SetFontSize(fit, DWRITE_TEXT_RANGE{0, static_cast<UINT32>(wide.size())});
+      }
+    }
     DWRITE_TRIMMING trimming{};
     trimming.granularity = DWRITE_TRIMMING_GRANULARITY_CHARACTER;
     Microsoft::WRL::ComPtr<IDWriteInlineObject> ellipsis;
@@ -362,9 +390,16 @@ bool ScenePainter::DrawCommands(const scene::Scene& scene_value, std::string* er
           if (error) *error = "cannot create text layout or brush";
           return false;
         }
+        D2D1::Matrix3x2F original;
+        if (command.numeral_scale_y!=1) {
+          target_->GetTransform(&original);
+          const auto center=D2D1::Point2F(0,static_cast<float>(command.y+command.height*.5));
+          target_->SetTransform(D2D1::Matrix3x2F::Scale(1,command.numeral_scale_y,center)*original);
+        }
         target_->DrawTextLayout(D2D1::Point2F(static_cast<float>(command.x),
                                              static_cast<float>(command.y)),
                                 layout.Get(), brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        if (command.numeral_scale_y!=1) target_->SetTransform(original);
         break;
       }
       case scene::Op::kImage: {
@@ -404,7 +439,36 @@ bool ScenePainter::DrawCommands(const scene::Scene& scene_value, std::string* er
                                                                   static_cast<float>(command.y))),
               nullptr);
         }
-        target_->DrawBitmap(bitmap.Get(), box,
+        if (command.monochrome) {
+          Microsoft::WRL::ComPtr<ID2D1DeviceContext> dc;
+          Microsoft::WRL::ComPtr<ID2D1Effect> fx;
+          if (SUCCEEDED(target_->QueryInterface(IID_PPV_ARGS(&dc))) &&
+              SUCCEEDED(dc->CreateEffect(CLSID_D2D1ColorMatrix, &fx))) {
+            fx->SetInput(0, bitmap.Get());
+            const float tone = command.color.r;
+            const float weight = static_cast<float>(command.opacity) * (tone > .5f ? 1.f : -1.f);
+            D2D1_MATRIX_5X4_F m{};
+            m._11 = m._12 = m._13 = .2126f * weight * tone;
+            m._21 = m._22 = m._23 = .7152f * weight * tone;
+            m._31 = m._32 = m._33 = .0722f * weight * tone;
+            m._14 = .2126f * weight;
+            m._24 = .7152f * weight;
+            m._34 = .0722f * weight;
+            if (weight < 0) {
+              m._41 = m._42 = m._43 = -weight * tone;
+              m._44 = -weight;
+            }
+            fx->SetValue(D2D1_COLORMATRIX_PROP_ALPHA_MODE, D2D1_COLORMATRIX_ALPHA_MODE_STRAIGHT);
+            fx->SetValue(D2D1_COLORMATRIX_PROP_COLOR_MATRIX, m);
+            D2D1_MATRIX_3X2_F old{};
+            dc->GetTransform(&old);
+            dc->SetTransform(D2D1::Matrix3x2F::Scale((box.right-box.left)/(source.right-source.left),
+                (box.bottom-box.top)/(source.bottom-source.top)) *
+                D2D1::Matrix3x2F::Translation(box.left,box.top) * old);
+            dc->DrawImage(fx.Get(), D2D1::Point2F(), source);
+            dc->SetTransform(old);
+          }
+        } else target_->DrawBitmap(bitmap.Get(), box,
                             static_cast<float>(std::clamp(command.opacity, 0.0, 1.0)),
                             D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, source);
         if (mask) target_->PopLayer();

@@ -28,8 +28,10 @@ struct ChromeLayout {
   RectF title;
 };
 
-// 功能：按 44 DIP 标题栏、20×24 命中区和 20 DIP 中心距计算布局。
-ChromeLayout LayoutChrome(float width, const Tokens& tokens);
+// 功能：按 44 DIP 标题栏、20×24 命中区和 23 DIP 中心距计算布局。
+ChromeLayout LayoutChrome(float width, const Tokens& tokens, bool inset = false);
+// 按目标显示器工作区计算分屏矩形，拒绝无法容纳最小尺寸的槽位。
+bool TileBounds(RECT work,int slot,int min_w,int min_h,RECT* result);
 
 // 功能：返回鼠标位置对应的窗口按钮；标题栏空白返回 kNone。
 ChromeAction HitTestChrome(const ChromeLayout& layout, float x, float y);

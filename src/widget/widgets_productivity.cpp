@@ -102,6 +102,37 @@ BuildResult BuildHabit(const UiContext& context) {
   const char* name = "习惯";
   cJSON* item = nullptr;
   const cJSON* items = cJSON_GetObjectItemCaseSensitive(document.root(), "items");
+  // 每个环只对应真实习惯，空位不生成虚构的打卡记录。
+  if (cJSON_IsArray(items) && cJSON_GetArraySize(items) >= 2 &&
+      context.width >= 112 && context.height >= 100) {
+    const int n = std::min(4, cJSON_GetArraySize(items));
+    const int cols = context.width >= context.height * 1.6 ? n : 2;
+    const double cw = (context.width - 12) / cols;
+    const double ch = (context.height - 12) / ((n+cols-1)/cols);
+    const double r = std::min(cw,ch)*.39;
+    for (int i=0; i<n; ++i) {
+      const auto* entry = cJSON_GetArrayItem(items,i);
+      const char* title = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(entry,"name"));
+      const auto* log = cJSON_GetObjectItemCaseSensitive(entry,"dates");
+      bool done = false;
+      const cJSON* value = nullptr;
+      cJSON_ArrayForEach(value,log) {
+        if (cJSON_IsString(value) && value->valuestring && today == value->valuestring) {
+          done = true;
+          break;
+        }
+      }
+      const double x = 6+(i%cols+.5)*cw, y = 6+(i/cols+.5)*ch;
+      auto track = ThemeText(context);
+      track.a *= .16f;
+      AddProgressRing(&result.scene,x,y,r,r*.19,done ? 1 : 0,track,ThemeAccent(context));
+      AddCardText(&result,context,x-r*.8,y-r*.42,r*1.6,r*.84,title ? title : name,
+                  std::min(12.,r*.48),600,ThemeText(context),"center");
+      AddHit(&result,x-r*1.1,y-r*1.1,r*2.2,r*2.2,"habit.toggle:"+std::to_string(i),title ? title : name);
+    }
+    result.next_update_ms = 60000;
+    return result;
+  }
   if (items && cJSON_IsArray(items) && cJSON_GetArraySize(items) > 0) {
     item = cJSON_GetArrayItem(items, 0);
     const cJSON* title = item ? cJSON_GetObjectItemCaseSensitive(item, "name") : nullptr;
@@ -145,6 +176,7 @@ BuildResult BuildHabit(const UiContext& context) {
   const auto label = checked ? (en ? "Done today" : "今日已完成") : (en ? "Check in" : "立即打卡");
   AddCardText(&result, context, padding, bottom, w, button, label, 13, 600, ThemeAccent(context),
               "center");
+  AddHit(&result, padding, padding, icon, icon, "habit.toggle:0", name);
   AddHit(&result, padding, bottom, w, button, "habit.toggle:0", label);
   return result;
 }
@@ -363,8 +395,11 @@ bool ApplyProductivityAction(config::Widget* widget, const std::string& action,
   if (widget->type == config::WidgetType::kHabit && action.rfind("habit.toggle:", 0) == 0) {
     const int index = std::atoi(action.c_str() + 13);
     cJSON* items = cJSON_GetObjectItemCaseSensitive(root, "items");
-    if (!items || !cJSON_IsArray(items)) {
+    if (!cJSON_IsArray(items)) {
+      cJSON_DeleteItemFromObjectCaseSensitive(root, "items");
       items = cJSON_AddArrayToObject(root, "items");
+    }
+    if (cJSON_GetArraySize(items) == 0 && index == 0) {
       cJSON* item = cJSON_CreateObject();
       cJSON_AddStringToObject(item, "name", "习惯");
       cJSON* dates = cJSON_CreateArray();
