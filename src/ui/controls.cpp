@@ -20,6 +20,7 @@ Color ButtonFill(const Palette& palette, ButtonKind kind, const ControlState& st
   }
   if (kind == ButtonKind::kDanger) {
     if (state.pressed) return Mix(palette.error, Color{0.0f, 0.0f, 0.0f, 1.0f}, 0.18f);
+    if (state.selected) return palette.error;
     if (state.hover) return Mix(palette.error, Color{1.0f, 1.0f, 1.0f, 1.0f}, 0.08f);
     return WithAlpha(palette.error, 0.14f);
   }
@@ -37,7 +38,8 @@ Color ButtonFill(const Palette& palette, ButtonKind kind, const ControlState& st
 Color ButtonText(const Palette& palette, ButtonKind kind, const ControlState& state) {
   if (state.disabled) return palette.disabled;
   if (kind == ButtonKind::kPrimary) return palette.white;
-  if (kind == ButtonKind::kDanger) return palette.error;
+  if (kind == ButtonKind::kDanger)
+    return state.hover || state.pressed || state.selected ? palette.white : palette.error;
   return palette.text;
 }
 
@@ -46,11 +48,8 @@ Color ButtonText(const Palette& palette, ButtonKind kind, const ControlState& st
 void DrawButton(Canvas& canvas, const Palette& palette, const RectF& rect,
                 const std::wstring& label, const ControlState& state, ButtonKind kind,
                 float radius) {
-  if (state.pressed && state.hover) {
-    canvas.FillRoundRect(rect.Offset(0.0f, 1.0f), radius, ButtonFill(palette, kind, state));
-  } else {
-    canvas.FillRoundRect(rect, radius, ButtonFill(palette, kind, state));
-  }
+  // 按下时填充和边框共用轮廓，避免相差一个 DIP 的两条边。
+  canvas.FillRoundRect(rect, radius, ButtonFill(palette, kind, state));
   if (kind == ButtonKind::kSecondary || kind == ButtonKind::kQuiet ||
       kind == ButtonKind::kDanger) {
     Color border = state.disabled ? WithAlpha(palette.border, 0.4f) : palette.border;

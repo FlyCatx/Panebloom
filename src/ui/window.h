@@ -21,6 +21,9 @@
 
 namespace dw::ui {
 
+// 让原生控件保留独立的 GDI 位图，供分层表单和合成工作区使用。
+bool RedirectNativeChild(HWND child);
+
 // 功能：同一 UI 线程的窗口移动只保留一笔待绘请求。坐标由绘制时的 HWND 提供。
 // 由窗口拥有，失效、退出移动和销毁时撤销一次性补帧，避免最后一次移动丢失。
 class MoveFrames {
@@ -73,7 +76,7 @@ class Window : public AccessibleHost {
     bool tiling = true;
     gfx::RenderDevice* render_device = nullptr;
     std::filesystem::path tokens_path;
-    // 原生子控件需要 GDI 重定向位图，独立的所有者弹窗无需开启。
+    // 含原生子控件时仅重定向控件本身，保持父窗口像素透明度。
     bool native_children = false;
   };
 

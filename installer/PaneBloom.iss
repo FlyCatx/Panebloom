@@ -3,7 +3,7 @@
 AppId={code:SetupId}
 AppName=PaneBloom
 AppVersion={#Version}
-DefaultDirName={localappdata}\Programs\PaneBloom
+DefaultDirName={code:InstallDir}
 UsePreviousAppDir=no
 UsePreviousLanguage=no
 UsePreviousTasks=no
@@ -27,6 +27,8 @@ SolidCompression=yes
 Name: "zh"; MessagesFile: "{#Chinese}"
 Name: "en"; MessagesFile: "compiler:Default.isl"
 [CustomMessages]
+zh.PickDir=选择 PaneBloom 安装位置
+en.PickDir=Choose the PaneBloom installation folder
 zh.StartMenu=创建开始菜单快捷方式
 en.StartMenu=Create a Start menu shortcut
 zh.Busy=请正常退出此目录中的 PaneBloom，再重试。无法移除启动项时，请先在应用中关闭自启动。
@@ -49,9 +51,69 @@ Name: "{userprograms}\PaneBloom"; Filename: "{app}\panebloom.exe"; WorkingDir: "
 [Run]
 Filename: "{app}\panebloom.exe"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,PaneBloom}"; Flags: postinstall nowait skipifsilent
 [Code]
+function DirectoryId(Dir: String): String;
+begin
+  Result := 'PaneBloom-' + GetSHA256OfString(Lowercase(RemoveBackslashUnlessRoot(Dir)));
+end;
+
+// /DIR 由安装引擎优先处理。手动重装时只识别当前用户注册且仍在的实例。
+// 存在多个实例时选最近写入安装标记的目录，向导仍允许改选。
+function InstallDir(Param: String): String;
+var
+  Base, Dir, Marker, Id: String;
+  Info: TFindRec;
+  Latest: TFileTime;
+  Names: TArrayOfString;
+  I: Integer;
+begin
+  Result := ExpandConstant('{localappdata}\Programs\PaneBloom');
+  Latest.dwHighDateTime := 0;
+  Latest.dwLowDateTime := 0;
+  Base := 'Software\Microsoft\Windows\CurrentVersion\Uninstall';
+  if not RegGetSubkeyNames(HKCU, Base, Names) then Exit;
+  for I := 0 to GetArrayLength(Names)-1 do begin
+    if Pos('PaneBloom-', Names[I]) <> 1 then Continue;
+    if not RegQueryStringValue(HKCU, Base + '\' + Names[I], 'InstallLocation', Dir) then Continue;
+    Dir := RemoveBackslashUnlessRoot(Dir);
+    if (Length(Dir) < 4) or (Copy(Dir, 2, 2) <> ':\') then Continue;
+    Id := DirectoryId(Dir);
+    if CompareText(Copy(Id, 1, 32), Copy(Names[I], 1, 32)) <> 0 then Continue;
+    Marker := AddBackslash(Dir) + 'installed.ini';
+    if (GetIniString('Install', 'Instance', '', Marker) <> Id) or
+       not (FileExists(AddBackslash(Dir) + 'panebloom.exe') or
+            FileExists(AddBackslash(Dir) + 'desktop_widget.exe')) then Continue;
+    if not FindFirst(Marker, Info) then Continue;
+    if (Info.LastWriteTime.dwHighDateTime > Latest.dwHighDateTime) or
+       ((Info.LastWriteTime.dwHighDateTime = Latest.dwHighDateTime) and
+        (Info.LastWriteTime.dwLowDateTime > Latest.dwLowDateTime)) then begin
+      Result := Dir;
+      Latest := Info.LastWriteTime;
+    end;
+    FindClose(Info);
+  end;
+end;
+
+// 使用系统文件夹选择器。选择已有安装目录时不再追加第二层 PaneBloom。
+procedure BrowseInstallDir(Sender: TObject);
+var Dir: String;
+begin
+  Dir := RemoveBackslashUnlessRoot(WizardDirValue);
+  if not DirExists(Dir) then Dir := ExtractFileDir(Dir);
+  if not BrowseForFolder(CustomMessage('PickDir'), Dir, True) then Exit;
+  if (CompareText(ExtractFileName(Dir), 'PaneBloom') <> 0) and
+     not FileExists(AddBackslash(Dir) + 'installed.ini') then
+    Dir := AddBackslash(Dir) + 'PaneBloom';
+  WizardForm.DirEdit.Text := Dir;
+end;
+
+procedure InitializeWizard;
+begin
+  WizardForm.DirBrowseButton.OnClick := @BrowseInstallDir;
+end;
+
 function Instance(Param: String): String;
 begin
-  Result := 'PaneBloom-' + GetSHA256OfString(Lowercase(RemoveBackslashUnlessRoot(ExpandConstant('{app}'))));
+  Result := DirectoryId(ExpandConstant('{app}'));
 end;
 
 // Inno 在创建向导之前查询一次 AppId，此时目录常量尚不可用。
@@ -59,7 +121,7 @@ function SetupId(Param: String): String;
 begin
   Result := '';
   if Assigned(WizardForm) then
-    Result := 'PaneBloom-' + GetSHA256OfString(Lowercase(RemoveBackslashUnlessRoot(WizardDirValue)));
+    Result := DirectoryId(WizardDirValue);
 end;
 
 function Suffix(Param: String): String;
@@ -196,22 +258,16 @@ begin
   DeleteFile(ExpandConstant('{app}\release-files.txt'));
 end;
 
-function InitializeUninstall: Boolean;
-begin
-  Result := not Busy;
-  if not Result then MsgBox(CustomMessage('Busy'), mbError, MB_OK);
-end;
-
-// 用户确认卸载前仅检查占用，不改动系统启动项。
+// 确认卸载后才请求本目录的宿主保存并退出。拒绝退出或清理失败时保留安装文件。
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var Code: Integer;
 begin
   if CurUninstallStep <> usUninstall then Exit;
-  if Busy then RaiseException(CustomMessage('Busy'));
   if FileExists(ExpandConstant('{app}\panebloom.exe')) then
-    if not Exec(ExpandConstant('{app}\panebloom.exe'), '--remove-startup',
+    if not Exec(ExpandConstant('{app}\panebloom.exe'), '--prepare-uninstall',
       ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
       RaiseException(CustomMessage('Busy'));
+  if Busy then RaiseException(CustomMessage('Busy'));
   RemoveLink('desktop');
   RemoveLink('startmenu');
 end;

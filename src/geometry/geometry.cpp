@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <objidl.h>
+#define GDIPVER 0x0110
 #include <gdiplus.h>
 
 namespace dw::ui {
@@ -42,13 +43,6 @@ bool BoxPath(HDC dc,int l,int t,int r,int b,int dx,int dy) {
   }
   CloseFigure(dc);
   return EndPath(dc)!=FALSE;
-}
-
-uint64_t CacheKey(float width, float height, float radius) {
-  const uint64_t w = static_cast<uint64_t>(std::lround(width * 4.0f));
-  const uint64_t h = static_cast<uint64_t>(std::lround(height * 4.0f));
-  const uint64_t r = static_cast<uint64_t>(std::lround(radius * 4.0f));
-  return (w << 32) | (h << 16) | r;
 }
 
 }  // namespace
@@ -105,7 +99,10 @@ static bool PaintShape(HDC dc,int l,int t,int r,int b,float radius,bool oval) {
   const float d=width*.5f;
   if(r-l<=width || b-t<=width) return false;
   Gdiplus::Graphics g(dc);
-  g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+  if (g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias8x8)!=Gdiplus::Ok) {
+    g.GetLastStatus();
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+  }
   g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
   Gdiplus::GraphicsPath path;
   if(oval) path.AddEllipse(l+d,t+d,r-l-width,b-t-width);
@@ -204,13 +201,57 @@ bool ContainsRoundedRect(float width, float height, float radius, float x, float
   return u>=at(1-lo);
 }
 
+// 原生表单最终以预乘 BGRA 提交。仅在半径变化时计算一个角的覆盖率，
+// 内外点直接取整，穿过曲线的像素按 8×8 子像素积分，四角镜像复用。
+void CornerMask::Apply(uint32_t* pixels, int width, int height, int diameter) {
+  if (!pixels || width <= 0 || height <= 0) return;
+  diameter = std::clamp(diameter, 0, std::min(width, height));
+  const int side = (diameter + 1) / 2;
+  if (diameter_ != diameter) {
+    diameter_ = diameter;
+    coverage_.resize(side * side);
+    const float radius = diameter * .5f;
+    auto inside = [&](float x, float y) {
+      return ContainsRoundedRect(float(diameter), float(diameter), radius, x, y);
+    };
+    for (int y = 0; y < side; ++y) {
+      for (int x = 0; x < side; ++x) {
+        int count = inside(float(x), float(y)) ? 64 : 0;
+        if (!count && inside(x + 1.f, y + 1.f)) {
+          for (int v = 0; v < 8; ++v)
+            for (int u = 0; u < 8; ++u)
+              count += inside(x + (u + .5f) / 8, y + (v + .5f) / 8);
+        }
+        coverage_[y * side + x] = static_cast<uint8_t>((count * 255 + 32) / 64);
+      }
+    }
+  }
+  // GDI 不保证保留文字和 BitBlt 区域的 alpha。
+  for (size_t i = 0; i < size_t(width) * height; ++i) pixels[i] |= 0xff000000u;
+  for (int y = 0; y < side; ++y) {
+    for (int x = 0; x < side; ++x) {
+      const unsigned a = coverage_[y * side + x];
+      if (a == 255) continue;
+      for (int row : {y, height - 1 - y}) {
+        for (int col : {x, width - 1 - x}) {
+          auto& pixel = pixels[size_t(row) * width + col];
+          auto channel = [&](int shift) { return ((((pixel >> shift) & 255) * a + 127) / 255) << shift; };
+          pixel = (a << 24) | channel(16) | channel(8) | channel(0);
+        }
+      }
+    }
+  }
+}
+
 Microsoft::WRL::ComPtr<ID2D1PathGeometry> GeometryCache::Get(float width, float height,
                                                              float radius) {
   if (!factory_ || !std::isfinite(width) || !std::isfinite(height) ||
       !std::isfinite(radius) || width <= 0.0f || height <= 0.0f || radius < 0.0f) {
     return nullptr;
   }
-  const uint64_t key = CacheKey(width, height, radius);
+  // 分数 DPI 下相邻轮廓可能相差不足 0.25 DIP。复用精确尺寸，避免
+  // 先绘制的卡片改变后续按钮的填充、裁切或描边位置。
+  const auto key = std::make_tuple(width, height, radius);
   auto it = geometries_.find(key);
   if (it != geometries_.end()) return it->second;
   Microsoft::WRL::ComPtr<ID2D1PathGeometry> geometry;

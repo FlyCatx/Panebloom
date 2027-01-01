@@ -117,8 +117,6 @@ constexpr UINT_PTR kTimerLiveWallpaperEvidence = 25;
 constexpr UINT_PTR kTimerCaptureWidgetScenes = 26;
 constexpr int kHotkeyEditMode = 1;
 
-constexpr wchar_t kMessageClass[] = L"DesktopWidget.AppHost";
-
 // 功能：用 Windows.Graphics.Capture 把窗口的合成结果（含 DComp 与子 HWND）
 // 写入 PNG，供原位编辑验收留证。只用于显式诊断命令，不进入逐帧路径。
 bool CaptureWindowPng(HWND hwnd, gfx::RenderDevice* device, const std::filesystem::path& path,
@@ -1998,6 +1996,9 @@ bool App::RefreshWallpaperState() {
     RECT r{};
     if(GetWindowRect(w,&r))visible.push_back(r);
   }
+  // 菜单按自身区域准备折射切片，不需要工作区的整屏高斯底图。
+  const auto blur_end=visible.size();
+  if (!session_locked_) ui::PopupMenu::AppendWallpaperAreas(visible);
   bool changed=wallpaper_.Prepare(&visible);
   if(options_.live_wallpaper&&wallpaper_.UpdateLiveWallpaper(visible))changed=true;
   if (wallpaper_.settled()) {
@@ -2010,8 +2011,9 @@ bool App::RefreshWallpaperState() {
       SetTimer(message_window_, kTimerWallpaper, interval, nullptr);
     }
   }
-  for(auto i=widget_count;i<visible.size();++i)wallpaper_.PrepareWindowBlur(visible[i]);
+  for(auto i=widget_count;i<blur_end;++i)wallpaper_.PrepareWindowBlur(visible[i]);
   if(changed) {
+    if (visible.size()>blur_end) ui::PopupMenu::RequestWallpaperFrames();
     for(auto& window:windows_)window->RequestWallpaperFrame();
     for(HWND w:surfaces){
       if(GetPropW(w,L"DW.GaussianSheet"))
@@ -2970,6 +2972,10 @@ LRESULT App::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam
         for (auto& window : windows_) window->SetLightMode(light);
       }
       return 0;
+    case kPrepareUninstall:
+      if (!ExitForUpdate()) return FALSE;
+      PostQuitMessage(0);
+      return TRUE;
     case WM_CLOSE:
       PostQuitMessage(0);
       return 0;

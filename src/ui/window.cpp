@@ -77,7 +77,7 @@ bool Window::Create(HWND owner, const Options& options, std::string* error) {
   tokens_ = LoadTokensOnce(token_path, &token_warning);
   if (!token_warning.empty()) LogWarn("ui.tokens.fallback", {{"reason", token_warning}});
   theme_ = ResolveTheme(tokens_, ThemePreference::kSystem, "");
-  if(options.inset_sidebar && !options_.render_device) options_.render_device=shared_device;
+  if (!options_.render_device) options_.render_device=shared_device;
   const bool try_composition = options_.render_device != nullptr;
   std::string first_error;
   if (!CreateNativeWindow(owner, try_composition, &first_error)) {
@@ -141,8 +141,8 @@ bool Window::CreateNativeWindow(HWND owner, bool composition, std::string* error
   const int left = work.left + (static_cast<int>(work.right - work.left) - width) / 2;
   const int top = work.top + (static_cast<int>(work.bottom - work.top) - height) / 2;
   DWORD ex_style = WS_EX_APPWINDOW;
-  // 无子控件的合成窗口直接显示预乘透明度，避免不透明窗口底图填满抗锯齿边缘。
-  if (composition && !options_.native_children) ex_style |= WS_EX_NOREDIRECTIONBITMAP;
+  // 合成窗口直接显示预乘透明度，避免不透明底图填满抗锯齿边缘。
+  if (composition) ex_style |= WS_EX_NOREDIRECTIONBITMAP;
   const DWORD style = WS_OVERLAPPEDWINDOW |
                       WS_CLIPCHILDREN;
   hwnd_ = CreateWindowExW(ex_style, options_.class_name, options_.title.c_str(), style, left,
@@ -429,7 +429,7 @@ void Window::ClipFrame() {
   clip_width_ = width;
   clip_height_ = height;
   clip_radius_ = radius;
-  const bool transparent = composition_ && !options_.native_children;
+  const bool transparent = (GetWindowLongPtrW(hwnd_,GWL_EXSTYLE)&WS_EX_NOREDIRECTIONBITMAP)!=0;
   HRGN mask = radius ? BezierRegion(0, 0, width, height, radius*2, radius*2, transparent) : nullptr;
   if (!SetWindowRgn(hwnd_, mask, TRUE) && mask) DeleteObject(mask);
 }
@@ -632,8 +632,26 @@ LRESULT CALLBACK Window::WindowProc(HWND hwnd, UINT message, WPARAM wparam, LPAR
   return DefWindowProcW(hwnd, message, wparam, lparam);
 }
 
+bool RedirectNativeChild(HWND child) {
+  const auto style=GetWindowLongPtrW(child,GWL_EXSTYLE);
+  if (style&WS_EX_LAYERED) return true;
+  SetWindowLongPtrW(child,GWL_EXSTYLE,style|WS_EX_LAYERED);
+  if (SetLayeredWindowAttributes(child,0,255,LWA_ALPHA)) return true;
+  SetWindowLongPtrW(child,GWL_EXSTYLE,style);
+  return false;
+}
+
 LRESULT Window::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
   switch (message) {
+    case WM_PARENTNOTIFY:
+      if (LOWORD(wparam)==WM_CREATE && composition_ && options_.native_children &&
+          !RedirectNativeChild(reinterpret_cast<HWND>(lparam))) {
+        // 系统拒绝独立重定向时，保留原生输入和不透明窗口裁切。
+        SetWindowLongPtrW(hwnd,GWL_EXSTYLE,GetWindowLongPtrW(hwnd,GWL_EXSTYLE)&~WS_EX_NOREDIRECTIONBITMAP);
+        clip_width_=-1;
+        ClipFrame();
+      }
+      break;
     case WM_NCCALCSIZE:
       return HandleNcCalcSize(hwnd, wparam, lparam);
     case WM_NCHITTEST: {
@@ -643,7 +661,7 @@ LRESULT Window::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpa
       GetClientRect(hwnd, &client);
       chrome_ = LayoutChrome(ToDipX(client.right), tokens_, options_.inset_sidebar);
       const float x=ToDipX(point.x), y=ToDipY(point.y);
-      if (composition_ && !options_.native_children && !IsZoomed(hwnd) &&
+      if (composition_ && !IsZoomed(hwnd) &&
           !ContainsRoundedRect(ToDipX(client.right), ToDipY(client.bottom), tokens_.radii.window,
                                ToDipX(point.x) + .5f * ToDipX(1), ToDipY(point.y) + .5f * ToDipY(1)))
         return HTTRANSPARENT;

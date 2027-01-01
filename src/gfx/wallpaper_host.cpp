@@ -1,7 +1,7 @@
 /*
  * 功能：动态壁纸宿主发现、Windows.Graphics.Capture 持续抓取与 CPU 降采样。
  * 结构：只抓取桌面外壳下与监视器同尺寸的壁纸渲染窗口，不抓整屏、不抓桌面
- * 图标和其他应用；抓取结果降采样后交给 C# 玻璃材质采样。
+ * 图标和其他应用；抓取结果供原生玻璃材质采样。
  * 主要函数：FindWallpaperHosts、WallpaperFrameCapturer::Poll、
  *           WallpaperFrameDownsampler::Capture。
  * 线程：发现、抓取与读回都在拥有 D3D11 设备的 UI 线程调用；抓取会话不跨线程
@@ -176,8 +176,11 @@ std::vector<WallpaperHost> FindWallpaperHosts() {
           GetWindowThreadProcessId(content, &window_process_id);
           process_id = static_cast<uint32_t>(window_process_id);
           if (process_id == GetCurrentProcessId()) continue;
-          // 顶层窗口的子树若包含桌面图标，就不能整窗抓取，否则玻璃会混入图标。
-          if (SubtreeHasDesktopIcons(capture)) continue;
+          // 部分桌面外壳把图标与壁纸放在同一根窗口下。只保留经进程校验的
+          // 渲染子树，禁止向上尝试包含桌面图标的父窗口。
+          if (SubtreeHasDesktopIcons(content)) continue;
+          const bool shares_desktop = capture != content && SubtreeHasDesktopIcons(capture);
+          if (shares_desktop) capture = content;
           bool duplicate = false;
           for (const WallpaperHost& existing : *found->hosts) {
             if (existing.capture == capture && existing.content == content) {
@@ -193,6 +196,7 @@ std::vector<WallpaperHost> FindWallpaperHosts() {
           host.class_name = WindowClass(content);
           host.title = WindowTitle(content);
           host.process_id = process_id;
+          if (shares_desktop && !IsWallpaperEngineRenderer(host)) continue;
           found->hosts->push_back(std::move(host));
         }
         return TRUE;
@@ -202,11 +206,11 @@ std::vector<WallpaperHost> FindWallpaperHosts() {
 }
 
 bool IsWallpaperEngineRenderer(const WallpaperHost& host) {
-  const bool scene = host.class_name == L"WPEDesktopDX11Window" &&
-                     host.title == L"WPELiveWallpaper";
+  const bool scene = host.class_name == L"WPEDesktopDX11Window";
   if (!host.content || (!scene && host.class_name != L"WPEVideoWallpaper")) return false;
   const auto root = WindowClass(GetAncestor(host.content, GA_ROOT));
-  if (root != L"WorkerW" && root != L"Progman" && !scene) return false;
+  if (root != L"WorkerW" && root != L"Progman" &&
+      !(scene && host.title == L"WPELiveWallpaper")) return false;
   HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, host.process_id);
   if (!process) return false;
   wchar_t path[MAX_PATH]{};
@@ -385,6 +389,7 @@ std::vector<HWND> WallpaperCaptureCandidates(const WallpaperHost& host) {
     candidates.push_back(window);
   };
   add(host.content);
+  if (host.capture == host.content) return candidates;
   HWND current = host.content;
   for (int depth = 0; depth < 8 && current; ++depth) {
     current = GetParent(current);

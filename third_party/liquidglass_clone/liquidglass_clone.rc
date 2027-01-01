@@ -1,4 +1,0 @@
-// 功能：把克隆工程的 GlassClone 液态玻璃像素着色器编入当前可执行文件。
-// 资源：ID 102、类型 RCDATA；gfx/liquid_glass_effect.cpp 用同一 ID 读取。
-// 生命周期：只读、进程级；不写文件、不依赖运行目录。
-102 RCDATA "shader_00.cso"

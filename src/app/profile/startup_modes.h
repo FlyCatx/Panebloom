@@ -218,7 +218,8 @@ inline int RemoveStartup(const std::filesystem::path& exe){
   if(rc!=ERROR_SUCCESS)return 1;
   for(auto& name:{std::wstring(kName),L"PaneBloom-"+profile::Id(exe.parent_path())}){
     std::wstring old;
-    if(Inspect(key,exe,&old,name.c_str())==Entry::Current){
+    if(Inspect(key,exe,&old,name.c_str())==Entry::Current ||
+       !_wcsicmp(old.c_str(),Command(PreviousHost(exe)).c_str())){
       rc=Write(key,L"",name.c_str());
       if(rc!=ERROR_SUCCESS)break;
     }

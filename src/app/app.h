@@ -49,6 +49,9 @@
 
 namespace dw::app {
 
+inline constexpr wchar_t kMessageClass[] = L"DesktopWidget.AppHost";
+inline constexpr UINT kPrepareUninstall = WM_APP + 14;
+
 class ChatWindow;
 class ColorPickerWindow;
 class AiChatInput;

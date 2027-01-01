@@ -4,7 +4,9 @@
 #include <wrl/client.h>
 
 #include <cstdint>
-#include <unordered_map>
+#include <map>
+#include <tuple>
+#include <vector>
 
 namespace dw::ui {
 
@@ -28,6 +30,15 @@ void DrawBezierBox(HDC dc,int left,int top,int right,int bottom,int dx,int dy);
 // 说明：只用于输入命中，不替代绘制的贝塞尔几何；角部沿三次曲线反求边界。
 bool ContainsRoundedRect(float width, float height, float radius, float x, float y);
 
+// UI 线程对自上而下、每行 width 个像素的不透明 BGRA 缓冲区应用圆角。
+class CornerMask {
+ public:
+  void Apply(uint32_t* pixels, int width, int height, int diameter);
+ private:
+  int diameter_ = 0;
+  std::vector<uint8_t> coverage_;
+};
+
 // 功能：按宽高和半径缓存位于原点的圆角矩形几何。
 // 生命周期：GeometryCache 必须短于 factory；缓存条目随对象销毁释放。
 // 线程：非线程安全，仅限拥有该 factory 的 UI 线程使用。
@@ -43,7 +54,7 @@ class GeometryCache {
 
  private:
   ID2D1Factory* factory_ = nullptr;
-  std::unordered_map<uint64_t, Microsoft::WRL::ComPtr<ID2D1PathGeometry>> geometries_;
+  std::map<std::tuple<float,float,float>, Microsoft::WRL::ComPtr<ID2D1PathGeometry>> geometries_;
 };
 
 }  // namespace dw::ui

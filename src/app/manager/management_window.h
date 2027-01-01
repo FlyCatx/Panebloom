@@ -314,7 +314,6 @@ class ManagementWindow : public ui::Window {
   void SetPage(int page);
   int NavIdForPage(int page) const;
   bool IsPageNav(int id) const;
-  void OpenEditorShell();
   void ResetSelectedAppearance();
   void DeleteSelectedWidget();
   void DuplicateSelectedWidget();

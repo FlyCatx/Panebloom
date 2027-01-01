@@ -195,8 +195,10 @@ struct AttachmentBrowser {
 struct DialogState {
   bool moving=false;
   ui::MoveFrames move_frames;
-  std::vector<HWND> backdrop_buttons;
-  bool buffered_buttons=false;
+  bool layered=true, keyboard_focus=false;
+  uint32_t* bits=nullptr;
+  ui::CornerMask mask;
+  std::vector<HWND> buttons;
   Microsoft::WRL::ComPtr<ID2D1DeviceContext> target;
   Microsoft::WRL::ComPtr<ID2D1Bitmap1> frame, backdrop;
   Microsoft::WRL::ComPtr<IDXGISurface1> output;
@@ -210,12 +212,20 @@ struct DialogState {
     if(!buffer)buffer=CreateCompatibleDC(dest);
     if(!buffer)return dest;
     if(!pixels || buffer_size.cx!=r.right || buffer_size.cy!=r.bottom) {
-      auto next=CreateCompatibleBitmap(dest,r.right,r.bottom);
+      BITMAPINFO info{};
+      info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
+      info.bmiHeader.biWidth=r.right;
+      info.bmiHeader.biHeight=-r.bottom;
+      info.bmiHeader.biPlanes=1;
+      info.bmiHeader.biBitCount=32;
+      void* data=nullptr;
+      auto next=CreateDIBSection(dest,&info,DIB_RGB_COLORS,&data,nullptr,0);
       if(!next)return dest;
       auto old=SelectObject(buffer,next);
       if(!old){DeleteObject(next);return dest;}
       if(pixels)DeleteObject(pixels);else original=old;
       pixels=next;
+      bits=static_cast<uint32_t*>(data);
       buffer_size={r.right,r.bottom};
     }
     return buffer;
@@ -408,7 +418,7 @@ LRESULT CALLBACK MonthPanelProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR,
         SelectObject(dc,GetStockObject(DC_BRUSH));SetDCBrushColor(dc,s.accent_color);
         SelectObject(dc,GetStockObject(NULL_PEN));
         int cx=(2*x+1)*w/14,cy=(2*y+1)*h/16,r=h/17;
-        Ellipse(dc,cx-r,cy-r,cx+r,cy+r);
+        ui::DrawEllipse(dc,cx-r,cy-r,cx+r,cy+r);
       }
       draw(x,y,std::to_wstring(d),d==s.day?RGB(255,255,255):today?s.accent_color:s.text_color,x+1);
     }
@@ -585,7 +595,6 @@ void Layout(DialogState* state) {
   }
 }
 
-// 定时刷新只读取同进程所有者的客户区，不采集桌面或其他应用。静态画面跳过重复烘焙。
 // 子控件和父窗口共用设置的 Canvas、曲线缓存及同一张背景。仅在 UI 线程绑定 DC。
 static ui::Color SheetColor(COLORREF c) {
   return {GetRValue(c)/255.f,GetGValue(c)/255.f,GetBValue(c)/255.f,1};
@@ -619,8 +628,7 @@ static bool SheetFrame(DialogState& state) {
          SUCCEEDED(state.frame->GetSurface(&surface)) && SUCCEEDED(surface.As(&state.output));
 }
 
-// 普通按钮与窗体共用同一个背景和画布。移动时按父坐标合成一次，避免每个按钮
-// 单独执行一次 GPU 到 GDI 的同步交接。原生编辑控件仍由系统维护。
+// 普通按钮与窗体在同一帧内合成。原生编辑控件仍由系统维护。
 static void DrawSheetButton(DialogState& state,const ui::RectF& box,bool picker,bool primary,
                             bool pressed,bool day) {
   auto& c=*state.canvas;
@@ -680,13 +688,14 @@ static bool PaintSurface(DialogState& state,HDC dc,RECT local,HWND child=nullptr
       c.FillRoundRect(frame, radius, SheetColor(state.edit_color));
       c.StrokeRoundRect(frame, radius, SheetColor(state.border_color), 1);
     }
-    for(auto button:state.backdrop_buttons) {
+    if(state.layered && !state.agenda) for(auto button:state.buttons) {
       RECT rect{};
       if(!IsWindowVisible(button)||!GetWindowRect(button,&rect))continue;
       MapWindowPoints(nullptr,state.hwnd,reinterpret_cast<POINT*>(&rect),2);
       const UINT id=GetDlgCtrlID(button);
       DrawSheetButton(state,{float(rect.left),float(rect.top),float(rect.right),float(rect.bottom)},
-                      false,PrimaryButton(state,id),false,id>=201 && id<=207);
+                      false,PrimaryButton(state,id),
+                      (SendMessageW(button,BM_GETSTATE,0,0)&BST_PUSHED)!=0,id>=201 && id<=207);
     }
     if (!state.city && !state.agenda && !state.files) {
       const float center = float(Scale(state.dpi, 21));
@@ -710,6 +719,85 @@ static bool PaintSurface(DialogState& state,HDC dc,RECT local,HWND child=nullptr
   const bool drawn=BitBlt(dc,0,0,local.right,local.bottom,source,0,0,SRCCOPY)!=FALSE;
   RECT clean{};
   return SUCCEEDED(state.output->ReleaseDC(&clean)) && drawn;
+}
+
+// 仅按下或主动用键盘导航时显示焦点框。默认焦点继续响应 Enter。
+static void PaintButton(DialogState& state, HWND button, HDC dc, RECT box, bool filled) {
+  const UINT id=GetDlgCtrlID(button);
+  const bool day=id>=201 && id<=207;
+  const bool primary=PrimaryButton(state,id);
+  const bool pressed=(SendMessageW(button,BM_GETSTATE,0,0)&BST_PUSHED)!=0;
+  const int radius=day?int(box.bottom-box.top):Scale(state.dpi,state.agenda?26:22);
+  const bool picker=state.agenda && id>=kFirstEdit;
+  const int saved=SaveDC(dc);
+  SelectObject(dc,state.font);
+  if (!filled && (state.layered || !PaintSurface(state,dc,box,button,picker,primary,pressed,day))) {
+    if(!state.layered)FillRect(dc,&box,picker?state.edit_background:state.background);
+    SelectObject(dc,GetStockObject(NULL_PEN));
+    SelectObject(dc,GetStockObject(DC_BRUSH));
+    SetDCBrushColor(dc,primary?state.accent_color:state.edit_color);
+    ui::DrawBezierBox(dc,box.left,box.top,box.right,box.bottom,radius,radius);
+  }
+  RECT local=box;
+  wchar_t text[128] = {};
+  GetWindowTextW(button, text, 127);
+  SetBkMode(dc, TRANSPARENT);
+  SetTextColor(dc, (!IsWindowEnabled(button)) ? state.muted_color : primary ? RGB(255, 255, 255) : state.text_color);
+  const bool choice = !day && id >= kFirstEdit;
+  if (choice) {
+    local.right -= Scale(state.dpi, 10);
+    DrawTextW(dc, L"⌄", -1, &local,
+              DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    local.left += Scale(state.dpi, 10);
+    local.right -= Scale(state.dpi, 16);
+  }
+  DrawTextW(dc, text, -1, &local,
+            (choice ? DT_LEFT : DT_CENTER) | DT_VCENTER | DT_SINGLELINE |
+                DT_NOPREFIX | DT_END_ELLIPSIS);
+  if (pressed || (state.keyboard_focus && GetFocus()==button)) {
+    const int inset=Scale(state.dpi,2);
+    InflateRect(&box,-inset,-inset);
+    auto ring=CreatePen(PS_SOLID,Scale(state.dpi,1),primary?RGB(255,255,255):state.accent_color);
+    const auto previous=SelectObject(dc,ring);
+    SelectObject(dc,GetStockObject(NULL_BRUSH));
+    ui::DrawBezierBox(dc,box.left,box.top,box.right,box.bottom,radius-2*inset,radius-2*inset);
+    SelectObject(dc,previous);
+    DeleteObject(ring);
+  }
+  RestoreDC(dc,saved);
+}
+
+// 分层表单由系统合成半透明边缘。原生编辑框和列表独立重定向，保留输入法和插入符。
+// 分层不可用时退回普通窗口，仍沿同一条贝塞尔曲线裁切。
+static void UseOpaqueSheet(DialogState& state) {
+  state.layered=false;
+  HWND hwnd=state.hwnd;
+  for (HWND child=GetWindow(hwnd,GW_CHILD); child; child=GetWindow(child,GW_HWNDNEXT)) {
+    const auto style=GetWindowLongPtrW(child,GWL_EXSTYLE);
+    if (style&WS_EX_LAYERED) SetWindowLongPtrW(child,GWL_EXSTYLE,style&~WS_EX_LAYERED);
+  }
+  SetWindowLongPtrW(hwnd,GWL_EXSTYLE,GetWindowLongPtrW(hwnd,GWL_EXSTYLE)&~WS_EX_LAYERED);
+  RECT r{};
+  GetClientRect(hwnd,&r);
+  const int d=Scale(state.dpi,state.corner);
+  auto region=ui::BezierRegion(0,0,r.right,r.bottom,d,d);
+  if (region && !SetWindowRgn(hwnd,region,TRUE)) DeleteObject(region);
+}
+
+static bool PresentSheet(DialogState& state, HDC dc, RECT client, bool rendered) {
+  if (dc!=state.buffer || !state.bits) return false;
+  for (HWND button:state.buttons) {
+    RECT box{};
+    if (!IsWindowVisible(button) || !GetWindowRect(button,&box)) continue;
+    MapWindowPoints(nullptr,state.hwnd,reinterpret_cast<POINT*>(&box),2);
+    PaintButton(state,button,dc,box,rendered && !state.agenda);
+  }
+  GdiFlush();
+  state.mask.Apply(state.bits,client.right,client.bottom,Scale(state.dpi,state.corner));
+  SIZE size{client.right,client.bottom};
+  POINT origin{};
+  BLENDFUNCTION blend{AC_SRC_OVER,0,255,AC_SRC_ALPHA};
+  return UpdateLayeredWindow(state.hwnd,nullptr,nullptr,&size,dc,&origin,0,&blend,ULW_ALPHA)!=FALSE;
 }
 
 // 仅弹出前准备一次。移动时按真实客户区坐标直接裁切，不重新采入弹窗或它的文字。
@@ -805,22 +893,15 @@ LRESULT CALLBACK DialogProc(HWND hwnd, UINT message, WPARAM wparam,
       if (state->files) for (auto box:state->files->boxes)
         SendMessageW(box,LB_SETITEMHEIGHT,0,Scale(state->dpi,GetDlgCtrlID(box)==80?32:25));
       SetWindowPos(hwnd,nullptr,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOZORDER|SWP_NOACTIVATE);
-      const int d=Scale(state->dpi,state->corner);
-      auto region=ui::BezierRegion(0,0,r.right-r.left,r.bottom-r.top,d,d);
-      if (region && !SetWindowRgn(hwnd,region,TRUE)) DeleteObject(region);
+      if (!state->layered) UseOpaqueSheet(*state);
       Layout(state);
       RedrawWindow(hwnd,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN);
       return 0;
     }
     case WM_ENTERSIZEMOVE:
-      if(state && GetPropW(hwnd,L"DW.GaussianSheet")) {
+      if (state) {
+        state->move_frames.Reset(hwnd);
         state->moving=true;
-        state->backdrop_buttons.clear();
-        for(HWND button=nullptr;(button=FindWindowExW(hwnd,button,L"BUTTON",nullptr))!=nullptr;) {
-          if((GetWindowLongPtrW(button,GWL_STYLE)&BS_TYPEMASK)!=BS_OWNERDRAW)continue;
-          if(state->agenda && GetDlgCtrlID(button)>=kFirstEdit)continue;
-          state->backdrop_buttons.push_back(button);
-        }
       }
       return 0;
     case WM_MOVE:
@@ -828,16 +909,14 @@ LRESULT CALLBACK DialogProc(HWND hwnd, UINT message, WPARAM wparam,
       return 0;
     case WM_CANCELMODE:
     case WM_EXITSIZEMOVE:
-      if(state && state->moving) {
-        state->moving=false;
+      if (state && state->moving) {
         state->move_frames.Reset(hwnd);
-        state->backdrop_buttons.clear();
-        state->buffered_buttons=false;
+        state->moving=false;
         RequestSheetFrame(hwnd);
       }
       return DefWindowProcW(hwnd,message,wparam,lparam);
     case WM_TIMER:
-      if(state && wparam==ui::MoveFrames::kTimer) {
+      if (state && wparam==ui::MoveFrames::kTimer) {
         state->move_frames.OnTimer(hwnd);
         return 0;
       }
@@ -882,14 +961,13 @@ LRESULT CALLBACK DialogProc(HWND hwnd, UINT message, WPARAM wparam,
     case WM_PAINT: {
       PAINTSTRUCT paint{};
       HDC dest = BeginPaint(hwnd, &paint);
-      if(state->moving)state->move_frames.Painted(hwnd);
+      if (state->moving) state->move_frames.Painted(hwnd);
       RECT client{};
       GetClientRect(hwnd, &client);
       // 背景、标题和正文在同一缓冲区内重绘完成，再一次提交。
       HDC dc=state->BeginFrame(dest,client);
       const int savedFrame=SaveDC(dc);
       bool rendered=PaintSurface(*state,dc,client);
-      state->buffered_buttons=rendered && state->moving && dc==state->buffer;
       if(!rendered) FillRect(dc, &client, state->background);
       HPEN pen = CreatePen(PS_SOLID, 1, state->border_color);
       HGDIOBJ old_pen = SelectObject(dc, pen);
@@ -985,9 +1063,9 @@ LRESULT CALLBACK DialogProc(HWND hwnd, UINT message, WPARAM wparam,
       SelectObject(dc, old_pen);
       DeleteObject(pen);
       if(savedFrame)RestoreDC(dc,savedFrame);
-      if(dc!=dest)BitBlt(dest,0,0,client.right,client.bottom,dc,0,0,SRCCOPY);
+      if(state->layered && !PresentSheet(*state,dc,client,rendered)) UseOpaqueSheet(*state);
+      if(!state->layered && dc!=dest)BitBlt(dest,0,0,client.right,client.bottom,dc,0,0,SRCCOPY);
       EndPaint(hwnd, &paint);
-      for(auto button:state->backdrop_buttons)InvalidateRect(button,nullptr,FALSE);
       return 0;
     }
     case WM_CTLCOLORSTATIC: {
@@ -1093,58 +1171,15 @@ LRESULT CALLBACK DialogProc(HWND hwnd, UINT message, WPARAM wparam,
         DrawTextW(dc,label,-1,&r,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);
         return TRUE;
       }
-      const bool day = item->CtlID >= 201 && item->CtlID <= 207;
-      const bool primary=PrimaryButton(*state,item->CtlID);
-      const bool pressed = (item->itemState & ODS_SELECTED) != 0;
-      RECT local{0, 0, item->rcItem.right - item->rcItem.left,
-                 item->rcItem.bottom - item->rcItem.top};
-      const bool picker=state->agenda && item->CtlID>=kFirstEdit;
-      const int radius=day?int(local.bottom):Scale(state->dpi,state->agenda?26:22);
-      bool copied=false;
-      if(state->buffered_buttons && !picker && !pressed) {
-        POINT pos{};
-        MapWindowPoints(item->hwndItem,hwnd,&pos,1);
-        copied=BitBlt(item->hDC,0,0,local.right,local.bottom,state->buffer,pos.x,pos.y,SRCCOPY)!=FALSE;
-      }
-      if(!copied && !PaintSurface(*state,item->hDC,local,item->hwndItem,picker,primary,pressed,day)) {
-        FillRect(item->hDC,&local,picker?state->edit_background:state->background);
-        auto saved=SaveDC(item->hDC);
-        SelectObject(item->hDC,GetStockObject(NULL_PEN));
-        SelectObject(item->hDC,GetStockObject(DC_BRUSH));
-        SetDCBrushColor(item->hDC,primary?state->accent_color:state->edit_color);
-        ui::DrawBezierBox(item->hDC,0,0,local.right,local.bottom,radius,radius);
-        RestoreDC(item->hDC,saved);
-      }
-      wchar_t text[128] = {};
-      GetWindowTextW(item->hwndItem, text, 127);
-      SetBkMode(item->hDC, TRANSPARENT);
-      SetTextColor(item->hDC, (item->itemState&ODS_DISABLED) ? state->muted_color : primary ? RGB(255, 255, 255) : state->text_color);
-      const bool choice = !day && item->CtlID >= kFirstEdit;
-      if (choice) {
-        local.right -= Scale(state->dpi, 10);
-        DrawTextW(item->hDC, L"⌄", -1, &local,
-                  DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-        local.left += Scale(state->dpi, 10);
-        local.right -= Scale(state->dpi, 16);
-      }
-      DrawTextW(item->hDC, text, -1, &local,
-                (choice ? DT_LEFT : DT_CENTER) | DT_VCENTER | DT_SINGLELINE |
-                    DT_NOPREFIX | DT_END_ELLIPSIS);
-      if ((item->itemState & (ODS_FOCUS|ODS_NOFOCUSRECT)) == ODS_FOCUS) {
-        RECT focus = item->rcItem;
-        InflateRect(&focus, -3, -3);
-        auto ring=CreatePen(PS_SOLID,Scale(state->dpi,1),primary?RGB(255,255,255):state->accent_color);
-        auto savedPen=SelectObject(item->hDC,ring);
-        auto savedBrush=SelectObject(item->hDC,GetStockObject(NULL_BRUSH));
-        ui::DrawBezierBox(item->hDC,focus.left,focus.top,focus.right,focus.bottom,radius-6,radius-6);
-        SelectObject(item->hDC,savedBrush);
-        SelectObject(item->hDC,savedPen);
-        DeleteObject(ring);
+      if (state->layered) {
+        // 保留原生按钮的命中、键盘和辅助功能，统一由父窗口提交图像。
+        InvalidateRect(hwnd,nullptr,FALSE);
+      } else {
+        PaintButton(*state,item->hwndItem,item->hDC,item->rcItem,false);
       }
       return TRUE;
     }
     case WM_SIZE:
-      if(state)state->buffered_buttons=false;
       Layout(state);
       return 0;
     case WM_COMMAND: {
@@ -1168,6 +1203,7 @@ LRESULT CALLBACK DialogProc(HWND hwnd, UINT message, WPARAM wparam,
         if(!s.monthPanel){
           s.monthPanel=CreateWindowExW(0,L"STATIC",L"",WS_CHILD|SS_NOTIFY|WS_CLIPSIBLINGS,
             0,0,1,1,hwnd,nullptr,GetModuleHandleW(nullptr),nullptr);
+          if (s.layered && !ui::RedirectNativeChild(s.monthPanel)) UseOpaqueSheet(s);
           SetWindowSubclass(s.monthPanel,MonthPanelProc,1,reinterpret_cast<DWORD_PTR>(state));
         }
         RECT r{};GetClientRect(hwnd,&r);
@@ -1304,7 +1340,7 @@ LRESULT CALLBACK DialogProc(HWND hwnd, UINT message, WPARAM wparam,
       DestroyWindow(hwnd);
       return 0;
     case WM_NCDESTROY:
-      if(state)state->move_frames.Reset(hwnd);
+      if (state) state->move_frames.Reset(hwnd);
       KillTimer(hwnd,606);
       RemovePropW(hwnd,L"DW.GaussianSheet");
       RemovePropW(hwnd, L"DW.Light");
@@ -1318,15 +1354,16 @@ LRESULT CALLBACK DialogProc(HWND hwnd, UINT message, WPARAM wparam,
 
 }  // namespace
 
-// 动态壁纸和窗口移动共享一次子控件重绘，松手后无条件补绘最终位置。
+// 位置变化与壁纸通知共用一笔待绘请求。绘制时读取最新坐标，原生输入框不随底图重绘。
 void RequestSheetFrame(HWND hwnd) {
   auto* state=static_cast<DialogState*>(GetPropW(hwnd,L"DW.GaussianSheet"));
   if (!state) return;
-  if (state->moving) {
+  if (state->moving && state->layered) {
     state->move_frames.Request(hwnd);
     return;
   }
-  RedrawWindow(hwnd,nullptr,nullptr,RDW_INVALIDATE|RDW_NOERASE|RDW_ALLCHILDREN);
+  RedrawWindow(hwnd,nullptr,nullptr,RDW_INVALIDATE|RDW_NOERASE|
+               (state->layered ? RDW_NOCHILDREN : RDW_ALLCHILDREN));
 }
 
 static int RunSheet(HWND owner, const std::wstring& title,
@@ -1439,7 +1476,7 @@ static int RunSheet(HWND owner, const std::wstring& title,
     *anchor={left,top,left+width,top+height};
   }
   HWND hwnd =
-      CreateWindowExW(WS_EX_CONTROLPARENT | WS_EX_COMPOSITED, kDialogClass, title.c_str(),
+      CreateWindowExW(WS_EX_CONTROLPARENT | WS_EX_LAYERED, kDialogClass, title.c_str(),
                       WS_POPUP | WS_CLIPCHILDREN, left, top, width, height,
                       owner, nullptr, GetModuleHandleW(nullptr), &state);
   if (!hwnd) {
@@ -1451,14 +1488,10 @@ static int RunSheet(HWND owner, const std::wstring& title,
 
   BOOL dark_title = !state.light;
   DwmSetWindowAttribute(hwnd, 20, &dark_title, sizeof(dark_title));
-  const int diameter = Scale(state.dpi, state.corner);
-  HRGN shape =
-      ui::BezierRegion(0, 0, width, height, diameter, diameter);
-  if (shape && !SetWindowRgn(hwnd, shape, FALSE)) DeleteObject(shape);
   HFONT font = CreateFontW(
       -MulDiv(10, static_cast<int>(state.dpi), 72), 0, 0, 0, FW_NORMAL, FALSE,
       FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-      CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei");
+      ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei");
   state.font = font;
   for (size_t i = 0; i < fields->size(); ++i) {
     HWND label =
@@ -1614,6 +1647,16 @@ static int RunSheet(HWND owner, const std::wstring& title,
       SetWindowSubclass(box,CityListProc,1,reinterpret_cast<DWORD_PTR>(&state));
   }
   Layout(&state);
+  for (HWND child=GetWindow(hwnd,GW_CHILD); child; child=GetWindow(child,GW_HWNDNEXT)) {
+    wchar_t cls[32]{};
+    GetClassNameW(child,cls,ARRAYSIZE(cls));
+    if (!_wcsicmp(cls,L"BUTTON")) {
+      state.buttons.push_back(child);
+    } else if ((GetWindowLongPtrW(child,GWL_STYLE)&WS_VISIBLE) && !ui::RedirectNativeChild(child)) {
+      UseOpaqueSheet(state);
+      break;
+    }
+  }
   if (!state.controls.empty()) {
     if (!state.combo[0]) {
       SendMessageW(state.controls[0], EM_SETSEL, 0, -1);
@@ -1659,13 +1702,23 @@ static int RunSheet(HWND owner, const std::wstring& title,
   SetFocus(state.controls.empty()
                ? ((flags & MB_DEFMASK) ? state.cancel : state.ok)
                : state.controls[0]);
+  // 焦点落在独立编辑框时，系统可能只请求子窗口首绘。
+  RedrawWindow(hwnd,nullptr,nullptr,RDW_INVALIDATE|RDW_UPDATENOW|RDW_ALLCHILDREN);
   MSG msg{};
   while (IsWindow(hwnd)) {
     const BOOL result = GetMessageW(&msg, nullptr, 0, 0);
     if (result <= 0) {
+      // 宿主退出时同步销毁窗口，避免消息回调继续访问栈上的表单状态。
+      if (IsWindow(hwnd)) DestroyWindow(hwnd);
       if (result == 0) PostQuitMessage(static_cast<int>(msg.wParam));
       break;
     }
+    if (msg.message==WM_LBUTTONDOWN && state.keyboard_focus) {
+      state.keyboard_focus=false;
+      InvalidateRect(hwnd,nullptr,FALSE);
+    }
+    if (msg.message==WM_KEYDOWN && (msg.wParam==VK_TAB ||
+        (msg.wParam>=VK_LEFT && msg.wParam<=VK_DOWN))) state.keyboard_focus=true;
     if (state.city && msg.hwnd == state.list && msg.message == WM_LBUTTONUP && !GetPropW(state.list,L"DW.Thumb")) {
       auto hit = SendMessageW(state.list,LB_ITEMFROMPOINT,0,msg.lParam);
       RECT row{};

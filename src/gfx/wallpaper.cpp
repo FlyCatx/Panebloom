@@ -47,6 +47,15 @@ constexpr UINT kLiveMaxWidth = 960;
 constexpr UINT kLiveMaxHeight = 600;
 constexpr int64_t kLiveRetryIntervalMs = 1000;
 
+// 分数缩放下渲染窗口的边缘可能有一两个物理像素的舍入偏差。
+// 匹配后仍用显示器矩形作会话键，不能把跨屏窗口当作单屏壁纸。
+bool MatchesMonitor(const RECT& bounds, const RECT& monitor) {
+  return std::abs(bounds.left - monitor.left) <= 2 &&
+         std::abs(bounds.top - monitor.top) <= 2 &&
+         std::abs(bounds.right - monitor.right) <= 2 &&
+         std::abs(bounds.bottom - monitor.bottom) <= 2;
+}
+
 }  // namespace
 
 GlassEdgeWeights ComputeGlassEdgeWeights(float angle_degrees) {
@@ -706,13 +715,16 @@ bool WallpaperBackdrop::OpenLiveCapture() {
     return false;
   }
   for (const WallpaperHost& host : hosts) {
-    if(polling_rect_ && !EqualRect(&host.rect,polling_rect_))continue;
+    if (!polling_rect_ || !MatchesMonitor(host.rect, *polling_rect_)) continue;
+    const RECT monitor_rect = *polling_rect_;
     // 优先尝试壁纸宿主的 WGC 表面，仅在不可用时启用已验证的渲染子窗。
     fallback_window_ = IsWallpaperEngineRenderer(host) ? host.content : nullptr;
     for (HWND candidate : WallpaperCaptureCandidates(host)) {
       if (!capture_supported) break;
       // 视频宿主只尝试渲染子窗，无法获得 GPU 帧时仍可回退到原有壁纸兼容路径。
       if (fallback_window_ && host.class_name==L"WPEVideoWallpaper" && candidate!=fallback_window_)continue;
+      RECT bounds{};
+      if (!GetWindowRect(candidate, &bounds) || !MatchesMonitor(bounds, monitor_rect)) continue;
       auto capturer = std::make_unique<WallpaperFrameCapturer>();
       std::string error;
       if (!capturer->Open(candidate, device_->d3d_device(), &error)) {
@@ -720,16 +732,6 @@ bool WallpaperBackdrop::OpenLiveCapture() {
         live_error_ = error;
         continue;
       }
-      MONITORINFO info{};
-      info.cbSize = sizeof(info);
-      RECT monitor_rect{};
-      if (GetMonitorInfoW(MonitorFromWindow(candidate, MONITOR_DEFAULTTONEAREST), &info)) {
-        monitor_rect = info.rcMonitor;
-      } else {
-        monitor_rect = host.rect;
-      }
-      RECT bounds{};
-      if (!GetWindowRect(candidate, &bounds) || !EqualRect(&bounds, &monitor_rect)) continue;
       first_frame_deadline_ = now + 2000;
       live_capturer_ = std::move(capturer);
       live_window_ = candidate;
@@ -747,20 +749,14 @@ bool WallpaperBackdrop::OpenLiveCapture() {
       return true;
     }
     if (fallback_window_) {
-      MONITORINFO info{};
-      info.cbSize = sizeof(info);
-      if (GetMonitorInfoW(MonitorFromWindow(host.content, MONITOR_DEFAULTTONULL), &info) &&
-          EqualRect(&info.rcMonitor, &host.rect)) {
-        printed_window_ = host.content;
-        live_window_ = host.content;
-        live_monitor_rect_ = info.rcMonitor;
-        live_status_ = "connecting";
-        live_last_capture_ms_ = 0;
-        LogInfo("wallpaper.live.detected", {{"backend", "PrintWindow"},
-                                             {"class", Utf16ToUtf8(host.class_name)},
-                                             {"pid", std::to_string(host.process_id)}});
-        return true;
-      }
+      live_window_ = printed_window_ = fallback_window_;
+      live_monitor_rect_ = monitor_rect;
+      live_status_ = "connecting";
+      live_last_capture_ms_ = 0;
+      LogInfo("wallpaper.live.detected", {{"backend", "PrintWindow"},
+                                         {"class", Utf16ToUtf8(host.class_name)},
+                                         {"pid", std::to_string(host.process_id)}});
+      return true;
     }
   }
   live_status_ = "static";
@@ -953,7 +949,7 @@ bool WallpaperBackdrop::PollMonitor() {
   RECT current_rect{};
   if (live_window_ && (!IsWindowVisible(live_window_) ||
                       !GetWindowRect(live_window_, &current_rect) ||
-                      !EqualRect(&current_rect, &live_monitor_rect_))) {
+                      !MatchesMonitor(current_rect, live_monitor_rect_))) {
     const bool changed = live_active_;
     CloseLiveCapture();
     live_active_ = false;
@@ -1023,13 +1019,19 @@ bool WallpaperBackdrop::PollMonitor() {
     bool updated = false;
     const bool ok = live_capturer_->Poll(device_->immediate_context(), &texture, &width, &height,
                                           &updated, &error);
-    if (!ok || (!updated && !live_capturer_->frame_count() && now>=first_frame_deadline_)) {
+    // 首帧之后也可能因切换壁纸丢失帧源。只对已验证的渲染子窗切换后端，
+    // 其余静态或暂停中的壁纸保留最后一帧。
+    const bool stalled = !updated && (live_capturer_->frame_count() == 0
+        ? now >= first_frame_deadline_
+        : fallback_window_ && now - live_last_capture_ms_ >= 5000);
+    if (!ok || stalled) {
+      if (stalled) error = "wallpaper_frame_timeout";
       RECT bounds{};
       if (fallback_window_ && GetWindowRect(fallback_window_,&bounds) &&
-          EqualRect(&bounds,&live_monitor_rect_) && IsWindowVisible(fallback_window_)) {
+          MatchesMonitor(bounds,live_monitor_rect_) && IsWindowVisible(fallback_window_)) {
         live_capturer_.reset();
         live_window_ = printed_window_ = fallback_window_;
-        LogInfo("wallpaper.live.fallback",{{"backend","PrintWindow"}});
+        LogInfo("wallpaper.live.fallback",{{"backend","PrintWindow"},{"reason",error}});
         return false;
       }
       const bool changed = live_active_;

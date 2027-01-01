@@ -160,26 +160,20 @@ float ManagementWindow::RenderDesktopPage(ui::Canvas& canvas, const RectF& viewp
   const bool has_selection = HasWidget();
   const float actions_top = list_card.bottom - actions_height + 4.0f;
   const float button_gap = 6.0f;
-  const float button_width = (list_card.Width() - 24.0f - button_gap * 2.0f) / 3.0f;
-  const struct {
-    int id;
-    S label;
-  } action_buttons[] = {{kBtnShow, S::kBtnShow},   {kBtnHide, S::kBtnHide},
-                        {kBtnLocate, S::kBtnLocate}, {kBtnRename, S::kBtnRename},
-                        {kBtnDuplicate, S::kBtnDuplicate}, {kBtnRemove, S::kBtnRemove}};
-  for (int i = 0; i < 6; ++i) {
-    const int row = i / 3;
-    const int column = i % 3;
-    const RectF button{list_card.left + 12.0f + column * (button_width + button_gap),
-                       actions_top + row * 32.0f,
-                       list_card.left + 12.0f + column * (button_width + button_gap) +
-                           button_width,
-                       actions_top + row * 32.0f + 28.0f};
-    DrawActionButton(canvas, action_buttons[i].id, button, WF(action_buttons[i].label),
-                     action_buttons[i].id == kBtnRemove ? ui::ButtonKind::kDanger
-                                                        : ui::ButtonKind::kSecondary,
+  const bool visible = has_selection && host_->IsWidgetVisible(selected_widget_id_);
+  const auto action = [&](int id, S label, int row, int column, int columns) {
+    const float width = (list_card.Width() - 24.0f + button_gap) / columns - button_gap;
+    const float x = list_card.left + 12.0f + column * (width + button_gap);
+    const float y = actions_top + row * 32.0f;
+    DrawActionButton(canvas, id, {x, y, x + width, y + 28.0f}, WF(label),
+                     id == kBtnRemove ? ui::ButtonKind::kDanger : ui::ButtonKind::kSecondary,
                      !has_selection);
-  }
+  };
+  action(kBtnVisibility, visible ? S::kBtnHide : S::kBtnShow, 0, 0, 2);
+  action(kBtnLocate, S::kBtnLocate, 0, 1, 2);
+  action(kBtnRename, S::kBtnRename, 1, 0, 3);
+  action(kBtnDuplicate, S::kBtnDuplicate, 1, 1, 3);
+  action(kBtnRemove, S::kBtnRemove, 1, 2, 3);
 
   const float panel_left = list_card.right + kRowGap;
   const RectF panel{panel_left, viewport.top, viewport.right, viewport.bottom};

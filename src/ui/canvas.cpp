@@ -34,8 +34,9 @@ Canvas::Canvas(ID2D1RenderTarget* target, IDWriteFactory* dwrite, const Tokens& 
     : target_(target), dwrite_(dwrite), tokens_(tokens), geometry_cache_(nullptr) {
   Microsoft::WRL::ComPtr<ID2D1Factory> factory;
   if (target_) {
-    // 菜单、弹窗和工作区共用几何抗锯齿，文字模式由各自的渲染目标决定。
+    // 菜单、弹窗和工作区共用几何抗锯齿；透明图层使用灰度文字抗锯齿。
     target_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    target_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
     target_->GetFactory(&factory);
     geometry_cache_ = GeometryCache(factory.Get());
   }

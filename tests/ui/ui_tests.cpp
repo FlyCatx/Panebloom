@@ -514,6 +514,19 @@ TEST_CASE(BezierMaskAndSemanticSizes) {
   CHECK(PtInRegion(region,6,6));
   CHECK(ui::ContainsRoundedRect(160,100,24,6,6));
   CHECK(!ui::ContainsRoundedRect(160,100,24,1,1));
+  ui::CornerMask mask;
+  std::vector<uint32_t> pixels(160*100,0xffffffu);
+  mask.Apply(pixels.data(),160,100,48);
+  CHECK_EQ(pixels.front(),0u);
+  CHECK_EQ(pixels[80],0xffffffffu);
+  bool partial=false;
+  for (int y=0;y<24;++y) for (int x=0;x<24;++x) {
+    const auto color=pixels[y*160+x];
+    CHECK_EQ(color,pixels[(99-y)*160+159-x]);
+    CHECK_EQ(color,(color>>24)*0x01010101u);
+    if (color && color!=0xffffffffu) partial=true;
+  }
+  CHECK(partial);
   DeleteObject(region);
   ui::Typography type;
   CHECK_EQ(type.Size(14),type.body.size);
@@ -555,6 +568,7 @@ TEST_CASE(GeometryCacheReturnsSameGeometryForSameKey) {
   auto second = cache.Get(120.0f, 80.0f, 12.0f);
   CHECK(first != nullptr);
   CHECK(first.Get() == second.Get());
+  CHECK(first.Get() != cache.Get(120.1f, 80.0f, 12.0f).Get());
   CHECK(cache.Get(0.0f, 10.0f, 2.0f) == nullptr);
 }
 

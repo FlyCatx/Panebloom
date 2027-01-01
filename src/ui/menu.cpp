@@ -69,7 +69,7 @@ thread_local PopupMenu::GlassSource context_glass;
 thread_local std::function<MenuMaterial()> context_material;
 
 // 功能：使用每层最终的物理位置和圆角制作真实尺寸的折射图。
-// 在菜单打开时跨设备复制一次，滚动、悬停和键盘选择只重画前景。
+// 只在打开或壁纸更新时跨设备复制，滚动、悬停和键盘选择复用现有底图。
 ComPtr<ID2D1Bitmap> MenuBackdrop(const RECT& bounds, ID2D1RenderTarget* target,
                                 UINT dpi, float radius, MenuMaterial mode, const Color& fill) {
   if (!context_glass || !Window::shared_device || !Window::shared_device->d2d_device()) return {};
@@ -147,6 +147,11 @@ struct PopupMenu::Impl {
     bool mutable_rows = false, present = true;
     ComPtr<ID2D1Bitmap> backdrop;
     unsigned backdrop_retries = 0;
+    bool backdrop_pending = false;
+    void QueueBackdrop(UINT delay) {
+      if (!backdrop_pending)
+        backdrop_pending = SetTimer(hwnd, kGlassReadyTimer, delay, nullptr) != 0;
+    }
     ULONGLONG fadeStart = 0, fadeMs = 0;
     std::unique_ptr<Canvas> canvas;
     ~Level() {
@@ -202,7 +207,7 @@ struct PopupMenu::Impl {
   std::unique_ptr<Canvas> measure;
 
   static std::map<HWND, Impl*>* Registry() {
-    static std::map<HWND, Impl*> registry;
+    static thread_local std::map<HWND, Impl*> registry;
     return &registry;
   }
 
@@ -438,7 +443,7 @@ struct PopupMenu::Impl {
       level->backdrop = MenuBackdrop(level->window_px, level->target.Get(), level->dpi, radius, material, palette.card);
       // 宿主刚启动时静态壁纸可能仍在解码。让首帧立即显示，待壁纸就绪再替换底图。
       if (!preview && !level->backdrop && context_glass)
-        SetTimer(level->hwnd, kGlassReadyTimer, 120, nullptr);
+        level->QueueBackdrop(120);
     }
     if (preview) {
       level->present = false;
@@ -788,15 +793,19 @@ struct PopupMenu::Impl {
       }
       case WM_TIMER:
         if (wparam == kGlassReadyTimer) {
-          if (!level->backdrop && level->backdrop_retries < 4) {
-            ++level->backdrop_retries;
-            level->backdrop = MenuBackdrop(level->window_px, level->target.Get(), level->dpi, radius, material, palette.card);
-            if (level->backdrop) {
-              level->frames.clear();
-              Paint(*level);
-            }
+          KillTimer(hwnd, kGlassReadyTimer);
+          level->backdrop_pending = false;
+          auto next = MenuBackdrop(level->window_px, level->target.Get(), level->dpi,
+                                   radius, material, palette.card);
+          if (next) {
+            level->backdrop = std::move(next);
+            level->backdrop_retries = 0;
+            // 缓存帧包含底图，保留选中行和滚动位置，避免移入另一行时切回旧壁纸。
+            level->frames.clear();
+            Paint(*level);
+          } else if (!level->backdrop && ++level->backdrop_retries < 4) {
+            level->QueueBackdrop(120);
           }
-          if (level->backdrop || level->backdrop_retries >= 4) KillTimer(hwnd, kGlassReadyTimer);
           return 0;
         }
         if (wparam == kFadeTimer) {
@@ -1066,6 +1075,21 @@ PopupMenu::~PopupMenu() {
     if (!impl_->levels.empty()) impl_->CloseAll();
     delete impl_;
     impl_ = nullptr;
+  }
+}
+
+void PopupMenu::AppendWallpaperAreas(std::vector<RECT>& areas) {
+  for (const auto& [hwnd, menu] : *Impl::Registry()) {
+    if (menu->material == MenuMaterial::Solid || !IsWindowVisible(hwnd)) continue;
+    if (const auto* level = menu->FindLevel(hwnd)) areas.push_back(level->window_px);
+  }
+}
+
+void PopupMenu::RequestWallpaperFrames() {
+  // 不在每次通知时重置计时器，否则连续到帧会推迟刷新。关闭该层时 HWND 一并释放计时器。
+  for (const auto& [hwnd, menu] : *Impl::Registry()) {
+    if (menu->material == MenuMaterial::Solid || !IsWindowVisible(hwnd)) continue;
+    if (auto* level = menu->FindLevel(hwnd)) level->QueueBackdrop(30);
   }
 }
 

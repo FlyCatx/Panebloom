@@ -54,6 +54,9 @@ class PopupMenu {
   using GlassSource = std::function<Microsoft::WRL::ComPtr<ID2D1Bitmap1>(
       const RECT&, float, float, MenuMaterial, const Color&)>;
   static void SetContextGlass(GlassSource source, std::function<MenuMaterial()> material = {});
+  // 宿主在 UI 线程收集可见菜单的采样区域，壁纸变化后按层合并刷新。
+  static void AppendWallpaperAreas(std::vector<RECT>& areas);
+  static void RequestWallpaperFrames();
   int ShowContext(HWND owner, POINT screen_point, std::vector<MenuItem> items,
                   bool desktop_context = false);
   int Show(HWND owner, POINT screen_point, std::vector<MenuItem> items, bool dark,

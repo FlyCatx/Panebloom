@@ -1646,16 +1646,17 @@ void ManagementWindow::Activate(int id) {
   }
   switch (id) {
     case kOpenEditor:
-    case kOpenEditorHeader: OpenEditorShell(); return;
+    case kOpenEditorHeader:
+      ShowAlert(hwnd_, i18n::TW(S::kUiPlanned), i18n::TW(S::kNavEditor), MB_OK);
+      return;
     case kAddWidget: SetPage(1); return;
-    case kBtnShow:
-    case kBtnHide: {
+    case kBtnVisibility: {
       if (!HasWidget()) {
         SetStatus(WF(S::kStatusSelectWidget), true);
         return;
       }
       std::string error;
-      if (!host_->SetWidgetVisible(selected_widget_id_, id == kBtnShow, &error)) {
+      if (!host_->SetWidgetVisible(selected_widget_id_, !host_->IsWidgetVisible(selected_widget_id_), &error)) {
         SetStatusError(error);
       } else {
         SetStatus(WF(S::kStatusApplied));
@@ -2735,10 +2736,6 @@ void ManagementWindow::ExportDiagnostics() {
 void ManagementWindow::CopyDiagnostics() {
   host_->CopyDiagnostics();
   SetStatus(WF(S::kStatusApplied));
-}
-
-void ManagementWindow::OpenEditorShell() {
-  if (host_) host_->OpenEditorShell();
 }
 
 void ManagementWindow::ResetSelectedAppearance() {
