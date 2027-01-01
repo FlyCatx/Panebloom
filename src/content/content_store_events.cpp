@@ -1,3 +1,5 @@
+// 日程事件的增删改查。主要接口为 CollectAffectedDates、OriginalStartOf、HourMinute。
+#include "i18n/localization.h"
 #include <algorithm>
 #include <cstdio>
 #include <utility>
@@ -73,8 +75,9 @@ void FinishChange(ChangeSet* change, const Result& result, uint64_t revision,
 Result Store::ImportSchedule(const std::string& source, const std::vector<Event>& events) {
   if (!loaded_ || read_only_) return Fail(ResultCode::kInvalid, "read-only");
   if (events.empty() || calendar_.FindCategory(source)) return {};
-  CalendarCategory category{source, "导入的日程", "#C868ED", "imported"};
+  CalendarCategory category{source, i18n::T(i18n::S::kContentStoreEventsImportedEvents), "#C868ED", "imported"};
   std::string error;
+  if(source.starts_with("course-")){category.name="原课程表";category.source="local";}
   if (IdExists(source) || !ValidateCategory(category, &error) ||
       calendar_.categories.size() >= kMaxCategoryCount ||
       calendar_.events.size() + events.size() > kMaxEventCount)
@@ -96,22 +99,22 @@ Result Store::ImportSchedule(const std::string& source, const std::vector<Event>
 }
 
 Result Store::CreateCalendarEvent(const Event& event, std::string* id) {
-  if (!loaded_) return Fail(ResultCode::kInvalid, "内容库尚未加载");
-  if (read_only_) return Fail(ResultCode::kInvalid, "内容库为只读");
+  if (!loaded_) return Fail(ResultCode::kInvalid, i18n::T(i18n::S::kContentStoreEventsLibraryNotLoaded));
+  if (read_only_) return Fail(ResultCode::kInvalid, i18n::T(i18n::S::kContentStoreEventsReadOnlyLibrary));
   std::string reason;
   Event stored = event;
   stored.id = event.id.empty() ? NewId("event-") : event.id;
   if (!ValidateEvent(stored, &reason)) return Fail(ResultCode::kInvalid, reason);
   if (calendar_.events.size() >= kMaxEventCount) {
-    return Fail(ResultCode::kLimit, "事件数量超过上限");
+    return Fail(ResultCode::kLimit, i18n::T(i18n::S::kContentStoreEventsTooManyEvents));
   }
   if (!calendar_.FindCategory(event.calendar_id)) {
-    return Fail(ResultCode::kNotFound, "事件所属分类不存在");
+    return Fail(ResultCode::kNotFound, i18n::T(i18n::S::kContentStoreEventsCategoryMissing));
   }
 
   // IdExists 只覆盖 notes/lists/tasks/trash，必须同时查日历自己的 ID 空间。
   if (calendar_.FindEvent(stored.id) || IdExists(stored.id)) {
-    return Fail(ResultCode::kConflict, "事件 ID 已存在");
+    return Fail(ResultCode::kConflict, i18n::T(i18n::S::kContentStoreEventsDuplicateEventId));
   }
   stored.revision = 1;
   stored.updated_at = NowUnixMs();
@@ -133,19 +136,19 @@ Result Store::CreateCalendarEvent(const Event& event, std::string* id) {
 
 Result Store::UpdateEvent(const std::string& id, uint64_t expected_revision,
                           const Event& event) {
-  if (!loaded_) return Fail(ResultCode::kInvalid, "内容库尚未加载");
-  if (read_only_) return Fail(ResultCode::kInvalid, "内容库为只读");
+  if (!loaded_) return Fail(ResultCode::kInvalid, i18n::T(i18n::S::kContentStoreEventsLibraryNotLoaded));
+  if (read_only_) return Fail(ResultCode::kInvalid, i18n::T(i18n::S::kContentStoreEventsReadOnlyLibrary));
   Event* existing = calendar_.FindEvent(id);
-  if (!existing) return Fail(ResultCode::kNotFound, "事件不存在");
+  if (!existing) return Fail(ResultCode::kNotFound, i18n::T(i18n::S::kContentStoreEventsEventNotFound));
   if (expected_revision != 0 && existing->revision != expected_revision) {
-    return Fail(ResultCode::kConflict, "事件已被其他视图修改");
+    return Fail(ResultCode::kConflict, i18n::T(i18n::S::kContentStoreEventsEventChangedInAnotherView));
   }
   std::string reason;
   Event stored = event;
   stored.id = event.id.empty() ? NewId("event-") : event.id;
   if (!ValidateEvent(stored, &reason)) return Fail(ResultCode::kInvalid, reason);
   if (!calendar_.FindCategory(event.calendar_id)) {
-    return Fail(ResultCode::kNotFound, "事件所属分类不存在");
+    return Fail(ResultCode::kNotFound, i18n::T(i18n::S::kContentStoreEventsCategoryMissing));
   }
 
   const std::string previous_start = existing->start_local;
@@ -184,11 +187,19 @@ Result Store::UpdateEvent(const std::string& id, uint64_t expected_revision,
 }
 
 Result Store::DeleteEvent(const std::string& id) {
-  if (!loaded_) return Fail(ResultCode::kInvalid, "内容库尚未加载");
-  if (read_only_) return Fail(ResultCode::kInvalid, "内容库为只读");
+  auto status=StageDeletion(id);
+  if(!status.ok())return status;
+  auto result=Commit();
+  FinishChange(&last_change_,result,revision_,saved_revision_);
+  return result;
+}
+
+Result Store::StageDeletion(const std::string& id) {
+  if (!loaded_) return Fail(ResultCode::kInvalid, i18n::T(i18n::S::kContentStoreEventsLibraryNotLoaded));
+  if (read_only_) return Fail(ResultCode::kInvalid, i18n::T(i18n::S::kContentStoreEventsReadOnlyLibrary));
   const auto found = std::find_if(calendar_.events.begin(), calendar_.events.end(),
                                   [&id](const Event& event) { return event.id == id; });
-  if (found == calendar_.events.end()) return Fail(ResultCode::kNotFound, "事件不存在");
+  if (found == calendar_.events.end()) return Fail(ResultCode::kNotFound, i18n::T(i18n::S::kContentStoreEventsEventNotFound));
 
   const Event removed = *found;
   // 系列例外随系列一起进回收站 payload，恢复后不会留下孤立实例。
@@ -208,7 +219,7 @@ Result Store::DeleteEvent(const std::string& id) {
     }
     cJSON_Delete(root);
   }
-  if (payload_text.empty()) return Fail(ResultCode::kSaveFailed, "无法序列化被删除的事件");
+  if (payload_text.empty()) return Fail(ResultCode::kSaveFailed, i18n::T(i18n::S::kContentStoreEventsCannotSerializeDeletedEvent));
 
   ++revision_;
   calendar_.events.erase(found);
@@ -230,20 +241,62 @@ Result Store::DeleteEvent(const std::string& id) {
   last_change_.affected_ids.push_back(id);
   CollectAffectedDates(removed, &last_change_.affected_dates);
 
-  const Result result = Commit();
-  FinishChange(&last_change_, result, revision_, saved_revision_);
-  return result;
+  return {};
+}
+
+// 将整个课表的课程送入回收站。序列化失败则撤销尚未提交的删除。
+Result Store::DeleteTimetable(const std::string& id){
+ const auto* cat=calendar_.FindCategory(id);
+ if(!loaded_||read_only_||!id.starts_with("course-")||!cat||!cat->writable)return Fail(ResultCode::kInvalid,"课表不可删除");
+ auto before=calendar_;auto rev=revision_;auto count=trash_.size();auto change=last_change_;
+ for(auto& e:before.events)if(e.calendar_id==id){
+ auto r=StageDeletion(e.id);
+ if(!r.ok()){calendar_=std::move(before);revision_=rev;trash_.resize(count);last_change_=change;return r;}
+ }
+ return DeleteCategory(id);
+}
+
+// 每个时段一个周重复系列。未勾选的周用取消例外表示，日历和提醒共用规则。
+Result Store::CreateCourseSlots(std::vector<Event> batch,const std::vector<std::string>& skipped){
+ if(!loaded_||read_only_||batch.empty()||batch.size()>16||skipped.size()>60||
+ calendar_.events.size()+batch.size()>kMaxEventCount||calendar_.exceptions.size()+batch.size()*skipped.size()>kMaxExceptionCount)
+ return Fail(ResultCode::kLimit,"无法写入课表或已超出容量");
+ std::vector<EventException> exclusions;
+ auto group=NewId("lesson-");
+ size_t index=0;
+ for(auto& event:batch){
+ auto* category=calendar_.FindCategory(event.calendar_id);
+ if(!category||!category->writable||!event.calendar_id.starts_with("course-"))return Fail(ResultCode::kInvalid,"无效课表");
+ event.id=group+"-"+std::to_string(index++);
+ event.revision=1;event.created_at=event.updated_at=NowUnixMs();
+ std::string reason;
+ if(IdExists(event.id)||!ValidateEvent(event,&reason)||event.course_file.size()>4096||event.course_color.size()>7)return Fail(ResultCode::kInvalid,reason);
+ calendar::Date day{};
+ if(!calendar::ParseDate(event.start_local.substr(0,10),&day))return Fail(ResultCode::kInvalid,"无效上课日期");
+ for(auto& monday:skipped){
+ calendar::Date week{};
+ if(!calendar::ParseDate(monday,&week))return Fail(ResultCode::kInvalid,"无效周次");
+ auto original=calendar::FormatDate(calendar::AddDays(week,calendar::DayOfWeekMonday(day)));
+ if(original<event.start_local.substr(0,10)||original>event.repeat.until)continue;
+ EventException ex;ex.series_id=event.id;ex.cancelled=true;ex.original_local_start=original+event.start_local.substr(10);ex.revision=1;
+ exclusions.push_back(ex);
+ }
+ }
+ last_change_={};last_change_.operation_id=NewId("op-");
+ for(auto& e:batch){last_change_.affected_ids.push_back(e.id);CollectAffectedDates(e,&last_change_.affected_dates);calendar_.events.push_back(std::move(e));}
+ calendar_.exceptions.insert(calendar_.exceptions.end(),exclusions.begin(),exclusions.end());
+ ++revision_;auto result=Commit();FinishChange(&last_change_,result,revision_,saved_revision_);return result;
 }
 
 Result Store::SetEventDone(const std::string& id, const std::string& occurrence_key,
                            bool done) {
-  if (!loaded_) return Fail(ResultCode::kInvalid, "内容库尚未加载");
-  if (read_only_) return Fail(ResultCode::kInvalid, "内容库为只读");
+  if (!loaded_) return Fail(ResultCode::kInvalid, i18n::T(i18n::S::kContentStoreEventsLibraryNotLoaded));
+  if (read_only_) return Fail(ResultCode::kInvalid, i18n::T(i18n::S::kContentStoreEventsReadOnlyLibrary));
   const Event* event = calendar_.FindEvent(id);
-  if (!event) return Fail(ResultCode::kNotFound, "事件不存在");
+  if (!event) return Fail(ResultCode::kNotFound, i18n::T(i18n::S::kContentStoreEventsEventNotFound));
   const CalendarCategory* category = calendar_.FindCategory(event->calendar_id);
   if (category && !category->writable) {
-    return Fail(ResultCode::kInvalid, "只读来源不能标记完成");
+    return Fail(ResultCode::kInvalid, i18n::T(i18n::S::kContentStoreEventsReadOnlyEvent));
   }
 
   const std::string original_start = OriginalStartOf(*event, occurrence_key);
@@ -283,21 +336,21 @@ Result Store::SetEventDone(const std::string& id, const std::string& occurrence_
 
 Result Store::MoveEventOccurrence(const std::string& id, const std::string& occurrence_key,
                                   const std::string& new_start_local) {
-  if (!loaded_) return Fail(ResultCode::kInvalid, "内容库尚未加载");
-  if (read_only_) return Fail(ResultCode::kInvalid, "内容库为只读");
+  if (!loaded_) return Fail(ResultCode::kInvalid, i18n::T(i18n::S::kContentStoreEventsLibraryNotLoaded));
+  if (read_only_) return Fail(ResultCode::kInvalid, i18n::T(i18n::S::kContentStoreEventsReadOnlyLibrary));
   const Event* event = calendar_.FindEvent(id);
-  if (!event) return Fail(ResultCode::kNotFound, "事件不存在");
+  if (!event) return Fail(ResultCode::kNotFound, i18n::T(i18n::S::kContentStoreEventsEventNotFound));
   const CalendarCategory* category = calendar_.FindCategory(event->calendar_id);
   if (category && !category->writable) {
-    return Fail(ResultCode::kInvalid, "只读来源不能改期");
+    return Fail(ResultCode::kInvalid, i18n::T(i18n::S::kContentStoreEventsCannotRescheduleReadOnlyEvent));
   }
   const LocalSpan span = EventLocalSpan(*event);
-  if (!span.valid) return Fail(ResultCode::kInvalid, "事件时段非法");
+  if (!span.valid) return Fail(ResultCode::kInvalid, i18n::T(i18n::S::kContentStoreEventsInvalidEventTimes));
 
   calendar::Date moved_date;
   int moved_minute = 0;
   if (!ParseStart(new_start_local, &moved_date, &moved_minute)) {
-    return Fail(ResultCode::kInvalid, "新的开始时间格式非法");
+    return Fail(ResultCode::kInvalid, i18n::T(i18n::S::kContentStoreEventsInvalidStart));
   }
 
   // 只移动起点，时长保持不变；结束按同一时长推算。
@@ -344,18 +397,18 @@ Result Store::MoveEventOccurrence(const std::string& id, const std::string& occu
 // ---- 分类 -----------------------------------------------------------------
 
 Result Store::CreateCategory(const CalendarCategory& category, std::string* id) {
-  if (!loaded_) return Fail(ResultCode::kInvalid, "内容库尚未加载");
-  if (read_only_) return Fail(ResultCode::kInvalid, "内容库为只读");
+  if (!loaded_) return Fail(ResultCode::kInvalid, i18n::T(i18n::S::kContentStoreEventsLibraryNotLoaded));
+  if (read_only_) return Fail(ResultCode::kInvalid, i18n::T(i18n::S::kContentStoreEventsReadOnlyLibrary));
   std::string reason;
   CalendarCategory stored = category;
   stored.id = category.id.empty() ? NewId("cat-") : category.id;
   if (!ValidateCategory(stored, &reason)) return Fail(ResultCode::kInvalid, reason);
   if (calendar_.categories.size() >= kMaxCategoryCount) {
-    return Fail(ResultCode::kLimit, "分类数量超过上限");
+    return Fail(ResultCode::kLimit, i18n::T(i18n::S::kContentStoreEventsTooManyCategories));
   }
 
   if (calendar_.FindCategory(stored.id) || IdExists(stored.id)) {
-    return Fail(ResultCode::kConflict, "分类 ID 已存在");
+    return Fail(ResultCode::kConflict, i18n::T(i18n::S::kContentStoreEventsDuplicateCategoryId));
   }
 
   ++revision_;
@@ -370,14 +423,14 @@ Result Store::CreateCategory(const CalendarCategory& category, std::string* id) 
 }
 
 Result Store::UpdateCategory(const std::string& id, const CalendarCategory& category) {
-  if (!loaded_) return Fail(ResultCode::kInvalid, "内容库尚未加载");
-  if (read_only_) return Fail(ResultCode::kInvalid, "内容库为只读");
+  if (!loaded_) return Fail(ResultCode::kInvalid, i18n::T(i18n::S::kContentStoreEventsLibraryNotLoaded));
+  if (read_only_) return Fail(ResultCode::kInvalid, i18n::T(i18n::S::kContentStoreEventsReadOnlyLibrary));
   CalendarCategory* existing = nullptr;
   for (CalendarCategory& candidate : calendar_.categories) {
     if (candidate.id == id) existing = &candidate;
   }
-  if (!existing) return Fail(ResultCode::kNotFound, "分类不存在");
-  if (!existing->writable) return Fail(ResultCode::kInvalid, "只读来源不能修改");
+  if (!existing) return Fail(ResultCode::kNotFound, i18n::T(i18n::S::kContentStoreEventsCategoryMissing2));
+  if (!existing->writable) return Fail(ResultCode::kInvalid, i18n::T(i18n::S::kContentStoreEventsCannotEditReadOnlySource));
   std::string reason;
   CalendarCategory stored = category;
   stored.id = category.id.empty() ? NewId("cat-") : category.id;
@@ -399,18 +452,18 @@ Result Store::UpdateCategory(const std::string& id, const CalendarCategory& cate
 }
 
 Result Store::DeleteCategory(const std::string& id) {
-  if (!loaded_) return Fail(ResultCode::kInvalid, "内容库尚未加载");
-  if (read_only_) return Fail(ResultCode::kInvalid, "内容库为只读");
+  if (!loaded_) return Fail(ResultCode::kInvalid, i18n::T(i18n::S::kContentStoreEventsLibraryNotLoaded));
+  if (read_only_) return Fail(ResultCode::kInvalid, i18n::T(i18n::S::kContentStoreEventsReadOnlyLibrary));
   const auto found = std::find_if(calendar_.categories.begin(), calendar_.categories.end(),
                                   [&id](const CalendarCategory& category) {
                                     return category.id == id;
                                   });
-  if (found == calendar_.categories.end()) return Fail(ResultCode::kNotFound, "分类不存在");
-  if (!found->writable) return Fail(ResultCode::kInvalid, "只读来源不能删除");
+  if (found == calendar_.categories.end()) return Fail(ResultCode::kNotFound, i18n::T(i18n::S::kContentStoreEventsCategoryMissing2));
+  if (!found->writable) return Fail(ResultCode::kInvalid, i18n::T(i18n::S::kContentStoreEventsCannotDeleteReadOnlySource));
   for (const Event& event : calendar_.events) {
     if (event.calendar_id == id) {
       // 有事件的分类不允许直接删除，避免产生孤儿事件；由调用方先迁移或删除事件。
-      return Fail(ResultCode::kConflict, "分类下仍有事件");
+      return Fail(ResultCode::kConflict, i18n::T(i18n::S::kContentStoreEventsCategoryStillInUse));
     }
   }
 
@@ -427,23 +480,23 @@ Result Store::DeleteCategory(const std::string& id) {
 // ---- 回收站恢复 ------------------------------------------------------------
 
 Result Store::RestoreEventFromTrash(const std::string& trash_id, std::string* restored_id) {
-  if (!loaded_) return Fail(ResultCode::kInvalid, "内容库尚未加载");
-  if (read_only_) return Fail(ResultCode::kInvalid, "内容库为只读");
+  if (!loaded_) return Fail(ResultCode::kInvalid, i18n::T(i18n::S::kContentStoreEventsLibraryNotLoaded));
+  if (read_only_) return Fail(ResultCode::kInvalid, i18n::T(i18n::S::kContentStoreEventsReadOnlyLibrary));
   const TrashEntry* entry = FindTrash(trash_id);
-  if (!entry || entry->kind != "event") return Fail(ResultCode::kNotFound, "回收站条目不存在");
+  if (!entry || entry->kind != "event") return Fail(ResultCode::kNotFound, i18n::T(i18n::S::kContentStoreEventsTrashItemMissing));
 
   json::Limits limits;
   limits.max_bytes = kMaxFileBytes;
   json::Document document;
   std::string parse_error;
   if (!json::Document::Parse(entry->payload, limits, &document, &parse_error)) {
-    return Fail(ResultCode::kInvalid, "回收站事件数据损坏: " + parse_error);
+    return Fail(ResultCode::kInvalid, i18n::T(i18n::S::kContentStoreEventsInvalidEventInTrash) + parse_error);
   }
   CalendarContent recovered;
   if (!ParseCalendarContent(document.root(), &recovered, &parse_error)) {
-    return Fail(ResultCode::kInvalid, "回收站事件无法恢复: " + parse_error);
+    return Fail(ResultCode::kInvalid, i18n::T(i18n::S::kContentStoreEventsCannotRestoreEvent) + parse_error);
   }
-  if (recovered.events.empty()) return Fail(ResultCode::kInvalid, "回收站条目不含事件");
+  if (recovered.events.empty()) return Fail(ResultCode::kInvalid, i18n::T(i18n::S::kContentStoreEventsNoEventInTrash));
 
   // 分类被删除时落到第一个可写分类，并在结果里保留可定位的说明，不静默丢弃事件。
   std::string fallback;
@@ -456,7 +509,7 @@ Result Store::RestoreEventFromTrash(const std::string& trash_id, std::string* re
   for (Event& event : recovered.events) {
     if (IdExists(event.id)) return Fail(ResultCode::kConflict, "event id already in use");
     if (calendar_.FindCategory(event.calendar_id)) continue;
-    if (fallback.empty()) return Fail(ResultCode::kInvalid, "没有可用的日历分类");
+    if (fallback.empty()) return Fail(ResultCode::kInvalid, i18n::T(i18n::S::kContentStoreEventsNoCalendarCategory));
     event.calendar_id = fallback;
   }
 

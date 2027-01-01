@@ -6,7 +6,7 @@
 #include <cmath>
 #include <string>
 
-#include "app/widget_metrics.h"
+#include "widget/widget_metrics.h"
 #include "support/test_harness.h"
 
 using namespace dw;

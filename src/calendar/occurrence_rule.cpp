@@ -113,7 +113,7 @@ bool ParseRecurrenceText(const std::string& text, Recurrence* rule) {
   Recurrence parsed;
   std::string body = text;
   // 尾部修饰：;until=YYYY-MM-DD、;count=N，可同时出现。
-  size_t semicolon = body.find(';');
+  size_t semicolon = body.rfind(';');
   while (semicolon != std::string::npos) {
     const std::string tail = body.substr(semicolon + 1);
     body = body.substr(0, semicolon);
@@ -128,7 +128,7 @@ bool ParseRecurrenceText(const std::string& text, Recurrence* rule) {
     } else {
       return false;
     }
-    semicolon = body.find(';');
+    semicolon = body.rfind(';');
   }
 
   if (body.empty() || body == "none") {

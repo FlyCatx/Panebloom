@@ -1,3 +1,5 @@
+// 宿主图片异步解码与设备位图缓存。主要接口为 HostImageCache::Start、HostImageCache::Stop、HostImageCache::Request。
+#include "i18n/localization.h"
 #include "gfx/host_image_cache.h"
 
 #include <wincodec.h>
@@ -30,12 +32,12 @@ bool HostImageCache::Start(Callback callback, std::string* error) {
     thread_ = std::thread([this] { Run(); });
   } catch (...) {
     running_ = false;
-    if (error) *error = "无法启动图片解码线程";
+    if (error) *error = i18n::T(i18n::S::kImageDecodeThread);
     return false;
   }
   if (!thread_.joinable()) {
     running_ = false;
-    if (error) *error = "无法启动图片解码线程";
+    if (error) *error = i18n::T(i18n::S::kImageDecodeThread);
     return false;
   }
   return true;

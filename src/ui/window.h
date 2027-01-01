@@ -1,3 +1,4 @@
+// 自绘顶层窗口与消息处理。窗口类共享进程图标，图标由系统管理。主要接口为 RefreshOpenWindows、Create、Destroy。
 #pragma once
 
 #include <windows.h>
@@ -20,6 +21,40 @@
 
 namespace dw::ui {
 
+// 功能：同一 UI 线程的窗口移动只保留一笔待绘请求。坐标由绘制时的 HWND 提供。
+// 由窗口拥有，失效、退出移动和销毁时撤销一次性补帧，避免最后一次移动丢失。
+class MoveFrames {
+ public:
+  static constexpr UINT_PTR kTimer=0x9402;
+  void Request(HWND hwnd) {
+    if(queued_)return;
+    if(painted_ && GetTickCount64()-painted_<8) {
+      if(timer_ || (timer_=SetTimer(hwnd,kTimer,USER_TIMER_MINIMUM,nullptr)!=0))return;
+    }
+    Queue(hwnd);
+  }
+  void OnTimer(HWND hwnd) {
+    if(timer_)Queue(hwnd);
+  }
+  void Painted(HWND hwnd) {
+    Reset(hwnd);
+    painted_=GetTickCount64();
+  }
+  void Reset(HWND hwnd) {
+    if(timer_ && hwnd)KillTimer(hwnd,kTimer);
+    timer_=queued_=false;
+    painted_=0;
+  }
+ private:
+  void Queue(HWND hwnd) {
+    if(timer_)KillTimer(hwnd,kTimer);
+    timer_=false;
+    queued_=InvalidateRect(hwnd,nullptr,FALSE)!=FALSE;
+  }
+  bool timer_=false,queued_=false;
+  ULONGLONG painted_=0;
+};
+
 // 功能：管理系统/编辑器窗口的非客户区、D2D 合成目标、DPI 和红黄绿按钮。
 // 生命周期：派生类必须先调用 Create；窗口销毁时基类释放 DirectComposition 目标与缓存。
 // 线程：全部方法只能在创建窗口的 UI 线程调用。
@@ -32,13 +67,19 @@ class Window : public AccessibleHost {
     int height_dip = 760;
     int min_width_dip = 800;
     int min_height_dip = 560;
+    bool double_click = false;
     bool close_hides = false;
     bool inset_sidebar = false;
     bool tiling = true;
     gfx::RenderDevice* render_device = nullptr;
     std::filesystem::path tokens_path;
+    // 原生子控件需要 GDI 重定向位图，独立的所有者弹窗无需开启。
+    bool native_children = false;
   };
 
+  inline static gfx::RenderDevice* shared_device=nullptr;
+  inline static bool (*wallpaper)(ID2D1RenderTarget*,HWND,float)=nullptr;
+  static void RefreshOpenWindows();
   Window();
   virtual ~Window();
   Window(const Window&) = delete;
@@ -55,6 +96,9 @@ class Window : public AccessibleHost {
   const char* backend_name() const;
 
   void Invalidate();
+  // 同线程弹窗以已绘制帧序号判断是否需要重新取样。
+  void MarkWallpaperUsed() { uses_wallpaper_=true; }
+  bool NeedsWallpaperFrame() const { return uses_wallpaper_; }
   void SetTitle(const std::wstring& title);
   void SetTheme(ThemePreference preference, const std::string& accent_hex);
 
@@ -74,6 +118,7 @@ class Window : public AccessibleHost {
   virtual bool CanTile() const { return true; }
   void DrawTileMenu(Canvas& canvas,int hot);
   void WindowAction(ChromeAction action) { PerformChromeAction(action); }
+  virtual void OnLocaleChanged() { OnResize(); }
   virtual void OnResize() {}
   virtual void OnMinimized() {}
   virtual void OnRestored() {}
@@ -126,8 +171,8 @@ class Window : public AccessibleHost {
   }
 
   void SetMinimumSize(int width_dip, int height_dip);
-  // 功能：为离屏验收渲染设置逻辑尺寸；正常绘制路径会在 WM_SIZE/WM_PAINT 中覆盖。
-  void SetCaptureLayout(float width_dip, float height_dip);
+  // 在派发尺寸事件、绘制窗口或离屏截图前，同步标题栏与客户区的逻辑边界。
+  void UpdateClientLayout(float width_dip, float height_dip);
   bool ComposeFrame(const gfx::Surface::DrawCallback& callback, std::string* error);
   bool CaptureFrame(std::vector<uint8_t>* pixels, UINT* width, UINT* height,
                     std::string* error);
@@ -141,12 +186,16 @@ class Window : public AccessibleHost {
   void ReleaseRenderer();
   void PaintFrame();
   void ResizeRenderer();
+  void ClipFrame();
+  int clip_width_ = -1, clip_height_ = -1, clip_radius_ = -1;
   void UpdateCursor();
   void PerformChromeAction(ChromeAction action);
   float ToDipX(int px) const;
   float ToDipY(int px) const;
   int ToPx(float dip) const;
 
+  bool fullscreen_=false;
+  WINDOWPLACEMENT previous_{};
   bool tile_open_=false;
   int tile_hot_=-1;
   int tile_pressed_=-1;
@@ -176,6 +225,15 @@ class Window : public AccessibleHost {
   ChromeAction hot_action_ = ChromeAction::kNone;
   ChromeAction pressed_action_ = ChromeAction::kNone;
   bool created_ = false;
+  bool uses_wallpaper_=false;
+  bool in_move_loop_=false;
+  Microsoft::WRL::ComPtr<ID2D1Bitmap> move_content_;
+  Canvas::RailBackdrop move_rail_;
+  MoveFrames move_frames_;
+  bool content_dirty_=true;
+  uint64_t renderer_generation_=0;
+  UINT renderer_width_=0,renderer_height_=0;
+  float renderer_dpi_=0;
   bool painting_ = false;
 };
 

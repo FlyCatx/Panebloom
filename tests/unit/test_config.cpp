@@ -101,6 +101,7 @@ TEST_CASE(ConfigSerializesNewWidgetTypesAndRoundTrips) {
   source.widgets[4].background_opacity = 0.5;
   source.widgets[4].text_color = "#F0F0F0FF";
   config::Widget weather;
+  weather.card_style = "mono";
   weather.id = "weather-home";
   weather.type = config::WidgetType::kWeather;
   weather.type_name = "weather";
@@ -118,6 +119,7 @@ TEST_CASE(ConfigSerializesNewWidgetTypesAndRoundTrips) {
   const config::LoadResult reloaded =
       config::Load(directory, SourceDir() / "schemas", &roundtrip);
   CHECK(reloaded.ok);
+  CHECK_EQ(roundtrip.FindWidget("weather-home")->card_style,std::string("mono"));
   CHECK_EQ(roundtrip.widgets.size(), source.widgets.size());
   CHECK_EQ(roundtrip.FindWidget("note-welcome")->display_name, std::string("工作便签"));
   CHECK_EQ(roundtrip.FindWidget("note-welcome")->note_id, std::string("note-1"));

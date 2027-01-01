@@ -8,6 +8,9 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include <memory>
+#include <functional>
+#include <span>
 
 namespace dw::gfx {
 
@@ -30,12 +33,26 @@ std::vector<WallpaperHost> FindWallpaperHosts();
 
 // 在后台工作线程读取已确认的 Wallpaper Engine 渲染 HWND，并返回降采样像素。
 struct PrintedWallpaperFrame {
-  std::vector<uint8_t> pixels;
+  const uint8_t* pixels = nullptr;
+  uint64_t fingerprint = 0;
   UINT width = 0;
   UINT height = 0;
+  ID3D11Texture2D* surface = nullptr;
 };
 bool IsWallpaperEngineRenderer(const WallpaperHost& host);
-PrintedWallpaperFrame PrintWallpaperFrame(HWND content);
+// 每个宿主独享一条后台线程。Poll 返回的视图仅在下次 Request 前有效。
+class WallpaperPrintStream {
+ public:
+  WallpaperPrintStream(HWND content, ID3D11Device* device, std::function<void()> notify);
+  ~WallpaperPrintStream();
+  WallpaperPrintStream(const WallpaperPrintStream&) = delete;
+  WallpaperPrintStream& operator=(const WallpaperPrintStream&) = delete;
+  bool Poll(PrintedWallpaperFrame* frame);
+  void Request();
+ private:
+  struct State;
+  std::shared_ptr<State> state_;
+};
 
 // 功能：该宿主可尝试捕获的窗口链：内容窗口及其每一级父窗口（去重，直至顶层）。
 // Windows.Graphics.Capture 对子窗口和部分外壳窗口可能拒绝，调用方按顺序尝试。
@@ -100,7 +117,7 @@ class WallpaperFrameDownsampler {
 
 // 功能：对一帧像素做轻量内容指纹（固定网格采样）。用于区分“动态壁纸产生
 // 了新画面”和“同一帧被重复回传”，避免静止画面持续重绘。
-uint64_t FrameFingerprint(const std::vector<uint8_t>& pixels, UINT width, UINT height,
+uint64_t FrameFingerprint(std::span<const uint8_t> pixels, UINT width, UINT height,
                           UINT pitch);
 
 }  // namespace dw::gfx

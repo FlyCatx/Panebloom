@@ -1,4 +1,8 @@
+// 组件设置字段与默认值。主要接口为 Build、ParseNumber、FormatNumber。
+#include "i18n/localization.h"
 #include "widget/widget_settings.h"
+#include "widget/offline_translation.h"
+#include <algorithm>
 
 #include <algorithm>
 #include <cmath>
@@ -14,6 +18,8 @@
 namespace dw::widget {
 namespace {
 
+const char* const kLanguages[]={"中文","English","Français","Deutsch","Français → English","Deutsch → English"};
+const char* const kTranslateModes[]={"dictionary","offline","model"};
 const char* const kGlassModes[] = {"glass", "plain"};
 const char* const kFitModes[] = {"cover", "contain", "stretch"};
 const char* const kToggleKinds[] = {"mute", "volume", "wifi", "bluetooth", "brightness"};
@@ -25,6 +31,8 @@ std::vector<Field> Build(config::WidgetType type) {
     case config::WidgetType::kDice:
       return {{"count", i18n::S::kFieldCount, FieldType::kNumber, 1, 6, 8, nullptr, 0},
               {"sides", i18n::S::kFieldSides, FieldType::kNumber, 2, 100, 8, nullptr, 0}};
+    case config::WidgetType::kOrganizer:
+      return {{"title",i18n::S::kNoteTitleLabel,FieldType::kText,0,0,96,nullptr,0}};
     case config::WidgetType::kGoal:
       return {{"title", i18n::S::kNoteTitleLabel, FieldType::kText, 0, 0, 64, nullptr, 0},
               {"target", i18n::S::kFieldTarget, FieldType::kNumber, 1, 1000000, 16, nullptr, 0},
@@ -44,8 +52,9 @@ std::vector<Field> Build(config::WidgetType type) {
                FieldType::kBool, 0, 0, 8, nullptr, 0}};
     case config::WidgetType::kGlass:
       return {{"mode", i18n::S::kGlassMode, FieldType::kChoice, 0, 0, 16, kGlassModes, 2, "glass"},
-              {"blur", i18n::S::kGlassBlur, FieldType::kNumber, 0, 48, 8, nullptr, 0, "18"},
+              {"blur", i18n::S::kGlassBlur, FieldType::kNumber, 0, 48, 8, nullptr, 0, "5"},
               {"tint", i18n::S::kGlassTint, FieldType::kNumber, 0, 0.9, 8, nullptr, 0, "0.18"},
+              {"band_dip", i18n::S::kGlassBand, FieldType::kNumber, 16, 20, 8, nullptr, 0, "18"},
               {"refraction", i18n::S::kGlassRefraction, FieldType::kNumber, 0, 48, 8, nullptr, 0, "20"},
               {"ior", i18n::S::kGlassIor, FieldType::kNumber, 1.0, 2.0, 8, nullptr, 0, "1.7"},
               {"dispersion", i18n::S::kGlassDispersion, FieldType::kNumber, 0, 8, 8, nullptr, 0, "1.0"},
@@ -67,7 +76,8 @@ std::vector<Field> Build(config::WidgetType type) {
     case config::WidgetType::kSearch:
       return {{"query", i18n::S::kFieldQuery, FieldType::kText, 0, 0, 64, nullptr, 0}};
     case config::WidgetType::kTranslate:
-      return {{"target", i18n::S::kFieldLanguage, FieldType::kText, 0, 0, 24, nullptr, 0},
+      return {{"engine",i18n::S::kFieldMode,FieldType::kChoice,0,0,16,kTranslateModes,3,"offline"},
+              {"target", i18n::S::kFieldLanguage, FieldType::kChoice, 0, 0, 24, kLanguages, 6,"中文"},
               {"input", i18n::S::kFieldInput, FieldType::kText, 0, 0, 2048, nullptr, 0},
               {"connection", i18n::S::kFieldConnection, FieldType::kText, 0, 0, 64, nullptr,
                0}};
@@ -171,6 +181,11 @@ std::string FieldValue(const config::Widget& widget, const Field& field) {
   }
   const cJSON* item = Find(document.root(), field.key);
   if (!item) return field.default_value;
+  if(widget.type==config::WidgetType::kTranslate && std::string_view(field.key)=="target" && cJSON_IsString(item)){
+    const std::string_view target=item->valuestring;
+    if(target=="en" || target=="英文" || target=="english")return "English";
+    if(target=="zh" || target=="Chinese" || target=="zh-CN")return "中文";
+  }
   if (field.type == FieldType::kBool) {
     return cJSON_IsTrue(item) ? "1" : "0";
   }
@@ -189,10 +204,32 @@ bool SetFieldValue(config::Widget* widget, const Field& field, const std::string
   if (!json::Document::Parse(widget->settings_json.empty() ? "{}" : widget->settings_json,
                              json::Limits{}, &document, &parse_error) ||
       !document.root() || !cJSON_IsObject(document.root())) {
-    if (error) *error = parse_error.empty() ? "组件设置不是对象" : parse_error;
+    if (error) *error = parse_error.empty() ? i18n::T(i18n::S::kWidgetSettingsWidgetSettingsMustBeAn) : parse_error;
     return false;
   }
   cJSON* root = document.root();
+  // 切换引擎后解除旧模型会话，避免延迟返回的结果重新覆盖本地译文。
+  if (widget->type==config::WidgetType::kTranslate && (std::string_view(field.key)=="engine" || std::string_view(field.key)=="target" || std::string_view(field.key)=="input") &&
+      FieldValue(*widget,field)!=value) {
+    cJSON_DeleteItemFromObjectCaseSensitive(root,"conversation");
+    cJSON_DeleteItemFromObjectCaseSensitive(root,"output");
+  }
+  if(widget->type==config::WidgetType::kTranslate && std::string_view(field.key)=="target" &&
+     FieldValue(*widget,field)!=value){
+    auto* original=Find(root,"input");
+    if(cJSON_IsString(original) && original->valuestring && *original->valuestring){
+      std::string input=original->valuestring;
+      const bool fromChinese=std::any_of(input.begin(),input.end(),[](unsigned char ch){return ch>=0xe4;});
+      if((value=="English"||value=="中文") && fromChinese!=(value=="English")){
+        auto translated=OfflineTranslation(input,false);
+        if(translated!="本地短语库未覆盖该句" && translated.size()<=2048){
+          cJSON_DeleteItemFromObjectCaseSensitive(root,"input");
+          cJSON_AddStringToObject(root,"input",translated.c_str());
+          cJSON_AddStringToObject(root,"output",input.c_str());
+        }
+      }
+    }
+  }
   cJSON_DeleteItemFromObjectCaseSensitive(root, field.key);
   if (field.type == FieldType::kBool) {
     cJSON_AddBoolToObject(root, field.key, value == "1");
@@ -255,7 +292,7 @@ bool ResetSettings(config::Widget* widget) {
     widget->clock_hide_numbers = defaults.clock_hide_numbers;
   } else if (widget->type == config::WidgetType::kData) {
     widget->data_layout = defaults.data_layout;
-    widget->rows = {"cpu.usage", "memory.usage"};
+    widget->rows = widget->MonitorDefaults();
   } else {
     config::Widget updated = *widget;
     for (const Field& field : Fields(widget->type)) {

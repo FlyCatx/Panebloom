@@ -8,6 +8,36 @@
 using namespace dw;
 using namespace test;
 
+TEST_CASE(TranslationEngineRoundTripKeepsInputAndDropsOldResponse) {
+  config::Widget card;
+  card.type=config::WidgetType::kTranslate;
+  card.settings_json=R"({"input":"hello","conversation":"old","output":"stale"})";
+  const auto& fields=widget::Fields(card.type);
+  CHECK_EQ(widget::FieldValue(card,fields.front()),std::string("offline"));
+  for (const std::string engine:{"model","dictionary","offline"}) {
+    CHECK(widget::SetFieldValue(&card,fields.front(),engine,nullptr));
+    CHECK_EQ(widget::FieldValue(card,fields.front()),engine);
+    CHECK_EQ(widget::FieldValue(card,fields[2]),std::string("hello"));
+    CHECK(card.settings_json.find("conversation")==std::string::npos);
+    CHECK(card.settings_json.find("output")==std::string::npos);
+  }
+  CHECK(!widget::SetFieldValue(&card,fields.front(),"invalid",nullptr));
+  CHECK_EQ(widget::FieldValue(card,fields.front()),std::string("offline"));
+}
+
+TEST_CASE(TranslationDirectionSwapsLocalPairAndRejectsUnknownTarget) {
+  config::Widget card;
+  card.type=config::WidgetType::kTranslate;
+  card.settings_json=R"({"input":"apple","output":"old","conversation":"stale"})";
+  const auto& fields=widget::Fields(card.type);
+  CHECK(widget::SetFieldValue(&card,fields[1],"English",nullptr));
+  CHECK_EQ(widget::FieldValue(card,fields[2]),std::string("苹果"));
+  CHECK(card.settings_json.find("stale")==std::string::npos);
+  CHECK(widget::SetFieldValue(&card,fields[1],"中文",nullptr));
+  CHECK_EQ(widget::FieldValue(card,fields[2]),std::string("apple"));
+  CHECK(!widget::SetFieldValue(&card,fields[1],"other",nullptr));
+}
+
 TEST_CASE(ComponentSettingsValidateBoundsAndRoundTrip) {
   config::Widget widget;
   widget.type = config::WidgetType::kDice;
@@ -65,7 +95,7 @@ TEST_CASE(ShowcaseSettingsResetUsesTypeSpecificDefaults) {
   data.rows = {"net.rx"};
   CHECK(widget::ResetSettings(&data));
   CHECK_EQ(data.data_layout, std::string("compact"));
-  CHECK_EQ(data.rows.size(), static_cast<size_t>(2));
+  CHECK(data.rows == data.MonitorDefaults());
   if (!data.rows.empty()) CHECK_EQ(data.rows.front(), std::string("cpu.usage"));
 
   config::Widget glass;
@@ -76,7 +106,12 @@ TEST_CASE(ShowcaseSettingsResetUsesTypeSpecificDefaults) {
   CHECK(widget::SetFieldValue(&glass, fields.front(), "plain", nullptr));
   CHECK(widget::ResetSettings(&glass));
   CHECK_EQ(widget::FieldValue(glass, fields.front()), std::string("glass"));
-  CHECK_EQ(widget::FieldValue(glass, fields[1]), std::string("18"));
+  CHECK_EQ(widget::FieldValue(glass, fields[1]), std::string("5"));
+  const config::GlassPreferences defaults;
+  CHECK_EQ(defaults.mode, std::string("glass"));
+  CHECK_NEAR(defaults.background_opacity, 1.0, 0.001);
+  CHECK_NEAR(defaults.blur, 5.0, 0.001);
+  CHECK_NEAR(window::WidgetWindow::GlassSettings(glass, &defaults).blur, 5.0f, 0.001);
 }
 
 TEST_CASE(GlobalGlassModeDoesNotOverrideTheGlassPreviewToggle) {
@@ -100,6 +135,19 @@ TEST_CASE(GlobalGlassModeDoesNotOverrideTheGlassPreviewToggle) {
   const auto glass_params = window::WidgetWindow::GlassSettings(glass, &global);
   CHECK(!glass_params.plain);
   CHECK(glass_params.refraction > 0);
+}
+
+TEST_CASE(GlassBandInheritsUnlessExplicitlySet) {
+  config::GlassPreferences prefs;
+  prefs.band_dip=17;
+  config::Widget glass;
+  glass.type=config::WidgetType::kGlass;
+  glass.settings_json=R"({"blur":5})";
+  CHECK_NEAR(window::WidgetWindow::GlassSettings(glass,&prefs).band_dip,17,0.001);
+  glass.settings_json=R"({"band_dip":20})";
+  CHECK_NEAR(window::WidgetWindow::GlassSettings(glass,&prefs).band_dip,20,0.001);
+  CHECK(widget::ResetSettings(&glass));
+  CHECK_NEAR(window::WidgetWindow::GlassSettings(glass,&prefs).band_dip,18,0.001);
 }
 
 TEST_CASE(LiquidAndPlainGlassUseTheConfiguredGaussianRadius) {

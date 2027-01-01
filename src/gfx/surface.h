@@ -1,3 +1,4 @@
+// 交换链尺寸、渲染目标和帧提交。主要接口为 Resize、Draw、DrawWithBackground。
 #pragma once
 
 #include <windows.h>

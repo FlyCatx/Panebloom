@@ -6,6 +6,7 @@
  * 线程：只在 UI 线程调用。
  */
 #include "ui/secondary_panel_window.h"
+#include "ui/ui_standard.h"
 
 #include <algorithm>
 #include <cmath>
@@ -34,6 +35,7 @@ bool SecondaryPanelWindow::Show(HWND owner, const std::wstring& title,
   options.class_name = kPanelClass;
   options.tiling = content_.full_bleed;
   options.inset_sidebar = content_.full_bleed;
+  options.native_children = content_.full_bleed;
   options.title = title;
   options.width_dip = static_cast<int>(
       std::lround((physical_rect.right - physical_rect.left) * 96.0 / safe_dpi));
@@ -102,10 +104,25 @@ bool SecondaryPanelWindow::OnKeyDown(UINT virtual_key, UINT repeat_count, UINT f
 }
 
 LRESULT SecondaryPanelWindow::OnMessage(UINT message, WPARAM wparam, LPARAM lparam) {
+  if(message==WM_RBUTTONUP && content_.context_menu){
+    content_.context_menu(static_cast<short>(LOWORD(lparam))*96.f/dpi(),static_cast<short>(HIWORD(lparam))*96.f/dpi());
+    return 0;
+  }
+  if (message==WM_CTLCOLOREDIT && content_.full_bleed) {
+    auto dc=reinterpret_cast<HDC>(wparam);
+    SetTextColor(dc,RGB(245,249,255));
+    SetBkColor(dc,RGB(22,36,45));
+    SetDCBrushColor(dc,RGB(22,36,45));
+    return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
+  }
   if (message==WM_MOUSEHWHEEL && content_.wheel) {
     POINT pt{static_cast<short>(LOWORD(lparam)),static_cast<short>(HIWORD(lparam))};
     ScreenToClient(hwnd(),&pt);
     content_.wheel(pt.x*96.f/dpi(),pt.y*96.f/dpi(),GET_WHEEL_DELTA_WPARAM(wparam),true);
+    return 1;
+  }
+  if (message==WM_TIMER && wparam==ui_standard::SidebarMotion::timer && content_.animate) {
+    content_.animate();
     return 1;
   }
   if (message == WM_TIMER && wparam == 915 && content_.tick && !IsIconic(hwnd())) {

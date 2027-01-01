@@ -1,3 +1,4 @@
+// 场景指令结构与校验。主要接口为 AllowedKeys、ReadColor、ReadNumber。
 #include "scene/scene.h"
 
 #include <cmath>

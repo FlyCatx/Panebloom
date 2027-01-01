@@ -73,6 +73,7 @@ struct TimerSession {
   int round = 0;
   std::vector<int64_t> laps;
   uint64_t revision = 0;
+  int sound = 0;
 };
 
 // 功能：一条闹钟。local_time_minutes 是当地时间 0..1439；repeat_weekdays 为
@@ -87,6 +88,7 @@ struct Alarm {
   bool enabled = true;
   std::string label;
   int snooze_minutes = 10;
+  int sound = 0;
   int64_t next_trigger_unix_ms = 0;
 };
 
@@ -125,6 +127,10 @@ class TimeSession {
   // ---- 城市与专注设置 ----
   // 功能：整体替换城市目录。校验数量、ID 唯一、坐标范围和 UTF-8。
   // 失败：不修改已有城市；*error 写入可读原因。
+  struct RecentTimer { int64_t duration_ms; int sound; };
+  const std::vector<RecentTimer>& recent() const { return recent_; }
+  void RememberTimer(int64_t duration_ms,int sound);
+  void ForgetTimer(size_t index);
   bool SetCities(std::vector<CityEntry> cities, std::string* error);
   const std::vector<CityEntry>& cities() const { return cities_; }
 
@@ -179,6 +185,7 @@ class TimeSession {
   const Alarm* FindAlarm(const std::string& id) const;
   // 功能：新增闹钟。ID 必须唯一，时间与重复星期会被校验；next_trigger 由服务
   //       按 now 计算后写入。
+  bool UpdateAlarm(const Alarm& alarm, std::string* error);
   bool AddAlarm(const Alarm& alarm, std::string* error);
   bool RemoveAlarm(const std::string& id, std::string* error);
   // 功能：启用/禁用闹钟；启用时重算下一次触发。禁用会清空 next_trigger。
@@ -245,6 +252,7 @@ class TimeSession {
   bool ValidateCity(const CityEntry& city, std::string* error) const;
   bool ValidateFocus(const FocusSettings& focus, std::string* error) const;
 
+  std::vector<RecentTimer> recent_;
   std::vector<CityEntry> cities_;
   std::vector<TimerSession> sessions_;
   std::vector<Alarm> alarms_;

@@ -1,7 +1,17 @@
 #include "support/test_harness.h"
+#include "workspace/tools/calculator_window.h"
+#include "workspace/clock/clock_window.h"
+#include "workspace/schedule/calendar_window.h"
+#include "content/content_store.h"
+#include "config/settings.h"
+#include "gfx/window_capture.h"
+#include "gfx/render_device.h"
+#include "workspace/tools/monitor_window.h"
+#include "common/strings.h"
 
 #include <d2d1.h>
 #include <d2d1helper.h>
+#include <d2d1_1helper.h>
 #include <wrl/client.h>
 
 #include <cmath>
@@ -15,7 +25,8 @@
 #include "ui/canvas.h"
 #include <wincodec.h>
 #include "ui/chrome.h"
-#include "ui/geometry.h"
+#include "ui/menu.h"
+#include "geometry/geometry.h"
 #include "ui/theme.h"
 #include "ui/tokens.h"
 #include "ui/ui_standard.h"
@@ -23,6 +34,185 @@
 
 using namespace dw;
 using namespace test;
+
+namespace dw::app {
+struct WorkspacePreview {
+  template<typename T>
+  static void Write(T& view,const wchar_t* file) {
+    std::vector<uint8_t> pixels;
+    UINT w=0,h=0;
+    std::string error;
+    UpdateWindow(view.hwnd());
+    CHECK(view.CaptureFrame(&pixels,&w,&h,&error));
+    CHECK(w>0 && h>0 && pixels.size()==size_t(w)*h*4);
+    CHECK(gfx::EncodeBgraPng(pixels,w,h,(WorkDir()/file).wstring(),&error));
+  }
+  static void Clock(ClockWindow& view){
+    view.SetTab(0);
+    Write(view,L"world.png");
+    CHECK(view.focused_id_.empty());
+    CHECK(view.card_view_.Height()>=view.workspace_tokens_.card_height-1);
+    const auto map=view.map_.rect;
+    view.OnMouseWheel(view.card_view_.Center().x,view.card_view_.Center().y,-WHEEL_DELTA);
+    Write(view,L"world-scroll.png");
+    CHECK(view.card_scroll_>0);
+    CHECK_EQ(view.map_.rect.top,map.top);
+    CHECK_EQ(view.map_.rect.bottom,map.bottom);
+    view.SetTab(3);
+    Write(view,L"timers.png");
+    CHECK(ui::FindElement(view.snapshot_,"timer.again:4")!=nullptr);
+    view.FocusId("timer.field:0");
+    view.timer_field_=0;
+    CHECK(view.OnKeyDown(VK_NUMPAD2,1,0));
+    CHECK_EQ(view.timer_fields_[0],"2");
+  }
+  static void Calculator(CalculatorWindow& view) {
+    view.SetTheme(ui::ThemePreference::kDark,"");
+    Write(view,L"basic.png");
+    view.Press("mode1");
+    view.Press("history");
+    view.started_=1;
+    SendMessageW(view.hwnd(),WM_TIMER,15015,0);
+    CHECK(view.started_==0);
+    Write(view,L"scientific-history.png");
+    view.Press("5");view.Press("+");view.Press("9");view.Press("=");
+    view.Press("mode0");
+    Write(view,L"basic-history.png");
+    view.Press("menu");
+    Write(view,L"basic-menu.png");
+    view.Press("menu");
+    view.Press("mode2");
+    Write(view,L"programmer.png");
+    view.Press("mode0");
+  }
+  static void Tasks(MonitorWindow& view) {
+    auto snapshot=std::make_shared<data::Snapshot>();
+    snapshot->enumerated=true;
+    for(int i=1;i<=12;++i) {
+      data::ProcessRow row{uint32_t(i),1,"Example "+std::to_string(i)};
+      row.cpu=15.-i;row.threads=2*i;
+      snapshot->processes.push_back(row);
+    }
+    snapshot->history[data::Key::kCpuUsage]={20,40,25,34,70,31,10};
+    view.sample_=snapshot;
+    view.SetTheme(ui::ThemePreference::kLight,"");
+    Write(view,L"activity.png");
+    view.SetActivity(false);
+    view.SetTheme(ui::ThemePreference::kDark,"");
+    Write(view,L"classic.png");
+    data::Sampler sampler;
+    std::string error;
+    if(sampler.Initialize(&error)){
+      sampler.Sample(NowUnixMs());
+      Sleep(300);
+      auto sample=std::make_shared<data::Snapshot>(sampler.Sample(NowUnixMs()));
+      view.sample_=sample;
+      view.page_=0;
+      view.per_cpu_=true;
+      auto values=sample->logical_cpu;
+      for(auto name:{"3D","Copy","VideoEncode","VideoDecode"}){
+        auto entry=sample->engines.find(name);
+        values.push_back(entry==sample->engines.end()?-1.:entry->second);
+      }
+      view.live_={{1000,values},{1300,values}};
+      Write(view,L"cpu-cores.png");
+      view.page_=1;
+      Write(view,L"memory.png");
+      view.page_=2;
+      Write(view,L"gpu-engines.png");
+      view.page_=9;view.per_cpu_=false;
+      view.live_.clear();
+    }
+  }
+};
+}
+TEST_CASE(WorldClockFixedMapAndRecentTimerControls){
+  HRESULT hr=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+  struct Scope {bool owns;~Scope(){if(owns) CoUninitialize();}} scope{SUCCEEDED(hr)};
+  runtime::TimeSession session;
+  std::vector<runtime::CityEntry> cities{
+    {"beijing","China Standard Time","北京",39.9,116.4,0},
+    {"shanghai","China Standard Time","上海",31.2,121.5,1},
+    {"hongkong","China Standard Time","香港",22.3,114.2,2},
+    {"tokyo","Tokyo Standard Time","东京",35.7,139.7,3},
+    {"london","GMT Standard Time","伦敦",51.5,-.1,4},
+    {"auckland","New Zealand Standard Time","奥克兰",-36.8,174.7,5},
+    {"seoul","Korea Standard Time","首尔",37.6,127,6}};
+  std::string error;
+  CHECK(session.SetCities(cities,&error));
+  for(int i=1;i<=5;++i) session.RememberTimer(300000*i,i%4);
+  gfx::RenderDevice device;
+  CHECK(device.Initialize(&error));
+  app::ClockWindow view(&session,cities,ui::WorkspaceTokens::Defaults(),ui::ThemePreference::kDark,"",[]{});
+  ui::Window::Options spec;
+  spec.class_name=L"TestClock016";
+  spec.render_device=&device;
+  spec.inset_sidebar=true;
+  spec.width_dip=1047;spec.height_dip=831;
+  CHECK(view.Create(nullptr,spec,&error));
+  view.SetTheme(ui::ThemePreference::kDark,"");
+  app::WorkspacePreview::Clock(view);
+  SendMessageW(view.hwnd(),WM_CLOSE,0,0);
+}
+
+TEST_CASE(WorkspaceLifecycleFortyCycles) {
+  HRESULT hr=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+  struct Scope { bool owns; ~Scope(){if(owns) CoUninitialize();} } scope{SUCCEEDED(hr)};
+  data::Service source;
+  source.history_file=WorkDir()/"metrics.bin";
+  app::MonitorWindow monitor(source,nullptr,nullptr);
+  app::CalculatorWindow calculator;
+  ui::Window::Options spec;
+  spec.inset_sidebar=true;
+  std::string error;
+  gfx::RenderDevice device;
+  CHECK(device.Initialize(&error));
+  for(int i=0;i<40;++i) {
+    spec.render_device=i<2?&device:nullptr;
+    bool calcWindow=(i%2)==0;
+    spec.class_name=calcWindow?L"TestCalculator014":L"TestMonitor014";
+    spec.width_dip=calcWindow?322:960;spec.height_dip=calcWindow?550:660;
+    spec.min_width_dip=320;spec.min_height_dip=420;
+    ui::Window& view=calcWindow?static_cast<ui::Window&>(calculator):static_cast<ui::Window&>(monitor);
+    CHECK(view.Create(nullptr,spec,&error));
+    auto handle=view.hwnd();
+    CHECK(IsWindow(handle));
+    if(calcWindow) {
+      if(i==0)app::WorkspacePreview::Calculator(calculator);
+      SendMessageW(handle,WM_KEYDOWN,VK_ESCAPE,0);
+      for(int k:{53,int(VK_ADD),57,int(VK_RETURN)})SendMessageW(handle,WM_KEYDOWN,k,0);
+      CHECK_EQ(calculator.model.entry,"14");
+    } else {
+      monitor.SetActivity(i%4==1);
+      monitor.Sync(false);
+      for(int j=0;j<(i==1?9:1);++j)SendMessageW(handle,WM_KEYDOWN,VK_DOWN,0);
+      CHECK_EQ(source.subscriber_count(),size_t(2));
+      if(i==1)app::WorkspacePreview::Tasks(monitor);
+      SendMessageW(handle,WM_KEYDOWN,VK_UP,0);
+      CHECK_EQ(source.subscriber_count(),size_t(1));
+    }
+    UpdateWindow(handle);
+    SendMessageW(handle,WM_CLOSE,0,0);
+    CHECK(!IsWindow(handle));
+    CHECK_EQ(source.subscriber_count(),size_t(0));
+  }
+}
+
+TEST_CASE(SecondarySheetsFollowWindowTokens) {
+  const auto tokens=ui::Tokens::Defaults();
+  const ui_standard::SheetStyle light(tokens,true),dark(tokens,false);
+  CHECK(&light.palette==&tokens.light);
+  CHECK(&dark.palette==&tokens.dark);
+  CHECK_EQ(light.corner,int(tokens.radii.window*2));
+  CHECK_EQ(dark.button,int(tokens.sizes.control));
+  ui_standard::SidebarMotion motion;
+  motion.from=1; motion.target=0;
+  CHECK_EQ(motion.Value(),0.f);
+  motion.duration=140;
+  motion.start=motion.Clock()-200;
+  CHECK_EQ(motion.Value(),0.f);
+}
+
 
 // 功能：用离屏软件目标检查窗口外壳与编辑器画布的嵌套裁剪，避免依赖截图肉眼判断。
 TEST_CASE(NestedRoundClipsFinishDraw) {
@@ -215,6 +405,75 @@ TEST_CASE(ImageAssetServiceDecodesOffThreadAndCanvasDrawsBitmap) {
   service.Stop();
 }
 
+#include "motion_tests.inc"
+
+// 在真实窗口消息中检查第一帧。不能靠后续鼠标移动或日程数据更新纠正旧布局。
+TEST_CASE(CalendarReflowsOnMaximizeMinimizeAndRestore) {
+  const HRESULT hr=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+  struct RestoreDevice {
+    gfx::RenderDevice* original;
+    bool owns;
+    ~RestoreDevice() { ui::Window::shared_device=original; if(owns)CoUninitialize(); }
+  } restore{ui::Window::shared_device,SUCCEEDED(hr)};
+  gfx::RenderDevice device;
+  std::string error;
+  CHECK(device.Initialize(&error));
+  ui::Window::shared_device=&device;
+  content::Store store;
+  config::UserSettings settings;
+  app::CalendarWindow view(&store,&settings,{},ui::ThemePreference::kDark,{}, {});
+  CHECK(view.Show(nullptr,{40,40,1100,820},96,&error));
+  const HWND hwnd=view.hwnd();
+  auto check_layout=[&] {
+    UpdateWindow(hwnd);
+    RECT bounds{};
+    CHECK(GetClientRect(hwnd,&bounds));
+    const auto& snap=view.snapshot();
+    CHECK_NEAR(snap.width,bounds.right*96.f/view.dpi(),.1);
+    CHECK_NEAR(snap.height,bounds.bottom*96.f/view.dpi(),.1);
+    int cells=0;
+    for(const auto& item:snap.elements)
+      if(item.action.kind==ui::SnapshotActionKind::kGridCell && item.action.target!="mini") {
+        CHECK(item.draw.right<=snap.width+1 && item.draw.bottom<=snap.height+1);
+        const auto center=item.draw.Center();
+        const ui::SnapshotElement* hit=nullptr;
+        CHECK(ui::HitSnapshot(snap,center.x,center.y,&hit) && hit==&item);
+        ++cells;
+      }
+    CHECK_EQ(cells,42);
+  };
+  UpdateWindow(hwnd);
+  ShowWindow(hwnd,SW_MAXIMIZE);
+  CHECK(IsZoomed(hwnd));
+  check_layout();
+  const auto gen=view.snapshot().generation;
+  // 标题栏与系统菜单的状态变化可能经停靠栏异步通知。只泵送本窗口的消息，
+  // 每次到达目标状态后立即检查布局，不等下一次重排或用户输入。
+  auto change_state=[hwnd](WPARAM command,bool minimized){
+    const auto deadline=GetTickCount64()+2000;
+    CHECK(PostMessageW(hwnd,WM_SYSCOMMAND,command,0));
+    while(IsWindow(hwnd) && (IsIconic(hwnd)!=FALSE)!=minimized && GetTickCount64()<deadline){
+      MSG msg{};
+      if(PeekMessageW(&msg,hwnd,0,0,PM_REMOVE)){
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+      }else MsgWaitForMultipleObjects(0,nullptr,FALSE,10,QS_ALLINPUT);
+    }
+    CHECK(IsWindow(hwnd));
+    CHECK((IsIconic(hwnd)!=FALSE)==minimized);
+  };
+  change_state(SC_MINIMIZE,true);
+  change_state(SC_RESTORE,false);
+  check_layout();
+  CHECK(view.snapshot().generation>gen);
+  if(IsZoomed(hwnd)) ShowWindow(hwnd,SW_RESTORE);
+  check_layout();
+  SetWindowPos(hwnd,nullptr,0,0,1200,850,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
+  check_layout();
+  view.Destroy();
+  device.Shutdown();
+}
+
 TEST_CASE(BezierRoundedRectUsesRequestedBoundsAndClampsRadius) {
   auto factory = CreateFactory();
   ID2D1PathGeometry* geometry = nullptr;
@@ -246,6 +505,21 @@ TEST_CASE(BezierRoundedRectUsesRequestedBoundsAndClampsRadius) {
   geometry->Release();
   CHECK_NEAR(square.right, 40.0, 0.01);
   CHECK_NEAR(square.bottom, 24.0, 0.01);
+}
+
+TEST_CASE(BezierMaskAndSemanticSizes) {
+  auto region=ui::BezierRegion(0,0,160,100,48,48);
+  CHECK(region!=nullptr);
+  CHECK(!PtInRegion(region,0,0));
+  CHECK(PtInRegion(region,6,6));
+  CHECK(ui::ContainsRoundedRect(160,100,24,6,6));
+  CHECK(!ui::ContainsRoundedRect(160,100,24,1,1));
+  DeleteObject(region);
+  ui::Typography type;
+  CHECK_EQ(type.Size(14),type.body.size);
+  CHECK_EQ(type.Size(12),type.caption.size);
+  CHECK_EQ(type.Size(30),type.heading.size);
+  CHECK_EQ(type.Size(89),89.f);
 }
 
 TEST_CASE(BezierRoundedRectRejectsIllegalInputAndClearsOutput) {
@@ -304,6 +578,136 @@ TEST_CASE(DesignTokensLoadAndEnforceUserCurve) {
       "{\"schema_version\":1,\"curve\":{\"handle_factor\":0.6,\"epsilon_factor\":0.000155},"
       "\"dark\":{},\"light\":{}}",
       &tampered, &error));
+}
+
+// 预览与实际菜单共用布局。通过导出的预乘像素检查轮廓和两种主题的尺寸。
+TEST_CASE(Build032MenuOpaqueEdge) {
+  ui::Tokens tokens;
+  std::string error;
+  CHECK(tokens.LoadFromFile(SourceDir() / L"resources" / L"design_tokens.json", &error));
+  CHECK_NEAR(tokens.context_menu.radius, 18, .01);
+  CHECK_NEAR(tokens.context_menu.row, 30, .01);
+  CHECK_NEAR(tokens.context_menu.glass_blur_dip, 5.f, .01);
+  CHECK_NEAR(tokens.popup_edge.gaussian_blur_dip, 24.f, .01);
+  CHECK_EQ(tokens.context_menu.body.weight, 600);
+  const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  struct ComScope { bool owns; ~ComScope() { if (owns) CoUninitialize(); } } scope{SUCCEEDED(hr)};
+  Microsoft::WRL::ComPtr<IWICImagingFactory> wic;
+  CHECK(SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                  IID_PPV_ARGS(&wic))));
+  ui::PopupMenu menu;
+  gfx::DecodedPixels dark, light;
+  for (bool is_dark : {true, false}) {
+    const auto path = WorkDir() / (is_dark ? L"menu-dark.png" : L"menu-light.png");
+    CHECK(menu.CapturePreview(path, is_dark, &error, {}, 96));
+    auto& pixels = is_dark ? dark : light;
+    CHECK(gfx::DecodeImageToBgra(wic.Get(), path, 4096, 4096 * 4096, &pixels, &error));
+    CHECK(pixels.width > 100 && pixels.height > 100);
+    CHECK_EQ(pixels.bgra[3], 0);
+    const auto alpha = [&](UINT x, UINT y) { return pixels.bgra[y * pixels.pitch + x * 4 + 3]; };
+    const auto x = pixels.width / 2;
+    CHECK_EQ(alpha(x, 6), 255);
+    if (!ui::SystemHighContrastEnabled()) {
+      const auto blue = [&](UINT col,UINT y){return pixels.bgra[y*pixels.pitch+col*4];};
+      CHECK(blue(x,0)>blue(x,6));
+      CHECK(blue(x,pixels.height-1)>blue(x,6));
+      CHECK(blue(0,pixels.height/2)<blue(x,6));
+    }
+  }
+  CHECK_EQ(dark.width, light.width);
+  CHECK_EQ(dark.height, light.height);
+  if (!ui::SystemHighContrastEnabled())
+    CHECK(dark.bgra[dark.pitch * 6 + dark.width * 2] < light.bgra[light.pitch * 6 + light.width * 2]);
+}
+
+// 功能：用两色替身验证真实设备上的壁纸裁块传递及复用边界，不读取桌面内容。
+TEST_CASE(Build032MenuMaterials) {
+  if (ui::SystemHighContrastEnabled() || !ui::SystemTransparencyEnabled()) return;
+  const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  struct ComScope { bool owns; ~ComScope() { if (owns) CoUninitialize(); } } scope{SUCCEEDED(hr)};
+  std::string error;
+  gfx::RenderDevice device;
+  CHECK(device.Initialize(&error));
+  struct Restore {
+    gfx::RenderDevice* original = ui::Window::shared_device;
+    ~Restore() { ui::PopupMenu::SetContextGlass({}); ui::Window::shared_device = original; }
+  } restore;
+  int frame = 0;
+  ui::Window::shared_device = &device;
+  auto selected=ui::MenuMaterial::Glass;
+  ui::PopupMenu::SetContextGlass([&](const RECT& bounds, float dpi, float radius,
+                                     ui::MenuMaterial mode, const ui::Color& fill) {
+    CHECK(mode==selected && mode!=ui::MenuMaterial::Solid);
+    CHECK(fill.a>0 && fill.a<1);
+    CHECK_NEAR(dpi, 96, .01);
+    CHECK_NEAR(radius, 18, .01);
+    CHECK(bounds.right - bounds.left >= 208);
+    Microsoft::WRL::ComPtr<ID2D1DeviceContext> dc;
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1> tile;
+    CHECK(SUCCEEDED(device.d2d_device()->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE,&dc)));
+    const auto size=D2D1::SizeU(bounds.right-bounds.left,bounds.bottom-bounds.top);
+    const auto format=D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_PREMULTIPLIED);
+    const auto props=D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET,format);
+    CHECK(SUCCEEDED(dc->CreateBitmap(size,nullptr,0,props,&tile)));
+    dc->SetTarget(tile.Get());
+    dc->BeginDraw();
+    dc->Clear(D2D1::ColorF(++frame == 1 ? D2D1::ColorF::Red : D2D1::ColorF::Blue));
+    CHECK(SUCCEEDED(dc->EndDraw()));
+    dc->SetTarget(nullptr);
+    return tile;
+  },[&]{return selected;});
+  ui::PopupMenu menu;
+  for (int i = 0; i < 2; ++i) {
+    selected=i==0?ui::MenuMaterial::Glass:ui::MenuMaterial::Blur;
+    const auto path = WorkDir() / (i == 0 ? L"menu-red.png" : L"menu-blue.png");
+    CHECK(menu.CapturePreview(path, true, &error, {}, 96));
+    CHECK_EQ(frame, i + 1);
+    gfx::DecodedPixels pixels;
+    CHECK(gfx::DecodeImageToBgra(device.wic_factory(), path, 4096, 4096 * 4096, &pixels, &error));
+    const auto* center = pixels.bgra.data() + pixels.pitch * 6 + pixels.width * 2;
+    CHECK_EQ(center[3],255);
+    CHECK(i == 0 ? center[2] > center[0] + 40 : center[0] > center[2] + 40);
+  }
+  selected=ui::MenuMaterial::Solid;
+  CHECK(menu.CapturePreview(WorkDir()/L"menu-solid.png",true,&error,{},96));
+  CHECK_EQ(frame,2);
+}
+
+// 以实际常见树形结构覆盖子菜单、勾选、禁用、快捷键与步进器，离屏绘制不触发命令。
+TEST_CASE(ContextMenuKeepsCommandTree) {
+  const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  struct ComScope { bool owns; ~ComScope() { if (owns) CoUninitialize(); } } scope{SUCCEEDED(hr)};
+  Microsoft::WRL::ComPtr<IWICImagingFactory> wic;
+  CHECK(SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                  IID_PPV_ARGS(&wic))));
+  int count = 2;
+  std::vector<ui::MenuItem> tree{
+      {L"编辑日历", L"Ctrl+E", 41},
+      {L"", L"", 0, false, false, true},
+      {L"尺寸", L"", 0, false, false, false,
+       {{L"小", L"", 51, false, true}, {L"大", L"", 52, true}}},
+      {L"Columns", L"", 61, false, false, false, {}, 0, &count}};
+  ui::PopupMenu menu;
+  std::string error;
+  auto render = [&](const auto& items, UINT dpi, const wchar_t* file) {
+    gfx::DecodedPixels pixels;
+    CHECK(menu.CapturePreview(WorkDir()/file, true, &error, items, dpi));
+    CHECK(gfx::DecodeImageToBgra(wic.Get(), WorkDir()/file, 4096, 4096 * 4096, &pixels, &error));
+    return pixels;
+  };
+  const auto parent = render(tree, 96, L"parent.png");
+  CHECK_EQ(parent.height, 2u * 8 + 3 * 30 + 9);
+  const auto child = render(tree[2].submenu, 144, L"submenu.png");
+  CHECK_EQ(child.height, (2u * 8 + 2 * 30) * 3 / 2);
+  CHECK_EQ(count, 2);
+  CHECK_EQ(tree[0].command, 41);
+  CHECK(tree[0].shortcut == L"Ctrl+E" && tree[1].separator);
+  CHECK(tree[2].command == 0 && tree[2].submenu.size() == 2);
+  CHECK(tree[2].submenu[0].checked && tree[2].submenu[1].disabled);
+  CHECK_EQ(tree[2].submenu[1].command, 52);
+  tree[0].label.assign(180, L'W');
+  const auto wrapped = render(tree, 96, L"wrapped.png");
+  CHECK(wrapped.width <= 620 && wrapped.height > parent.height);
 }
 
 TEST_CASE(InsetChromeAndMonitorWorkAreas) {
@@ -396,4 +800,22 @@ TEST_CASE(UiStandardMeasuresSettingRowsAndStacksNarrowLayouts) {
              palette.error.r, 0.0001);
   CHECK_NEAR(ui_standard::ResolveText(tokens, ui_standard::TextRole::kTitle).size,
              tokens.typography.title.size, 0.001);
+}
+
+TEST_CASE(MaximizeUsesCurrentMonitorWorkArea) {
+  MONITORINFO monitor{};
+  monitor.rcMonitor = {-1920, -200, 0, 880};
+  monitor.rcWork = {-1880, -168, 0, 786};
+  MINMAXINFO limits{};
+  CHECK(ui::MaximizeBounds(monitor, &limits));
+  CHECK_EQ(limits.ptMaxPosition.x, 40L);
+  CHECK_EQ(limits.ptMaxPosition.y, 32L);
+  CHECK_EQ(limits.ptMaxSize.x, 1880L);
+  CHECK_EQ(limits.ptMaxSize.y, 954L);
+  monitor.rcWork = monitor.rcMonitor;
+  CHECK(ui::MaximizeBounds(monitor, &limits));
+  CHECK_EQ(limits.ptMaxPosition.y, 0L);
+  CHECK_EQ(limits.ptMaxSize.y, 1080L);
+  monitor.rcWork = {};
+  CHECK(!ui::MaximizeBounds(monitor, &limits));
 }

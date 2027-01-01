@@ -18,11 +18,13 @@ class SecondaryPanelWindow final : public Window {
     std::function<void(Canvas&, const RectF&)> paint;
     std::function<bool(float, float)> click;
     std::function<void()> tick;
+  std::function<void()> animate;
     std::function<bool(UINT)> key;
     std::function<void(float,float,int,bool)> wheel;
     std::function<void(float,float,bool)> drag;
     std::function<void(float,float)> release;
     std::function<bool(float,float)> header;
+    std::function<void(float,float)> context_menu;
     int minimum = 660;
     bool full_bleed = false;
   };

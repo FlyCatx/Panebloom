@@ -1,3 +1,4 @@
+// 插件工作进程启动、通信和故障恢复。主要接口为 Initialize、SetEventCallback、Shutdown。
 #pragma once
 
 #include <cstdint>

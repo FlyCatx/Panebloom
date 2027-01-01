@@ -1,3 +1,4 @@
+// 组件配置的解析、校验和持久化。主要接口为 IsStack、UsesNativeSurface、ResolveMaterial。
 #pragma once
 
 #include <atomic>
@@ -47,6 +48,9 @@ enum class WidgetType {
   kPomodoro,
   kQuickLaunch,
   kTemplate,
+  kStocks,
+  kScreenTime,
+  kMap,
   kWeather,
   kAnalogClock,
   kDate,
@@ -78,6 +82,7 @@ enum class WidgetType {
   kGroup,
   kGlass,
   kSmartStack,
+  kOrganizer,
   kUnknown,
 };
 
@@ -139,6 +144,7 @@ struct Widget {
   std::string material = "follow";
   bool alternate_style = false;
   bool focus_glass = true;
+  std::string card_style = "follow";
   bool stack_media_playing = false;  // 仅内存状态，不写入配置。
   bool recent_notes = false;
   std::string background_color;
@@ -162,6 +168,13 @@ struct Widget {
   bool clock_hide_numbers = false;
   std::string data_layout = "compact";
   std::vector<std::string> rows;
+  // 监控默认顺序由尺寸决定，用户重新排序后保留其配置。
+  std::vector<std::string> MonitorDefaults() const {
+    std::vector<std::string> result{"cpu.usage","gpu.usage","memory.usage","net.rx"};
+    if(span_rows==4 || span_columns==2)result.push_back("disk.read");
+    return result;
+  }
+  size_t monitor_page=0;
   std::string note_id;
   std::string list_id;
   bool hide_done = false;
@@ -221,6 +234,9 @@ struct Widget {
 inline bool UsesNativeSurface(WidgetType type) {
   using T = WidgetType;
   switch (type) {
+    case T::kMap:
+    case T::kScreenTime:
+    case T::kStocks:
     case T::kWeather:
     case T::kDate:
     case T::kCalendar:
@@ -228,7 +244,6 @@ inline bool UsesNativeSurface(WidgetType type) {
     case T::kNote:
     case T::kTodo:
     case T::kTimetable:
-    case T::kData:
     case T::kImage:
     case T::kSlideshow:
     case T::kMedia:
@@ -248,7 +263,7 @@ inline bool UsesNativeSurface(WidgetType type) {
 inline std::string_view ResolveMaterial(const Widget& widget, std::string_view global) {
   using T = WidgetType;
   if (UsesNativeSurface(widget.type)) return "solid";
-  if (widget.type == T::kGlass) return "glass";
+  if (widget.type == T::kGlass || widget.type==T::kData) return "glass";
   if (widget.material != "follow" && widget.material != "auto") return widget.material;
   if (widget.material == "follow" && global != "auto") return global;
   switch (widget.type) {

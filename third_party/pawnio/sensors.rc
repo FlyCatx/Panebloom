@@ -1,0 +1,4 @@
+#include <windows.h>
+7101 RCDATA "AMDFamily17.bin"
+7102 RCDATA "IntelMSR.bin"
+7103 RCDATA "Nvidia.bin"

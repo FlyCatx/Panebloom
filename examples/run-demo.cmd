@@ -7,7 +7,7 @@ set /p DW_DEMO_VERSION=<"%~dp0VERSION"
 set "DW_DEMO_DIR=%LOCALAPPDATA%\DesktopWidgetComponentDemo-%DW_DEMO_VERSION%"
 set "DW_DEMO_CONFIG=%DW_DEMO_DIR%\config"
 
-if not exist "%~dp0desktop_widget.exe" goto :failed
+if not exist "%~dp0panebloom.exe" goto :failed
 if not exist "%DW_DEMO_CONFIG%\." (
     mkdir "%DW_DEMO_CONFIG%" || goto :failed
 )
@@ -23,7 +23,7 @@ if not exist "%DW_DEMO_CONFIG%\widget.json" (
 if not exist "%DW_DEMO_CONFIG%\theme.json" (
     copy "%~dp0config\theme.json" "%DW_DEMO_CONFIG%\theme.json" >nul || goto :failed
 )
-start "" "%~dp0desktop_widget.exe" --config "%DW_DEMO_CONFIG%" --data-dir "%DW_DEMO_DIR%" --schemas "%~dp0schemas"
+start "" "%~dp0panebloom.exe" --config "%DW_DEMO_CONFIG%" --data-dir "%DW_DEMO_DIR%" --schemas "%~dp0schemas"
 if errorlevel 1 goto :failed
 exit /b 0
 

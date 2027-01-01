@@ -1,3 +1,4 @@
+// 带大小和深度限制的 JSON 解析。主要接口为 ToString、Validate、Parse。
 #pragma once
 
 #include <cstddef>

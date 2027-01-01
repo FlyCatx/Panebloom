@@ -27,3 +27,12 @@ __pycache__/
 /Desktop-widget-local/
 /src/managed/**/bin/
 /src/managed/**/obj/
+*.obj
+*.pdb
+*.ilk
+*.tlog
+*.lastbuildstate
+/CMakeFiles/
+/CMakeCache.txt
+/dist/
+/plugin-logs/

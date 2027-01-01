@@ -4,9 +4,13 @@
  * 生命周期：窗口拥有 Surface、Canvas 与 DWrite/D2D 借用引用；派生窗口
  * 必须在销毁前释放自己的子资源，绘制只在 UI 线程进行。
  */
+#include "ui/brand.h"
 #include "ui/window.h"
+#include "ui/menu.h"
+#include "geometry/geometry.h"
 
 #include <d2d1helper.h>
+#include <d2d1_1helper.h>
 #include <windowsx.h>
 #include <shellscalingapi.h>
 #include "i18n/localization.h"
@@ -47,6 +51,17 @@ bool IsInternalForeground(HWND hwnd) {
 
 }  // namespace
 
+// 语言变化时通知同线程已打开的工作区，保留编辑内容与焦点。
+void Window::RefreshOpenWindows() {
+  EnumThreadWindows(GetCurrentThreadId(),[](HWND w,LPARAM)->BOOL {
+    if(auto* view=static_cast<Window*>(GetPropW(w,L"DW.Workspace"))) {
+      view->OnLocaleChanged();
+      view->Invalidate();
+      RedrawWindow(w,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN);
+    }
+    return TRUE;
+  },0);
+}
 Window::Window() = default;
 Window::~Window() { Destroy(); }
 
@@ -62,7 +77,8 @@ bool Window::Create(HWND owner, const Options& options, std::string* error) {
   tokens_ = LoadTokensOnce(token_path, &token_warning);
   if (!token_warning.empty()) LogWarn("ui.tokens.fallback", {{"reason", token_warning}});
   theme_ = ResolveTheme(tokens_, ThemePreference::kSystem, "");
-  const bool try_composition = options.render_device != nullptr;
+  if(options.inset_sidebar && !options_.render_device) options_.render_device=shared_device;
+  const bool try_composition = options_.render_device != nullptr;
   std::string first_error;
   if (!CreateNativeWindow(owner, try_composition, &first_error)) {
     if (error) *error = first_error;
@@ -87,24 +103,29 @@ bool Window::Create(HWND owner, const Options& options, std::string* error) {
       return false;
     }
   }
+  SetPropW(hwnd_,L"DW.Workspace",this);
   created_ = true;
   ApplyThemeInternal();
   ShowWindow(hwnd_, SW_SHOWNORMAL);
+  ClipFrame();
   UpdateWindow(hwnd_);
   return true;
 }
 
 bool Window::CreateNativeWindow(HWND owner, bool composition, std::string* error) {
   composition_ = composition;
+  clip_width_ = -1;
   if (!options_.class_name) {
     if (error) *error = "ui window class name is empty";
     return false;
   }
   WNDCLASSEXW window_class{};
   window_class.cbSize = sizeof(window_class);
-  window_class.style = CS_HREDRAW | CS_VREDRAW;
+  window_class.style = CS_HREDRAW | CS_VREDRAW | (options_.double_click?CS_DBLCLKS:0);
   window_class.lpfnWndProc = WindowProc;
   window_class.hInstance = GetModuleHandleW(nullptr);
+  window_class.hIcon = dw::ui::BrandIcon(false);
+  window_class.hIconSm = dw::ui::BrandIcon(true);
   window_class.hCursor = LoadCursorW(nullptr, IDC_ARROW);
   window_class.hbrBackground = nullptr;
   window_class.lpszClassName = options_.class_name;
@@ -120,14 +141,15 @@ bool Window::CreateNativeWindow(HWND owner, bool composition, std::string* error
   const int left = work.left + (static_cast<int>(work.right - work.left) - width) / 2;
   const int top = work.top + (static_cast<int>(work.bottom - work.top) - height) / 2;
   DWORD ex_style = WS_EX_APPWINDOW;
-  if (composition_) ex_style |= WS_EX_NOREDIRECTIONBITMAP;
-  const DWORD style = WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX |
+  // 无子控件的合成窗口直接显示预乘透明度，避免不透明窗口底图填满抗锯齿边缘。
+  if (composition && !options_.native_children) ex_style |= WS_EX_NOREDIRECTIONBITMAP;
+  const DWORD style = WS_OVERLAPPEDWINDOW |
                       WS_CLIPCHILDREN;
   hwnd_ = CreateWindowExW(ex_style, options_.class_name, options_.title.c_str(), style, left,
                           top, std::max(1, width), std::max(1, height), owner, nullptr,
                           GetModuleHandleW(nullptr), this);
   if (!hwnd_) {
-    if (error) *error = "CreateWindowExW 失败: " + Win32ErrorText(GetLastError());
+    if (error) *error = i18n::T(i18n::S::kWindowCreatewindowexwFailed) + Win32ErrorText(GetLastError());
     return false;
   }
   dpi_ = static_cast<float>(GetDpiForWindow(hwnd_));
@@ -138,7 +160,7 @@ bool Window::CreateNativeWindow(HWND owner, bool composition, std::string* error
 bool Window::InitializeRenderer(std::string* error) {
   if (composition_) {
     if (!options_.render_device) {
-      if (error) *error = "composition 需要 RenderDevice";
+      if (error) *error = i18n::T(i18n::S::kWindowCompositionRequiresRenderdevice);
       return false;
     }
     RECT client{};
@@ -149,26 +171,27 @@ bool Window::InitializeRenderer(std::string* error) {
                                              std::max<LONG>(1, client.bottom), dpi_,
                                              &surface_error);
     if (!surface_) {
-      if (error) *error = "创建 DirectComposition 目标失败: " + surface_error;
+      if (error) *error = i18n::T(i18n::S::kWindowCannotCreateDirectcompositionTarget) + surface_error;
       return false;
     }
     dwrite_ = options_.render_device->dwrite_factory();
+    renderer_generation_=options_.render_device->generation();
     d2d_factory_ = options_.render_device->d2d_factory();
     if (!dwrite_ || !d2d_factory_) {
-      if (error) *error = "渲染设备缺少 DWrite/D2D 工厂";
+      if (error) *error = i18n::T(i18n::S::kWindowMissingDwriteD2DFactory);
       return false;
     }
   } else {
     if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,
                                  d2d_factory_.GetAddressOf()))) {
-      if (error) *error = "Create D2D factory 失败";
+      if (error) *error = i18n::T(i18n::S::kWindowD2DFactoryFailed);
       return false;
     }
     Microsoft::WRL::ComPtr<IUnknown> dwrite_unknown;
     if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                                    &dwrite_unknown)) ||
         FAILED(dwrite_unknown.As(&dwrite_))) {
-      if (error) *error = "Create DWrite factory 失败";
+      if (error) *error = i18n::T(i18n::S::kWindowDwriteFactoryFailed);
       return false;
     }
     RECT client{};
@@ -182,7 +205,7 @@ bool Window::InitializeRenderer(std::string* error) {
         D2D1::HwndRenderTargetProperties(hwnd_, size, D2D1_PRESENT_OPTIONS_NONE);
     if (FAILED(d2d_factory_->CreateHwndRenderTarget(properties, hwnd_properties,
                                                     &hwnd_target_))) {
-      if (error) *error = "CreateHwndRenderTarget 失败";
+      if (error) *error = i18n::T(i18n::S::kWindowCreatehwndrendertargetFailed);
       return false;
     }
     canvas_ = std::make_unique<Canvas>(hwnd_target_.Get(), dwrite_.Get(), tokens_);
@@ -191,6 +214,10 @@ bool Window::InitializeRenderer(std::string* error) {
 }
 
 void Window::ReleaseRenderer() {
+  move_frames_.Reset(hwnd_);
+  renderer_width_=renderer_height_=0;
+  move_content_.Reset();
+  in_move_loop_=false;
   canvas_.reset();
   hwnd_target_.Reset();
   if (surface_) {
@@ -239,12 +266,17 @@ void Window::SetTheme(ThemePreference preference, const std::string& accent_hex)
 }
 
 void Window::ApplyThemeInternal() {
+  if(hwnd_) {
+    if(theme_.dark) RemovePropW(hwnd_,L"DW.Light");
+    else SetPropW(hwnd_,L"DW.Light",reinterpret_cast<HANDLE>(1));
+  }
   LogInfo("ui.theme", {{"backend", backend_name()},
                        {"theme", theme_.id},
                        {"dark", theme_.dark ? "true" : "false"}});
 }
 
 void Window::Invalidate() {
+  content_dirty_=true;
   if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
@@ -253,7 +285,7 @@ void Window::SetMinimumSize(int width_dip, int height_dip) {
   min_height_dip_ = std::max(240, height_dip);
 }
 
-void Window::SetCaptureLayout(float width_dip, float height_dip) {
+void Window::UpdateClientLayout(float width_dip, float height_dip) {
   chrome_ = LayoutChrome(width_dip, tokens_, options_.inset_sidebar);
   body_rect_ = RectF{0.0f, options_.inset_sidebar ? 0.f : tokens_.sizes.titlebar, width_dip, height_dip};
 }
@@ -266,17 +298,24 @@ int Window::ToPx(float dip) const {
 
 void Window::PaintFrame() {
   if (!hwnd_ || painting_) return;
-  if (IsIconic(hwnd_)) return;
+  // 最小化时也要确认更新区域，否则重复 WM_PAINT 会饿死桌面宿主的 WM_TIMER。
+  if (IsIconic(hwnd_)) { ValidateRect(hwnd_,nullptr); return; }
   RECT client{};
   GetClientRect(hwnd_, &client);
-  if (client.right <= 0 || client.bottom <= 0) return;
+  if (client.right <= 0 || client.bottom <= 0) { ValidateRect(hwnd_,nullptr); return; }
   painting_ = true;
   PAINTSTRUCT paint{};
   BeginPaint(hwnd_, &paint);
-  const float width = ToDipX(client.right);
-  const float height = ToDipY(client.bottom);
-  chrome_ = LayoutChrome(width, tokens_, options_.inset_sidebar);
-  body_rect_ = RectF{0.0f, options_.inset_sidebar ? 0.f : tokens_.sizes.titlebar, width, height};
+  // 设备代次变化后重建整个目标，不能将旧设备上的前景贴到新上下文。
+  if(surface_ && renderer_generation_!=options_.render_device->generation()) {
+    const bool moving=in_move_loop_;
+    ReleaseRenderer();
+    std::string error;
+    if(!InitializeRenderer(&error))LogWarn("ui.renderer.recreate_failed",{{"error",error}});
+    in_move_loop_=moving;
+  }
+  if(in_move_loop_)move_frames_.Painted(hwnd_);
+  UpdateClientLayout(ToDipX(client.right), ToDipY(client.bottom));
   auto draw = [this](ID2D1RenderTarget* target, std::string* error) {
     if (!target) {
       if (error) *error = "null render target";
@@ -285,31 +324,77 @@ void Window::PaintFrame() {
     if (!canvas_ || canvas_->target() != target) {
       canvas_ = std::make_unique<Canvas>(target, dwrite_.Get(), tokens_);
     }
+    target->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    uses_wallpaper_=false;
+    canvas_->draw_wallpaper=surface_ && !theme_.high_contrast?wallpaper:nullptr;
+    canvas_->window=hwnd_;
+    canvas_->window_dpi=dpi_;
     const RectF size = body_rect_;
     const RectF window_rect{0.0f, 0.0f, size.right, size.bottom};
+    // 只在原生移动循环中缓存内容。壁纸、侧栏底图和标题栏仍跟随当前位置。
+    // 动态控件通过 Invalidate 标脏，不再每 250 毫秒无条件重排整个前景。
+    if (in_move_loop_ && canvas_->draw_wallpaper && !IsZoomed(hwnd_)) {
+      if (!move_content_ || content_dirty_) {
+        Microsoft::WRL::ComPtr<ID2D1DeviceContext> dc;
+        if (SUCCEEDED(target->QueryInterface(IID_PPV_ARGS(&dc)))) {
+          if (!move_content_) {
+            Microsoft::WRL::ComPtr<ID2D1Bitmap1> layer;
+            const auto props=D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET,
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_PREMULTIPLIED),dpi_,dpi_);
+            if (SUCCEEDED(dc->CreateBitmap(target->GetPixelSize(),nullptr,0,props,&layer)))
+              move_content_=layer;
+          }
+          if (move_content_) {
+            Microsoft::WRL::ComPtr<ID2D1Image> output;
+            dc->GetTarget(&output);
+            dc->SetTarget(move_content_.Get());
+            canvas_->Clear({0,0,0,0});
+            move_rail_={};
+            canvas_->deferred_rail=&move_rail_;
+            content_dirty_=false;
+            OnPaint(*canvas_);
+            canvas_->deferred_rail=nullptr;
+            dc->SetTarget(output.Get());
+          }
+        }
+      }
+    } else {
+      move_content_.Reset();
+    }
     const Color background = theme_.palette.window;
     if (surface_) {
       canvas_->Clear(Color{0.0f, 0.0f, 0.0f, 0.0f});
     } else {
       canvas_->Clear(background);
     }
-    canvas_->PushRoundClip(window_rect, tokens_.radii.window);
-    if (surface_) {
-      canvas_->FillRoundRect(window_rect, tokens_.radii.window, background);
+    canvas_->PushRoundClip(window_rect, IsZoomed(hwnd_)?0:tokens_.radii.window);
+    // 窗口主体保持实色，只有 PaintRail 指定的区域参与壁纸合成。
+    if (surface_) canvas_->FillRect(window_rect,background);
+    if (move_content_) {
+      if (move_rail_.radius>0 && wallpaper) {
+        canvas_->PushRoundClip(move_rail_.rect,move_rail_.radius);
+        wallpaper(target,hwnd_,dpi_);
+        canvas_->PopRoundClip();
+      }
+      target->DrawBitmap(move_content_.Get());
+    } else {
+      OnPaint(*canvas_);
     }
-    OnPaint(*canvas_);
     if (!options_.inset_sidebar) DrawDivider(*canvas_, theme_.palette, 0.0f, size.right, tokens_.sizes.titlebar - 0.5f);
     DrawChrome(*canvas_, theme_.palette, tokens_, chrome_, options_.inset_sidebar ? L"" : options_.title, active_,
                IsZoomed(hwnd_) == TRUE, group_hover_, hot_action_, pressed_action_);
     if (tile_open_) DrawTileMenu(*canvas_,tile_hot_);
-    canvas_->StrokeRoundRect(window_rect.Inset(.5f),tokens_.radii.window,Color{0,0,0,.72f},1);
-    canvas_->StrokeRoundRect(window_rect.Inset(1.5f),tokens_.radii.window-1,Color{1,1,1,.13f},1);
+    if(!IsZoomed(hwnd_)) canvas_->StrokeRoundRect(window_rect,
+        tokens_.radii.window,theme_.dark?Color{1,1,1,.19f}:Color{0,0,0,.17f},1);
     canvas_->PopRoundClip();
     return true;
   };
   if (surface_) {
     std::string error;
     if (!surface_->DrawCallbackFrame(draw, &error)) {
+      move_frames_.Reset(hwnd_);
+      move_content_.Reset();
+      in_move_loop_=false;
       LogWarn("ui.frame.failed", {{"error", error}, {"backend", backend_name()}});
     }
   } else if (hwnd_target_) {
@@ -333,25 +418,57 @@ void Window::PaintFrame() {
   painting_ = false;
 }
 
+// HWND 目标忽略 alpha。仅在尺寸或 DPI 变化时重建形状，避免异步重绘闪出实色方角。
+void Window::ClipFrame() {
+  if (!hwnd_ || IsIconic(hwnd_)) return;
+  RECT rect{};
+  GetWindowRect(hwnd_, &rect);
+  const int width = rect.right - rect.left, height = rect.bottom - rect.top;
+  const int radius = IsZoomed(hwnd_) ? 0 : ToPx(tokens_.radii.window);
+  if (clip_width_ == width && clip_height_ == height && clip_radius_ == radius) return;
+  clip_width_ = width;
+  clip_height_ = height;
+  clip_radius_ = radius;
+  const bool transparent = composition_ && !options_.native_children;
+  HRGN mask = radius ? BezierRegion(0, 0, width, height, radius*2, radius*2, transparent) : nullptr;
+  if (!SetWindowRgn(hwnd_, mask, TRUE) && mask) DeleteObject(mask);
+}
+
 void Window::ResizeRenderer() {
+  ClipFrame();
   if (!hwnd_) return;
   RECT client{};
   GetClientRect(hwnd_, &client);
   if (client.right <= 0 || client.bottom <= 0) return;
+  // 日历等工作区会在 OnResize/OnDpiChanged 中同步重建绘制与命中快照。
+  // 还原到相同像素尺寸也要先更新逻辑边界，不能等下一次 WM_PAINT。
+  UpdateClientLayout(ToDipX(client.right), ToDipY(client.bottom));
+  // 跨屏时 WM_DPICHANGED 内的 SetWindowPos 会同步产生 WM_SIZE，同一尺寸只改一次交换链。
+  if(renderer_width_==UINT(client.right) && renderer_height_==UINT(client.bottom) &&
+     renderer_dpi_==dpi_)return;
+  move_frames_.Reset(hwnd_);
+  move_content_.Reset();
   canvas_.reset();
   std::string error;
   if (surface_) {
     if (!surface_->Resize(static_cast<UINT>(client.right), static_cast<UINT>(client.bottom), dpi_,
                           &error)) {
       LogWarn("ui.resize.failed", {{"error", error}});
+      return;
     }
   } else if (hwnd_target_) {
     const HRESULT hr = hwnd_target_->Resize(
         D2D1::SizeU(static_cast<UINT32>(client.right), static_cast<UINT32>(client.bottom)));
-    if (FAILED(hr)) LogWarn("ui.resize.failed", {{"error", HresultText(hr)}});
+    if (FAILED(hr)) {
+      LogWarn("ui.resize.failed", {{"error", HresultText(hr)}});
+      return;
+    }
     hwnd_target_->SetDpi(dpi_, dpi_);
     canvas_ = std::make_unique<Canvas>(hwnd_target_.Get(), dwrite_.Get(), tokens_);
-  }
+  } else return;
+  renderer_width_=UINT(client.right);
+  renderer_height_=UINT(client.bottom);
+  renderer_dpi_=dpi_;
 }
 
 void Window::UpdateCursor() {
@@ -367,14 +484,15 @@ void Window::UpdateCursor() {
 
 namespace {
 constexpr UINT_PTR kTileTimer=0x9401;
-constexpr RectF kTileMenu{45,46,243,222};
+constexpr RectF kTileMenu{45,46,277,257};
 RectF TileCell(int i) {
-  if (i==8) return {54,188,234,216};
-  const float x=55+45.f*(i%4),y=i<4 ? 72.f : 145.f;
+  if (i==9) return {54,186,268,216};
+  if (i==8) return {54,218,268,248};
+  const float x=59+54.f*(i%4),y=i<4 ? 72.f : 145.f;
   return {x,y,x+42,y+37};
 }
 int TileAt(float x,float y) {
-  for (int i=0;i<=8;++i) if (TileCell(i).Contains(x,y)) return i;
+  for (int i=0;i<=9;++i) if (TileCell(i).Contains(x,y)) return i;
   return -1;
 }
 BOOL CALLBACK CollectDisplays(HMONITOR monitor,HDC,LPRECT,LPARAM data) {
@@ -421,6 +539,23 @@ void Window::CloseTiles() {
   }
 }
 void Window::ApplyTile(int slot) {
+  if (fullscreen_) {
+    fullscreen_=false;
+    CloseTiles();
+    SetWindowPlacement(hwnd_,&previous_);
+    if (slot==9) return;
+  } else if (slot==9) {
+    MONITORINFO info{};
+    info.cbSize=sizeof(info);
+    previous_.length=sizeof(previous_);
+    if (!GetWindowPlacement(hwnd_,&previous_) ||
+        !GetMonitorInfoW(MonitorFromWindow(hwnd_,MONITOR_DEFAULTTONEAREST),&info)) return;
+    CloseTiles();
+    if (IsZoomed(hwnd_)) ShowWindow(hwnd_,SW_RESTORE);
+    const auto& r=info.rcMonitor;
+    fullscreen_=SetWindowPos(hwnd_,HWND_TOP,r.left,r.top,r.right-r.left,r.bottom-r.top,0)!=FALSE;
+    return;
+  }
   RECT r{};
   if (!TileTarget(slot,&r)) return;
   CloseTiles();
@@ -430,28 +565,33 @@ void Window::ApplyTile(int slot) {
 
 void Window::DrawTileMenu(Canvas& canvas,int hot) {
   const auto& p=theme_.palette;
-  const bool zh=i18n::CurrentLocale()==i18n::Locale::kZhCN;
   canvas.FillRoundRect(kTileMenu.Inset(-2),14,Color{0,0,0,.28f});
   canvas.FillRoundRect(kTileMenu,12,WithAlpha(p.sidebar,.99f));
   canvas.DrawLine(66,46,73,38,p.border,1);
   canvas.DrawLine(73,38,80,46,p.border,1);
   for (float line=0;line<=8;++line)
     canvas.DrawLine(73-line*.88f,39+line,73+line*.88f,39+line,p.sidebar,1.4f);
-  canvas.StrokeRoundRect(kTileMenu.Inset(.5f),12,WithAlpha(p.border,.72f),1);
+  DrawPopupEdge(canvas,kTileMenu,12,p.card,theme_.high_contrast,p.border);
   auto text=CaptionStyle(tokens_);
   text.size=11;
-  canvas.DrawText(zh ? L"移动与调整大小" : L"Move and resize",{60,52,234,73},text,p.secondary);
-  canvas.DrawLine(60,116,228,116,p.divider,1);
-  canvas.DrawText(zh ? L"四分屏" : L"Quarters",{60,120,234,144},text,p.secondary);
-  for (int i=0;i<=8;++i) {
+  canvas.DrawText(i18n::TW(i18n::S::kWindowMoveAndResize),{60,52,234,73},text,p.secondary);
+  canvas.DrawLine(60,116,262,116,p.divider,1);
+  canvas.DrawText(i18n::TW(i18n::S::kWindowArrangeInQuarters),{60,120,234,144},text,p.secondary);
+  for (int i=0;i<=9;++i) {
     RECT target{};
-    const bool enabled=TileTarget(i,&target);
+    const bool enabled=i==9 || TileTarget(i,&target);
     const auto ink=enabled ? p.text : WithAlpha(p.text,.3f);
     const auto cell=TileCell(i);
     if (i==hot && enabled) canvas.FillRoundRect(cell,7,p.hover);
+    if (i==9) {
+      canvas.DrawLine(60,184,262,184,p.divider,1);
+      text.align=TextAlign::kCenter;
+      canvas.DrawText(i18n::TW(fullscreen_?i18n::S::kWindowExitFullScreenEsc:i18n::S::kWindowFullScreenF11),cell,text,ink);
+      continue;
+    }
     if (i==8) {
       text.align=TextAlign::kCenter;
-      canvas.DrawText(zh ? L"移至下一台显示器" : L"Move to next display",cell,text,ink);
+      canvas.DrawText(i18n::TW(i18n::S::kWindowMoveToNextDisplay),cell,text,ink);
       continue;
     }
     const auto c=cell.Center();
@@ -467,6 +607,7 @@ void Window::PerformChromeAction(ChromeAction action) {
     case ChromeAction::kClose: PostMessageW(hwnd_, WM_CLOSE, 0, 0); break;
     case ChromeAction::kMinimize: ShowWindow(hwnd_, SW_MINIMIZE); break;
     case ChromeAction::kMaximize:
+      if (fullscreen_) {ApplyTile(9);break;}
       ShowWindow(hwnd_, IsZoomed(hwnd_) ? SW_RESTORE : SW_MAXIMIZE);
       break;
     case ChromeAction::kMenu: {
@@ -502,6 +643,10 @@ LRESULT Window::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpa
       GetClientRect(hwnd, &client);
       chrome_ = LayoutChrome(ToDipX(client.right), tokens_, options_.inset_sidebar);
       const float x=ToDipX(point.x), y=ToDipY(point.y);
+      if (composition_ && !options_.native_children && !IsZoomed(hwnd) &&
+          !ContainsRoundedRect(ToDipX(client.right), ToDipY(client.bottom), tokens_.radii.window,
+                               ToDipX(point.x) + .5f * ToDipX(1), ToDipY(point.y) + .5f * ToDipY(1)))
+        return HTTRANSPARENT;
       const auto hit=HitTestFrame(hwnd,chrome_,x,y,ToDipY(client.bottom));
       if (hit==HTCAPTION && (HeaderControl(x,y) || (tile_open_ && kTileMenu.Inset(-18).Contains(x,y)))) return HTCLIENT;
       return hit;
@@ -518,14 +663,23 @@ LRESULT Window::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpa
       active_ = IsInternalForeground(hwnd);
       InvalidateRect(hwnd, nullptr, FALSE);
       break;
+    case WM_SETTINGCHANGE:
+    case WM_DISPLAYCHANGE:
+      if (IsZoomed(hwnd)) SetTimer(hwnd, dw::ui::kWorkAreaTimer, 100, nullptr);
+      break;
     case WM_GETMINMAXINFO: {
       auto* info = reinterpret_cast<MINMAXINFO*>(lparam);
+      dw::ui::QueryMaximizeBounds(hwnd, info);
       info->ptMinTrackSize.x = ToPx(static_cast<float>(min_width_dip_));
       info->ptMinTrackSize.y = ToPx(static_cast<float>(min_height_dip_));
       return 0;
     }
     case WM_SIZE:
+      if (wparam == SIZE_MAXIMIZED) SetTimer(hwnd, dw::ui::kWorkAreaTimer, 100, nullptr);
       if (wparam == SIZE_MINIMIZED) {
+        in_move_loop_=false;
+        move_frames_.Reset(hwnd);
+        move_content_.Reset();
         OnMinimized();
         return 0;
       }
@@ -569,12 +723,62 @@ LRESULT Window::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpa
       Invalidate();
       return 0;
     }
+    case WM_PRINT:
+    case WM_PRINTCLIENT:
+      // 无重定向的合成窗口由本窗口提供自己的像素，供模态弹窗取样。
+      if(surface_ && !painting_ && wparam) {
+        std::vector<uint8_t> pixels;
+        UINT w=0,h=0;
+        std::string error;
+        if(CaptureFrame(&pixels,&w,&h,&error) && w && h && pixels.size()==size_t(w)*h*4) {
+          BITMAPINFO info{};
+          info.bmiHeader={sizeof(BITMAPINFOHEADER),LONG(w),-LONG(h),1,32,BI_RGB};
+          SetDIBitsToDevice(reinterpret_cast<HDC>(wparam),0,0,w,h,0,0,0,h,pixels.data(),&info,DIB_RGB_COLORS);
+          if(message==WM_PRINT && (lparam&PRF_CHILDREN))
+            DefWindowProcW(hwnd,WM_PRINT,wparam,PRF_CHILDREN|PRF_CHECKVISIBLE);
+          return 1;
+        }
+      }
+      break;
     case WM_PAINT:
       PaintFrame();
       return 0;
     case WM_ERASEBKGND:
       return 1;
+    case WM_ENTERSIZEMOVE:
+      move_frames_.Reset(hwnd);
+      in_move_loop_=true;
+      break;
+    case WM_SIZING:
+      move_frames_.Reset(hwnd);
+      in_move_loop_=false;
+      move_content_.Reset();
+      break;
+    case WM_CANCELMODE:
+    case WM_EXITSIZEMOVE:
+      if(in_move_loop_) {
+        move_frames_.Reset(hwnd);
+        in_move_loop_=false;
+        move_content_.Reset();
+        if(uses_wallpaper_)Invalidate();
+      }
+      break;
+    case WM_MOVE:
+      if(created_ && NeedsWallpaperFrame() && !IsIconic(hwnd)) {
+        if(in_move_loop_)move_frames_.Request(hwnd);
+        else InvalidateRect(hwnd,nullptr,FALSE);
+      }
+      break;
     case WM_TIMER:
+      if(wparam==MoveFrames::kTimer) {
+        move_frames_.OnTimer(hwnd);
+        return 0;
+      }
+      if (wparam == dw::ui::kWorkAreaTimer) {
+        KillTimer(hwnd, dw::ui::kWorkAreaTimer);
+        dw::ui::FitMaximizedWindow(hwnd);
+        return 0;
+      }
       if (wparam==kTileTimer) {
         KillTimer(hwnd,kTileTimer);
         if (hot_action_==ChromeAction::kMaximize && CanTile() && !GetCapture()) {
@@ -679,15 +883,23 @@ LRESULT Window::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpa
       return 0;
     }
     case WM_SETCURSOR:
+      if(LOWORD(lparam)>=HTLEFT && LOWORD(lparam)<=HTBOTTOMRIGHT)
+        return DefWindowProcW(hwnd_,message,wparam,lparam);
       UpdateCursor();
       return TRUE;
     case WM_CAPTURECHANGED:
+      OnMessage(message,wparam,lparam);
       if (pressed_action_ != ChromeAction::kNone) {
         pressed_action_ = ChromeAction::kNone;
         Invalidate();
       }
       return 0;
     case WM_KEYDOWN:
+      if ((fullscreen_ && (wparam==VK_ESCAPE || wparam==VK_F11)) ||
+          (wparam==VK_F11 && options_.tiling && CanTile())) {
+        if (!(lparam & (1LL<<30))) ApplyTile(9);
+        return 0;
+      }
       if (options_.tiling && CanTile() && wparam==VK_F10 && (GetKeyState(VK_CONTROL)&0x8000)) {
         tile_open_=true; tile_hot_=0; Invalidate(); return 0;
       }
@@ -696,7 +908,7 @@ LRESULT Window::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpa
         else if (wparam==VK_RETURN || wparam==VK_SPACE) ApplyTile(tile_hot_);
         else if (wparam==VK_LEFT || wparam==VK_RIGHT || wparam==VK_UP || wparam==VK_DOWN || wparam==VK_TAB) {
           const int delta=wparam==VK_UP ? -4 : wparam==VK_DOWN ? 4 : wparam==VK_LEFT ? -1 : 1;
-          tile_hot_=(std::max(0,tile_hot_)+delta+9)%9;
+          tile_hot_=(std::max(0,tile_hot_)+delta+10)%10;
           Invalidate();
         }
         return 0;
@@ -733,6 +945,8 @@ LRESULT Window::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpa
       break;
     }
     case WM_DESTROY:
+      RemovePropW(hwnd,L"DW.Workspace");
+      RemovePropW(hwnd,L"DW.Light");
       ReleaseRenderer();
       OnDestroyed();
       hwnd_ = nullptr;
@@ -773,7 +987,7 @@ bool Window::ComposeFrame(const gfx::Surface::DrawCallback& callback, std::strin
 bool Window::CaptureFrame(std::vector<uint8_t>* pixels, UINT* width, UINT* height,
                           std::string* error) {
   if (!surface_) {
-    if (error) *error = "当前后端不支持窗口像素捕获";
+    if (error) *error = i18n::T(i18n::S::kWindowWindowCaptureUnavailable);
     return false;
   }
   auto draw = [this](ID2D1RenderTarget* target, std::string* draw_error) {
@@ -784,12 +998,16 @@ bool Window::CaptureFrame(std::vector<uint8_t>* pixels, UINT* width, UINT* heigh
     if (!canvas_ || canvas_->target() != target) {
       canvas_ = std::make_unique<Canvas>(target, dwrite_.Get(), tokens_);
     }
-    canvas_->Clear(theme_.palette.window);
+    const RectF bounds{0,0,body_rect_.right,body_rect_.bottom};
+    canvas_->Clear(Color{0,0,0,0});
+    canvas_->PushRoundClip(bounds,IsZoomed(hwnd_)?0:tokens_.radii.window);
+    canvas_->FillRect(bounds,theme_.palette.window);
     OnPaint(*canvas_);
     if (!options_.inset_sidebar) DrawDivider(*canvas_, theme_.palette, 0.0f, body_rect_.right,
                 tokens_.sizes.titlebar - 0.5f);
     DrawChrome(*canvas_, theme_.palette, tokens_, chrome_, options_.inset_sidebar ? L"" : options_.title, true,
                IsZoomed(hwnd_) == TRUE, false, ChromeAction::kNone, ChromeAction::kNone);
+    canvas_->PopRoundClip();
     return true;
   };
   return surface_->DrawCallbackAndCapture(draw, pixels, width, height, error);

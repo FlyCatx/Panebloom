@@ -1,3 +1,4 @@
+// 控件样式与侧栏动效。主要接口为 ResolveColor、ResolveText、ControlHeight。
 #include "ui/ui_standard.h"
 
 #include <algorithm>

@@ -1,3 +1,4 @@
+// Load、Serialize 与 Save 读写组件配置，Watcher 持有文件变更监听线程。
 #include "config/config.h"
 
 #include <windows.h>
@@ -118,6 +119,7 @@ bool ParseWidgetType(const std::string& name, WidgetType* type) {
       {"quick-launch", WidgetType::kQuickLaunch},
       {"quick_launch", WidgetType::kQuickLaunch},
       {"template", WidgetType::kTemplate},
+      {"screen-time", WidgetType::kScreenTime}, {"stocks", WidgetType::kStocks}, {"map", WidgetType::kMap},
       {"weather", WidgetType::kWeather},
       {"analog-clock", WidgetType::kAnalogClock},
       {"date", WidgetType::kDate},
@@ -129,6 +131,7 @@ bool ParseWidgetType(const std::string& name, WidgetType* type) {
       {"battery", WidgetType::kBattery},
       {"control-center", WidgetType::kControlCenter},
       {"toggle", WidgetType::kToggle},
+      {"organizer", WidgetType::kOrganizer},
       {"folder", WidgetType::kFolder},
       {"links", WidgetType::kLinks},
       {"search", WidgetType::kSearch},
@@ -175,6 +178,9 @@ const char* WidgetTypeName(WidgetType type) {
     case WidgetType::kPomodoro: return "pomodoro";
     case WidgetType::kQuickLaunch: return "quick-launch";
     case WidgetType::kTemplate: return "template";
+    case WidgetType::kScreenTime: return "screen-time";
+    case WidgetType::kStocks: return "stocks";
+    case WidgetType::kMap: return "map";
     case WidgetType::kWeather: return "weather";
     case WidgetType::kAnalogClock: return "analog-clock";
     case WidgetType::kDate: return "date";
@@ -186,6 +192,7 @@ const char* WidgetTypeName(WidgetType type) {
     case WidgetType::kBattery: return "battery";
     case WidgetType::kControlCenter: return "control-center";
     case WidgetType::kToggle: return "toggle";
+    case WidgetType::kOrganizer: return "organizer";
     case WidgetType::kFolder: return "folder";
     case WidgetType::kLinks: return "links";
     case WidgetType::kSearch: return "search";
@@ -220,6 +227,7 @@ bool IsAllowedDataKey(const std::string& key) {
       "process.private_bytes", "process.io_read",  "process.io_write",
       "net.rx",             "net.tx",              "battery.percent",
       "battery.charging",   "uptime",              "system.commit",
+      "gpu.usage", "gpu.dedicated", "disk.read", "disk.write",
   };
   return kKeys.count(key) != 0;
 }
@@ -582,7 +590,7 @@ bool ReadSettings(const cJSON* widget, const cJSON* settings, Widget* out,
     if (get_number("radius", &radius) && radius >= 0 && radius <= 128) out->panel_radius = radius;
   } else if (out->type == WidgetType::kData) {
     reject_unknown({"rows", "font_size", "font_family", "font_weight", "color", "radius",
-                    "panel", "padding", "title", "layout"});
+                    "panel", "padding", "title", "layout", "ordered_metrics"});
     const cJSON* rows = settings ? Opt(settings, "rows") : nullptr;
     if (!rows || !cJSON_IsArray(rows)) {
       errors->push_back(MakeError("widget.json", settings_path + ".rows", "array of data keys",
@@ -668,6 +676,8 @@ bool ReadSettings(const cJSON* widget, const cJSON* settings, Widget* out,
     if (get_bool("panel", &panel)) out->panel = panel;
     double radius = out->panel_radius;
     if (get_number("radius", &radius) && radius >= 0 && radius <= 128) out->panel_radius = radius;
+  } else if (out->type == WidgetType::kScreenTime || out->type == WidgetType::kStocks || out->type == WidgetType::kMap) {
+    reject_unknown({});
   } else if (out->type == WidgetType::kWeather) {
     reject_unknown({"view", "location", "latitude", "longitude", "unit", "refresh_minutes",
                     "font_family", "font_size", "font_weight", "align", "color",
@@ -1123,7 +1133,7 @@ bool ReadPlacementObject(const cJSON* object, const std::string& path, const std
                                 Format("%d/%d", column, row), "grid coordinate out of range"));
   }
   if (columns < 1 || columns > 16 || rows < 1 || rows > 16 ||
-      !layout::LegalSpan(layout::Span{columns, rows})) {
+      (out->type!=WidgetType::kOrganizer && !layout::LegalSpan(layout::Span{columns, rows}))) {
     errors->push_back(MakeError(file, path, "legal span up to 16x16",
                                 Format("%dx%d", columns, rows), "illegal grid span"));
   }
@@ -1238,6 +1248,13 @@ bool ReadWidget(const cJSON* root, const std::string& path, const std::string& f
   if (!ReadOptionalBool(root, "alternate_style", path, &out->alternate_style, &error)) {
     errors->push_back(MakeError(file, path + ".alternate_style", "boolean", "", error));
   }
+  if (!ReadOptionalString(root,"card_style",path,&out->card_style,&error) ||
+      (out->card_style!="follow" && out->card_style!="auto" && out->card_style!="color" &&
+       out->card_style!="mono" && out->card_style!="tint")) {
+    errors->push_back(MakeError(file,path+".card_style","style",out->card_style,"invalid style"));
+    return false;
+  }
+  if(out->card_style=="tint")out->card_style="follow";
   if (!ReadOptionalBool(root, "focus_glass", path, &out->focus_glass, &error)) {
     errors->push_back(MakeError(file, path + ".focus_glass", "boolean", "", error));
     return false;
@@ -1758,9 +1775,24 @@ LoadResult Load(const std::filesystem::path& config_dir,
         }
       }
       if (candidate.schema_version >= 2) {
-        if (!layout::LegalSpan(layout::Span{parsed.span_columns, parsed.span_rows})) {
+        // 旧版会话卡片保留内容，按可用宽度迁移到两行。
+        if(parsed.type==WidgetType::kData){
+          parsed.span_columns=parsed.span_columns>=4 || parsed.span_rows>=4?4:2;
+          parsed.span_rows=parsed.span_rows>=4?4:2;
+          const auto settings=Opt(widget,"settings");
+          if(!(settings && cJSON_IsTrue(Opt(settings,"ordered_metrics"))) &&
+             (parsed.rows==std::vector<std::string>{"cpu.usage","memory.usage","net.rx"} ||
+              parsed.rows==std::vector<std::string>{"cpu.usage","memory.usage","memory.used"}))
+            parsed.rows=parsed.MonitorDefaults();
+        }
+        if (parsed.type==WidgetType::kAiChat) {
+          parsed.span_columns=parsed.span_columns>=4?4:2;
+          parsed.span_rows=2;
+          parsed.has_collapse_bookmark=false;
+        }
+        if (parsed.type!=WidgetType::kOrganizer && !layout::LegalSpan(layout::Span{parsed.span_columns, parsed.span_rows})) {
           result.errors.push_back(MakeError(widget_file, path + ".grid",
-                                            "one of the seven legal spans",
+                                            "legal grid span",
                                             Format("%dx%d", parsed.span_columns,
                                                    parsed.span_rows),
                                             "unsupported widget span"));
@@ -1894,6 +1926,10 @@ std::string SerializeWidget(const Widget& widget, std::string* error) {
     AppendKey(&out, "alternate_style");
     out += "true,\n      ";
   }
+  if (widget.card_style!="follow") {
+    AppendKey(&out,"card_style");
+    out += "\"" + JsonEscape(widget.card_style) + "\",\n      ";
+  }
   if (!widget.focus_glass) {
     AppendKey(&out, "focus_glass");
     out += "false,\n      ";
@@ -1979,6 +2015,7 @@ std::string SerializeWidget(const Widget& widget, std::string* error) {
       break;
     case WidgetType::kData:
       if (!widget.text.empty()) AppendStringSetting(&out, "title", widget.text, &first);
+      AppendBoolSetting(&out, "ordered_metrics", true, &first);
       AppendStringSetting(&out, "layout", widget.data_layout, &first);
       add_font();
       add_color();
@@ -2031,6 +2068,10 @@ std::string SerializeWidget(const Widget& widget, std::string* error) {
       break;
     case WidgetType::kTemplate:
       add_color();
+      break;
+    case WidgetType::kScreenTime:
+    case WidgetType::kStocks:
+    case WidgetType::kMap:
       break;
     case WidgetType::kWeather:
       AppendStringSetting(&out, "view", widget.weather_view, &first);

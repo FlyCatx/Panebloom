@@ -140,7 +140,9 @@ class Service {
   Conversation* FindConversation(const std::string& id);
   const Conversation* FindConversation(const std::string& id) const;
   std::string NewConversation(const std::string& connection_id);
-  void DeleteConversation(const std::string& id);
+  const std::vector<Conversation>& deleted() const { return deleted_; }
+  enum class HistoryAction { Delete, Restore, Purge };
+  bool UpdateHistory(const std::string& id, HistoryAction action, std::string* error);
   void SetDraft(const std::string& id, const std::string& draft);
 
   // 请求
@@ -168,11 +170,11 @@ class Service {
   void StartRequest(Conversation* conversation, const Connection& connection,
                     const std::string& key, const std::string& text);
   void DrainEvents();
-  void CommitHistory();
+  bool CommitHistory();
   bool LoadHistory(std::string* error);
 
   ConfigStore config_store_;
-  std::vector<Conversation> conversations_;
+  std::vector<Conversation> conversations_, deleted_;
   std::filesystem::path history_path_;
   std::shared_ptr<Events> events_;
   ChatState state_;

@@ -1,3 +1,4 @@
+// 编码转换与字符串工具。主要接口为 DecodeUtf8、EncodeUtf16、CLocale。
 #include "common/strings.h"
 
 #include <windows.h>

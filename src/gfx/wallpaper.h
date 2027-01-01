@@ -1,3 +1,4 @@
+// 壁纸缓存、模糊和玻璃材质。主要接口为 ComputeGlassEdgeWeights、ComputeWallpaperLayout、Initialize。
 #pragma once
 
 #include <windows.h>
@@ -19,7 +20,7 @@
 #include "gfx/liquid_glass.h"
 #include "gfx/wallpaper_source.h"
 
-namespace dw::scene { struct HostImage; }
+#include "gfx/glass_preview.h"
 #include "gfx/wallpaper_host.h"
 
 namespace dw::gfx {
@@ -75,7 +76,7 @@ class WallpaperBackdrop {
 
   // 功能：推进后台来源并核对当前内容键。只构建缺失键，旧可用帧保留到退休。
   // 返回：有新的可绘制位图或来源变化时为 true。
-  bool Prepare();
+  bool Prepare(const std::vector<RECT>* visible=nullptr);
   bool settled() const;
   bool available() const { return status_ == "active" || live_active_; }
 
@@ -83,10 +84,11 @@ class WallpaperBackdrop {
   // 固定间隔节流，只抓取壁纸窗口而不是整屏；失败自动退避并回退静态壁纸。
   // 返回：本拍产生新壁纸帧（玻璃需要重绘）时为 true。
   // 线程：拥有 RenderDevice 的 UI 线程；不进入逐帧绘制回调。
-  bool UpdateLiveWallpaper();
+  bool UpdateLiveWallpaper(const std::vector<RECT>& visible);
   bool live_active() const { return live_active_; }
   const char* live_status_code() const { return live_status_.c_str(); }
   const char* live_error() const { return live_error_.c_str(); }
+  size_t active_sessions() const { return sessions_.size(); }
   uint64_t live_frame_count() const { return live_frame_count_; }
   // 功能：验收诊断：检测动态壁纸宿主、抓取一帧并写出 PNG 与说明。不改变
   // 产品运行路径；只在 UI 线程、设备可用时调用。
@@ -95,8 +97,9 @@ class WallpaperBackdrop {
 
   // 功能：在目标上直接绘制窗口覆盖区域的壁纸切片。
   // 线程：拥有 target 的 UI 线程；不查询、不解码、不等待、不写文件。
+  void PrepareWindowBlur(const RECT& area);
   bool Draw(ID2D1RenderTarget* target, const RECT& window_px, float dpi,
-            std::string* error) const;
+            std::string* error, float opacity=1.f, bool live_only=false);
 
   // 功能：独立 2x2 液态玻璃预览的真实折射。只在设备上下文可用时执行
   // 裁剪 → 高斯 → GlassClone 光学着色；失败返回 false 由调用方回退普通壁纸。
@@ -105,15 +108,16 @@ class WallpaperBackdrop {
   // 功能：在绘制事务开始前准备卡片材质；返回可直接合成的位图。
   Microsoft::WRL::ComPtr<ID2D1Bitmap1> PrepareGlass(const RECT& window_px, float dpi,
                      float radius_dip, const GlassParams& params, std::string* error,
-                     scene::HostImage* preview = nullptr) const;
+                     ui::Color fill={0,0,0,0}) const;
   bool DrawGlass(ID2D1RenderTarget* target, const RECT& window_px, float dpi,
                  float card_width_dip, float card_height_dip, float radius_dip,
                  const GlassParams& params, std::string* error) const;
-  // 功能：为设置页生成不依赖桌面壁纸的确定性玻璃预览（白底黑字 + 小玻璃）。
-  // 线程：UI 线程；只做一次 CPU 合成，不查询壁纸、不解码、不进入窗口绘制路径。
-  bool RenderGlassPreview(int width, int height, float radius, const GlassParams& params,
-                          scene::HostImage* output, std::string* error) const;
+  // 宽高为物理像素，圆角为 DIP。仅在设备线程生成并复用预览资源。
+  bool RenderGlassPreview(int width, int height, float radius, float dpi,
+                          GlassPreviewPattern pattern, const GlassParams& params,
+                          GlassPreviewFrame* output, std::string* error) const;
 
+  void SetGlassEdgeStyle(ui::GlassEdgeStyle style) { glass_edge_ = style; }
   bool glass_supported() const { return glass_supported_; }
   bool glass_csharp_used() const { return glass_csharp_used_; }
   bool glass_native_used() const { return glass_native_used_; }
@@ -152,6 +156,23 @@ class WallpaperBackdrop {
   std::wstring LiveMonitorKey(const RECT& rect) const;
   const WallpaperImage* FindLiveImage(const WallpaperMonitor& monitor) const;
   bool PrepareLiveBlur(const WallpaperMonitor& monitor, LiveFrame* frame);
+  struct CaptureSession {
+  std::unique_ptr<WallpaperFrameCapturer> live_capturer_;
+  HWND fallback_window_ = nullptr;
+  int64_t first_frame_deadline_ = 0;
+  std::unique_ptr<WallpaperPrintStream> print_stream_;
+  HWND printed_window_ = nullptr;
+  unsigned live_capture_failures_ = 0;
+
+  // 后台抓取只持有 HWND 与自己的结果，不访问设备或 WallpaperBackdrop。
+  HWND live_window_ = nullptr;
+  RECT live_monitor_rect_{};
+  int64_t live_last_capture_ms_ = 0, live_next_retry_ms_ = 0;
+  };
+  std::map<std::wstring,CaptureSession> sessions_;
+  const RECT* polling_rect_ = nullptr;
+  bool PollMonitor();
+  void SwapSession(CaptureSession& s);
   bool OpenLiveCapture();
   void CloseLiveCapture();
   // 功能：同一失败原因只记录一次，避免无宿主时每个定时器都写日志。
@@ -159,7 +180,7 @@ class WallpaperBackdrop {
   bool BuildTexture(const WallpaperMonitor& monitor, const WallpaperImage& image,
                     BackdropEntry* entry, std::string* error, bool trace_build = true,
                     ID3D11Texture2D* gpu = nullptr);
-  void ApplySource(WallpaperSource source);
+  bool ApplySource(WallpaperSource source);
   bool EvictFor(uint64_t incoming_bytes);
   static uint64_t EstimateBytes(const RECT& rect);
 
@@ -190,18 +211,19 @@ class WallpaperBackdrop {
   mutable bool glass_native_used_ = false;
   mutable std::string glass_backend_ = "wallpaper";
   // 当前调试版 GlassClone 材质：组件背景与设置页预览共用同一实现。
+  ui::GlassEdgeStyle glass_edge_;
   mutable LiquidGlassMaterial liquid_glass_;
-  // 设置页预览的确定性合成缓存：键包含尺寸、半径、参数哈希和设备代次。
+  // 仅缓存当前未折射的底图，参数调整复用底图，材质缓存按样张版本区分。
+  mutable Microsoft::WRL::ComPtr<ID2D1Bitmap1> preview_source_;
+  mutable uint64_t preview_stamp_ = 0;
   mutable std::wstring glass_preview_key_;
   mutable std::vector<uint8_t> glass_preview_bgra_;
   // 动态壁纸：宿主会话、最近帧与诊断状态。只在 UI 线程访问。
   std::unique_ptr<WallpaperFrameCapturer> live_capturer_;
   HWND fallback_window_ = nullptr;
   int64_t first_frame_deadline_ = 0;
-  std::future<PrintedWallpaperFrame> printed_frame_;
+  std::unique_ptr<WallpaperPrintStream> print_stream_;
   HWND printed_window_ = nullptr;
-  uint64_t capture_generation_ = 0;
-  uint64_t printed_generation_ = 0;
   unsigned live_capture_failures_ = 0;
 
   // 后台抓取只持有 HWND 与自己的结果，不访问设备或 WallpaperBackdrop。

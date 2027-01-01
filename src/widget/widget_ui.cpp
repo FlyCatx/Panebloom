@@ -1,9 +1,11 @@
+// 组件排版与命中区域工具。Settings 按原文缓存小型配置，缓存归调用线程所有。
 #include "widget/widget_ui.h"
 #include "ui/tokens.h"
 
-#include "app/widget_metrics.h"
+#include "widget/widget_metrics.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 
@@ -31,6 +33,9 @@ bool IsLegacy(config::WidgetType type) {
     case config::WidgetType::kPomodoro:
     case config::WidgetType::kQuickLaunch:
     case config::WidgetType::kTemplate:
+    case config::WidgetType::kMap:
+    case config::WidgetType::kScreenTime:
+    case config::WidgetType::kStocks:
     case config::WidgetType::kWeather:
     case config::WidgetType::kUnknown:
       return true;
@@ -43,42 +48,38 @@ bool IsLegacy(config::WidgetType type) {
 
 class Settings::Impl {
  public:
-  bool Parse(const std::string& text) {
-    if (text.empty() || text == "{}") {
-      document = std::make_unique<json::Document>();
-      valid = true;
-      root = nullptr;
-      return true;
-    }
-    auto parsed = std::make_unique<json::Document>();
-    std::string error;
-    if (!json::Document::Parse(text, json::Limits{}, parsed.get(), &error)) {
-      valid = false;
-      return false;
-    }
-    if (!parsed->root() || !cJSON_IsObject(parsed->root())) {
-      valid = false;
-      return false;
-    }
-    document = std::move(parsed);
-    root = document->root();
-    valid = true;
-    return true;
+  explicit Impl(const std::string& text) {
+    if (text.empty() || text == "{}") return;
+    valid = json::Document::Parse(text, json::Limits{}, &document, nullptr) &&
+            cJSON_IsObject(document.root());
   }
 
   const cJSON* Find(const char* key) const {
-    return root ? cJSON_GetObjectItemCaseSensitive(root, key) : nullptr;
+    return valid && document.root() ? cJSON_GetObjectItemCaseSensitive(document.root(), key) : nullptr;
   }
-
-  std::unique_ptr<json::Document> document;
-  const cJSON* root = nullptr;
-  bool valid = false;
-  std::string empty;
+  json::Document document;
+  bool valid = true;
 };
 
-Settings::Settings(const config::Widget& widget)
-    : impl_(std::make_shared<Impl>()) {
-  valid_ = impl_->Parse(widget.settings_json);
+// 小配置按原文匹配，切换布局或撤销后不会复用旧值。每线程最多保留 32 份小文档。
+Settings::Settings(const config::Widget& widget) {
+  const auto& text = widget.settings_json;
+  if (text.empty() || text == "{}") {
+    static const auto empty = std::make_shared<const Impl>("{}");
+    impl_ = empty;
+  } else if (text.size() <= 2048) {
+    struct Slot {
+      std::string key;
+      std::shared_ptr<const Impl> value;
+    };
+    thread_local std::array<Slot, 32> slots;
+    auto& entry = slots[std::hash<std::string>{}(text) % slots.size()];
+    if (entry.key != text) entry = {text, std::make_shared<const Impl>(text)};
+    impl_ = entry.value;
+  } else {
+    impl_ = std::make_shared<const Impl>(text);
+  }
+  valid_ = impl_->valid;
 }
 
 bool Settings::GetBool(const char* key, bool fallback) const {
@@ -109,12 +110,12 @@ std::string Settings::GetString(const char* key, const std::string& fallback,
   return value;
 }
 
-const std::string& Settings::text(const char* key) const {
-  static const std::string kEmpty;
-  const cJSON* item = impl_->Find(key);
-  if (!item || !cJSON_IsString(item) || !item->valuestring) return kEmpty;
-  impl_->empty = item->valuestring;
-  return impl_->empty;
+bool IsSlideImage(const std::string& name) {
+  const auto dot = name.rfind('.');
+  if (dot == name.npos || name.size() - dot > 5) return false;
+  const auto extension = ToLowerAscii(name.substr(dot));
+  return extension == ".png" || extension == ".jpg" || extension == ".jpeg" ||
+         extension == ".bmp" || extension == ".gif" || extension == ".webp";
 }
 
 bool Settings::Has(const char* key) const { return impl_->Find(key) != nullptr; }
@@ -278,15 +279,18 @@ double CardInset(const UiContext& context) {
                     static_cast<double>(style.inset));
 }
 
-void AddCardText(BuildResult* result, const UiContext& context, double x, double y,
+void AddCardText(BuildResult* result, const UiContext&, double x, double y,
                  double width, double height, const std::string& text, double size,
                  int weight, scene::Color color, const char* align) {
   if (width <= 0.0 || height <= 0.0 || text.empty()) return;
+  // 使用统一的中文字体和字号，再按小组件实际宽度收缩。
+  static const ui::Typography typography;
+  size = typography.Size(static_cast<float>(size));
   const double maximum = std::max(8.0, std::min(size, height * 0.92));
   const double font = app::widget_layout::FitFontSizeDip(text, width, maximum, 8.0);
   const auto line = app::widget_layout::TruncateTextToWidth(text, width, font);
   AddText(&result->scene, x, y, width, height, line, font, weight, color, align, false,
-          context.widget->font_family);
+          "Microsoft YaHei");
 }
 
 void AddSvgIcon(scene::Scene* scene_value, double x, double y, double width, double height,
@@ -426,10 +430,25 @@ void AddPanel(const UiContext& context, BuildResult* result) {
                                ? widget.background_opacity
                                : 1.0;
     const bool paper = widget.type == config::WidgetType::kSchedule || widget.type == config::WidgetType::kDate;
-    color = ToSceneColor(base, context.wallpaper_backdrop && !paper ? opacity * 0.72 : opacity);
+    color = ToSceneColor(base, context.wallpaper_backdrop && !paper && !context.neutral_glass ? opacity * 0.72 : opacity);
   }
   AddRoundRect(&result->scene, 0, 0, context.width, context.height, radius, color);
   using Type = config::WidgetType;
+  // 中性玻璃只画一层底色，跳过工具卡的纸面渐变。
+  if (context.neutral_glass) return;
+  // 工具卡使用与日历相同的圆角纸面和柔和明暗过渡，保留自定义背景。
+  const bool utility=widget.type==Type::kQuickLaunch || widget.type==Type::kFolder ||
+      widget.type==Type::kLinks || widget.type==Type::kSearch || widget.type==Type::kBattery ||
+      widget.type==Type::kStopwatch || widget.type==Type::kCalculator || widget.type==Type::kConverter ||
+      widget.type==Type::kClipboard || widget.type==Type::kControlCenter || widget.type==Type::kToggle;
+  if (utility && widget.background_color.empty()) {
+    auto& panel=result->scene.commands.back();
+    panel.gradient=true;
+    panel.color=Mix(color,context.widget_light_mode?scene::Color{1,1,1,color.a}:
+                    scene::Color{.28f,.28f,.29f,color.a},.62);
+    panel.gradient_end=Mix(color,context.widget_light_mode?scene::Color{.93f,.94f,.96f,color.a}:
+                    scene::Color{.14f,.14f,.15f,color.a},.58);
+  }
   if ((widget.type == Type::kDate || widget.type == Type::kSchedule) &&
       !context.widget_light_mode && widget.background_color.empty()) {
     auto& panel = result->scene.commands.back();

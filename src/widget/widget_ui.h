@@ -1,6 +1,6 @@
 #pragma once
 
-// 功能：0.2.0 内置组件的统一绘制/命中/状态接口。每个组件模块只依赖不可变
+// 功能：内置组件的统一绘制/命中/状态接口。每个组件模块只依赖不可变
 // 快照（配置、内容、系统数据、AI 会话状态）并返回场景命令与命中区域；不直接
 // 写配置、不发起网络/磁盘请求。
 // 所有权：值类型结果；UiContext 中的指针由宿主在调用期间保证有效。
@@ -44,6 +44,7 @@ struct UiContext {
   int columns = 1;
   int rows = 1;
   bool wallpaper_backdrop = false;
+  bool neutral_glass = false;  // 已在场景中确定中性底板，不叠加工具卡渐变。
   bool widget_light_mode = false;
   const ui::WidgetCardTokens* card_tokens = nullptr;
   // 宿主维护的共享快照（可为空）；组件不得在构建中触发刷新。
@@ -96,12 +97,11 @@ class Settings {
   double GetNumber(const char* key, double fallback, double minimum, double maximum) const;
   int GetInt(const char* key, int fallback, int minimum, int maximum) const;
   std::string GetString(const char* key, const std::string& fallback, size_t maximum) const;
-  const std::string& text(const char* key) const;
   bool Has(const char* key) const;
 
  private:
   class Impl;
-  std::shared_ptr<Impl> impl_;
+  std::shared_ptr<const Impl> impl_;
   bool valid_ = false;
 };
 
@@ -117,6 +117,9 @@ int64_t PomodoroDurationMs(const config::Widget& widget, const std::string& phas
 bool ChangePomodoro(config::Widget& widget, const std::string& action, int64_t now,
                     std::string* error);
 bool AdvancePomodoro(config::Widget& widget, int64_t now);
+
+// 目录订阅与实际绘制共用扩展名筛选。
+bool IsSlideImage(const std::string& name);
 
 // 轮播计时只改变显示索引，定时器与绘制使用相同的缓存键。
 inline size_t SlideIndex(const Settings& settings, int64_t now, size_t count) {
@@ -199,6 +202,7 @@ bool ResolveContainerChild(const config::Widget& parent, const std::string& acti
                            config::Widget* child, std::string* child_action,
                            std::string* error);
 // 功能：把宿主执行后的子实例设置写回父容器 settings_json。
+bool RuntimeChild(const config::Widget& parent,const std::string& id,config::Widget* child);
 bool PersistContainerChild(config::Widget* parent, const config::Widget& child,
                            std::string* error);
 

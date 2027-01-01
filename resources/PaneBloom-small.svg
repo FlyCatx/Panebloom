@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20">
+<title>PaneBloom</title>
+<defs><linearGradient id="blue" x2=".55" y2="1"><stop stop-color="#28B7FF"/><stop offset="1" stop-color="#3525C7"/></linearGradient></defs>
+<rect width="20" height="20" rx="5" fill="url(#blue)"/>
+<path d="M3 6Q2 4 5 3.5L12 2Q14 2 15 4L5 5Q4 5 4 9V15Z" fill="#85FBFF"/>
+<rect x="5" y="5" width="13" height="12" rx="2.5" fill="#75ADFF"/>
+<rect x="6" y="6" width="5" height="10" rx="1.5" fill="white"/>
+<rect x="12" y="6" width="5" height="4.5" rx="1.5" fill="white"/>
+<path d="M14.5 11L17.5 13.75 14.5 16.75 11.5 13.75Z" fill="#15119C"/>
+</svg>

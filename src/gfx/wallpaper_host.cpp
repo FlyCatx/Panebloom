@@ -11,6 +11,8 @@
 #include "gfx/wallpaper_host.h"
 
 #include <windows.foundation.h>
+#include <dxgi1_2.h>
+#include <d3d11_4.h>
 #include <windows.graphics.capture.interop.h>
 #include <windows.graphics.directx.direct3d11.h>
 #include <windows.graphics.directx.direct3d11.interop.h>
@@ -22,6 +24,9 @@
 #include <cstring>
 #include <cwctype>
 #include <mutex>
+#include <thread>
+#include <condition_variable>
+#include <chrono>
 
 #include "common/strings.h"
 
@@ -92,6 +97,7 @@ bool ContainsInsensitive(const std::wstring& text, const wchar_t* needle) {
 // 功能：识别壁纸渲染窗口的类名或标题。只匹配已知的壁纸程序命名，避免把
 // 普通全屏应用误当成壁纸来源。
 bool LooksLikeWallpaperWindow(const std::wstring& class_name, const std::wstring& title) {
+  if(class_name==L"WPEUI"||title==L"Wallpaper UI")return false;
   static const wchar_t* kKeywords[] = {L"wpedesktop", L"wallpaper", L"lively",
                                        L"dynamicdesktop"};
   for (const wchar_t* keyword : kKeywords) {
@@ -196,8 +202,11 @@ std::vector<WallpaperHost> FindWallpaperHosts() {
 }
 
 bool IsWallpaperEngineRenderer(const WallpaperHost& host) {
-  if (host.class_name != L"WPEDesktopDX11Window" ||
-      host.title != L"WPELiveWallpaper" || !host.content) return false;
+  const bool scene = host.class_name == L"WPEDesktopDX11Window" &&
+                     host.title == L"WPELiveWallpaper";
+  if (!host.content || (!scene && host.class_name != L"WPEVideoWallpaper")) return false;
+  const auto root = WindowClass(GetAncestor(host.content, GA_ROOT));
+  if (root != L"WorkerW" && root != L"Progman" && !scene) return false;
   HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, host.process_id);
   if (!process) return false;
   wchar_t path[MAX_PATH]{};
@@ -211,16 +220,58 @@ bool IsWallpaperEngineRenderer(const WallpaperHost& host) {
          _wcsicmp(name.c_str(), L"wallpaper32.exe") == 0;
 }
 
-PrintedWallpaperFrame PrintWallpaperFrame(HWND content) {
-  // 只使用宿主自己的窗口表面。两块 DIB 都由本线程拥有和释放。
-  if (!IsWindowVisible(content) || WindowClass(content) != L"WPEDesktopDX11Window" ||
-      WindowTitle(content) != L"WPELiveWallpaper") return {};
+// 子 HWND 不支持 WGC 时直接绘到 GDI 兼容的 DXGI 表面。
+// 工作线程在 Request 之前不再写入；主线程只排队一次 GPU 拷贝。
+struct RendererSurface {
+  ComPtr<ID3D11Texture2D> texture;
+  ComPtr<IDXGISurface1> surface;
+  bool disabled=false;
+  UINT active_width=0,active_height=0;
+  bool Draw(ID3D11Device* device, HWND content, UINT width, UINT height) {
+    if(disabled)return false;
+    if(width!=active_width||height!=active_height){
+      surface.Reset();texture.Reset();active_width=width;active_height=height;
+    }
+    if(!texture){
+      ComPtr<ID3D11Multithread> guard;
+      if(FAILED(device->QueryInterface(IID_PPV_ARGS(&guard))))return false;
+      guard->SetMultithreadProtected(TRUE);
+      D3D11_TEXTURE2D_DESC desc{};
+      desc.Width=width;desc.Height=height;
+      desc.ArraySize=desc.MipLevels=desc.SampleDesc.Count=1;
+      desc.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
+      desc.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;
+      desc.MiscFlags=D3D11_RESOURCE_MISC_GDI_COMPATIBLE;
+      if(FAILED(device->CreateTexture2D(&desc,nullptr,&texture)) ||
+         FAILED(texture.As(&surface)))return false;
+    }
+    HDC dc=nullptr;
+    if(FAILED(surface->GetDC(TRUE,&dc)))return false;
+    const bool ok=PrintWindow(content,dc,2u)!=FALSE;
+    return SUCCEEDED(surface->ReleaseDC(nullptr)) && ok;
+  }
+};
+
+static PrintedWallpaperFrame PrintWallpaperFrame(HWND content, ID3D11Device* device,RendererSurface& gpu) {
+  // 异步任务运行时窗口句柄可能已被复用，再次校验渲染窗口和进程。
+  WallpaperHost host{};
+  host.content = content;
+  host.class_name = WindowClass(content);
+  host.title = WindowTitle(content);
+  DWORD pid = 0;
+  GetWindowThreadProcessId(content, &pid);
+  host.process_id = pid;
+  if (!IsWindowVisible(content) || !IsWallpaperEngineRenderer(host) ||
+      SubtreeHasDesktopIcons(content)) return {};
   RECT rect{};
   if (!GetWindowRect(content, &rect)) return {};
   const LONG width = rect.right - rect.left;
   const LONG height = rect.bottom - rect.top;
   if (width < 1 || height < 1 || static_cast<int64_t>(width) * height > 33554432) return {};
-  const double scale = std::min({1.0, 960.0 / width, 600.0 / height});
+  if(gpu.Draw(device,content,width,height))
+    return {nullptr,0,static_cast<UINT>(width),static_cast<UINT>(height),gpu.texture.Get()};
+  gpu.disabled=true;
+  const double scale = std::min({1.0, 2560.0 / width, 1600.0 / height});
   const UINT out_width = std::max(1u, static_cast<UINT>(width * scale));
   const UINT out_height = std::max(1u, static_cast<UINT>(height * scale));
 
@@ -229,7 +280,14 @@ PrintedWallpaperFrame PrintWallpaperFrame(HWND content) {
     HBITMAP bitmap = nullptr;
     HGDIOBJ original = nullptr;
     void* pixels = nullptr;
+    LONG width=0,height=0;
     bool Create(LONG w, LONG h) {
+      if(bitmap && width==w && height==h)return true;
+      if(bitmap){
+        if(original && original!=HGDI_ERROR)SelectObject(dc,original);
+        DeleteObject(bitmap);bitmap=nullptr;
+        original=nullptr;pixels=nullptr;width=height=0;
+      }
       if (!dc) return false;
       BITMAPINFO info{};
       info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -241,37 +299,82 @@ PrintedWallpaperFrame PrintWallpaperFrame(HWND content) {
       bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
       if (!bitmap || !pixels) return false;
       original = SelectObject(dc, bitmap);
-      return original != nullptr && original != HGDI_ERROR;
+      if(!original||original==HGDI_ERROR)return false;
+      width=w;height=h;
+      return true;
     }
     ~Dib() {
       if (original && original != HGDI_ERROR) SelectObject(dc, original);
       if (bitmap) DeleteObject(bitmap);
       if (dc) DeleteDC(dc);
     }
-  } source, output;
-  if (!source.Create(width, height) ||
-      !output.Create(static_cast<LONG>(out_width), static_cast<LONG>(out_height)) ||
-      !PrintWindow(content, source.dc, 2u)) return {};
-  SetStretchBltMode(output.dc, HALFTONE);
-  SetBrushOrgEx(output.dc, 0, 0, nullptr);
-  if (!StretchBlt(output.dc, 0, 0, static_cast<int>(out_width), static_cast<int>(out_height),
-                  source.dc, 0, 0, width, height, SRCCOPY) || !GdiFlush()) return {};
-  const auto* begin = static_cast<const uint8_t*>(output.pixels);
-  const size_t size = static_cast<size_t>(out_width) * out_height * 4;
-  PrintedWallpaperFrame frame;
-  frame.width = out_width;
-  frame.height = out_height;
-  frame.pixels.assign(begin, begin + size);
-  const uint32_t first = (static_cast<uint32_t>(begin[2]) << 16) |
-                         (static_cast<uint32_t>(begin[1]) << 8) | begin[0];
-  bool varied = false;
-  for (size_t i = 0; i < size; i += 4) {
-    const uint32_t color = (static_cast<uint32_t>(begin[i + 2]) << 16) |
-                           (static_cast<uint32_t>(begin[i + 1]) << 8) | begin[i];
-    varied = varied || color != first;
-    frame.pixels[i + 3] = 255;
+  };
+  static thread_local Dib source,output;
+  if (!source.Create(width, height) || !PrintWindow(content, source.dc, 2u)) return {};
+  if (scale < 1.0) {
+    if (!output.Create(static_cast<LONG>(out_width), static_cast<LONG>(out_height))) return {};
+    SetStretchBltMode(output.dc, HALFTONE);
+    SetBrushOrgEx(output.dc, 0, 0, nullptr);
+    if (!StretchBlt(output.dc, 0, 0, static_cast<int>(out_width), static_cast<int>(out_height),
+                    source.dc, 0, 0, width, height, SRCCOPY)) return {};
   }
-  return varied ? std::move(frame) : PrintedWallpaperFrame{};
+  if (!GdiFlush()) return {};
+  auto* pixels=static_cast<uint32_t*>(scale<1.0?output.pixels:source.pixels);
+  const size_t count=static_cast<size_t>(out_width)*out_height;
+  const auto first=pixels[0]&0xffffffu;
+  size_t n=1;
+  while(n<count && (pixels[n]&0xffffffu)==first)++n;
+  if(n==count)return {};
+  // 回退 DIB 保持 Build024 材质输入的不透明 BGRA 契约。
+  for(size_t i=0;i<count;++i)pixels[i]|=0xff000000u;
+  const auto* bytes=reinterpret_cast<const uint8_t*>(pixels);
+  return {bytes,FrameFingerprint({bytes,count*4},out_width,out_height,out_width*4),out_width,out_height};
+}
+
+struct WallpaperPrintStream::State {
+  std::mutex mutex;
+  std::condition_variable wake;
+  bool stop=false,ready=false;
+  PrintedWallpaperFrame frame;
+};
+
+WallpaperPrintStream::WallpaperPrintStream(HWND content,ID3D11Device* device,std::function<void()> notify):state_(std::make_shared<State>()){
+  // 捕获线程持有自己的设备引用，不引用 UI 对象。外部窗口卡住时不阻塞 UI。
+  std::thread([state=state_,content,device=ComPtr<ID3D11Device>(device),notify=std::move(notify)]{
+    RendererSurface gpu;
+    for(;;){
+      PrintedWallpaperFrame frame{};
+      try{frame=PrintWallpaperFrame(content,device.Get(),gpu);}catch(...){}
+      std::unique_lock lock(state->mutex);
+      if(state->stop)return;
+      state->frame=frame;
+      state->ready=true;
+      // 只投递异步消息。与析构互斥，上一帧未消费时不排队更多帧。
+      if(notify)notify();
+      state->wake.wait(lock,[&]{return state->stop||!state->ready;});
+      if(state->stop)return;
+
+    }
+  }).detach();
+}
+
+WallpaperPrintStream::~WallpaperPrintStream(){
+  std::lock_guard lock(state_->mutex);
+  state_->stop=true;
+  state_->wake.notify_one();
+}
+
+bool WallpaperPrintStream::Poll(PrintedWallpaperFrame* frame){
+  std::lock_guard lock(state_->mutex);
+  if(!state_->ready)return false;
+  *frame=state_->frame;
+  return true;
+}
+
+void WallpaperPrintStream::Request(){
+  std::lock_guard lock(state_->mutex);
+  state_->ready=false;
+  state_->wake.notify_one();
 }
 
 std::vector<HWND> WallpaperCaptureCandidates(const WallpaperHost& host) {
@@ -550,7 +653,7 @@ bool WallpaperFrameDownsampler::Capture(ID3D11Device* device, ID3D11DeviceContex
   return true;
 }
 
-uint64_t FrameFingerprint(const std::vector<uint8_t>& pixels, UINT width, UINT height,
+uint64_t FrameFingerprint(std::span<const uint8_t> pixels, UINT width, UINT height,
                           UINT pitch) {
   if (pixels.empty() || width == 0 || height == 0 || pitch < width * 4) return 0;
   uint64_t hash = 1469598103934665603ull;

@@ -13,7 +13,7 @@
 
 namespace dw::layout {
 
-// 功能：组件跨度（列×行）。本版本允许的七档尺寸由此集合定义。
+// 功能：组件跨度（列×行）。本版本允许的十二档尺寸由此集合定义。
 struct Span {
   int columns = 1;
   int rows = 1;
@@ -24,11 +24,13 @@ inline bool operator==(const Span& a, const Span& b) {
 }
 inline bool operator!=(const Span& a, const Span& b) { return !(a == b); }
 
-inline constexpr std::array<Span, 7> kSpans{{
-    {1, 1}, {1, 2}, {2, 1}, {2, 2}, {2, 4}, {4, 2}, {4, 4}}};
+inline constexpr std::array<Span, 12> kSpans{{
+    {1, 1}, {1, 2}, {2, 1}, {2, 2}, {2, 4}, {4, 2}, {4, 4}, {2, 3}, {3, 2}, {3, 3}, {3, 4}, {4, 3}}};
 
 // 功能：是否为产品定义的合法跨度。非法值一律拒绝，不做就近修正。
 bool LegalSpan(const Span& span);
+// 收纳允许非预设跨度，普通组件仍由注册表限制。
+inline bool GridSpan(Span s){return s.columns>=1&&s.rows>=1&&s.columns<=16&&s.rows<=16;}
 int SpanArea(const Span& span);
 std::string SpanName(const Span& span);
 
@@ -78,7 +80,7 @@ bool ValidateRegion(const Region& region, std::string* error);
 // 功能：为整个工作区生成自动区域。以逻辑目标节距和最小安全边距计算整数
 // 行列，余数平均留在两侧；结果保持方格并铺满可用工作区，不会回到固定 6x4
 // 居中块。参数只来自工作区尺寸，不读写配置，可安全用于纯逻辑测试。
-Region AutoWorkAreaRegion(const WorkArea& work);
+Region AutoWorkAreaRegion(const WorkArea& work,double scale=1.0);
 
 // 功能：旧 0.2.0 的固定 6x4 居中算法，仅用于识别需要升级的已保存布局。
 // 新默认路径不得调用它生成布局。

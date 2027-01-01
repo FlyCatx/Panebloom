@@ -1,10 +1,12 @@
 #include <windows.h>
+#include "widget_version.h"
 
+101 ICON "PaneBloom.ico"
 1 RT_MANIFEST "app.manifest"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,9,5,0
- PRODUCTVERSION 0,9,5,0
+ FILEVERSION DW_VERSION_PARTS
+ PRODUCTVERSION DW_VERSION_PARTS
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS 0x40004L
@@ -15,13 +17,13 @@ BEGIN
     BEGIN
         BLOCK "040904b0"
         BEGIN
-            VALUE "CompanyName", "Desktop Widget contributors"
-            VALUE "FileDescription", "Desktop Widget host"
-            VALUE "FileVersion", "0.9.5.0"
-            VALUE "InternalName", "desktop_widget"
-            VALUE "OriginalFilename", "desktop_widget.exe"
-            VALUE "ProductName", "Desktop Widget"
-            VALUE "ProductVersion", "0.9.5.0"
+            VALUE "CompanyName", "PaneBloom contributors"
+            VALUE "FileDescription", "PaneBloom host"
+            VALUE "FileVersion", DW_FILE_VERSION
+            VALUE "InternalName", "panebloom"
+            VALUE "OriginalFilename", "panebloom.exe"
+            VALUE "ProductName", "PaneBloom"
+            VALUE "ProductVersion", DW_PRODUCT_VERSION
             VALUE "Comments", "Native Win32/DXGI/D3D11/D2D/DirectComposition widget host"
         END
     END

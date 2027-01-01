@@ -1,3 +1,4 @@
+// 组件类型与绘制实现注册。主要接口为 Spans、BuildDefinitions、All。
 #include "widget/registry.h"
 
 #include <algorithm>
@@ -59,19 +60,25 @@ std::vector<WidgetDefinition> BuildDefinitions() {
       {{2, 2}, {2, 4}, {4, 2}, {4, 4}}, {4, 4});
 
   add(WidgetType::kData, "data", i18n::S::kTypeData, Category::kSystem,
-      {{1, 1}, {1, 2}, {2, 1}, {2, 2}, {2, 4}, {4, 2}, {4, 4}}, {2, 2});
+      {{2, 2}, {4, 2}, {4, 4}}, {2, 2});
   add(WidgetType::kBattery, "battery", i18n::S::kTypeBattery, Category::kSystem,
       {{1, 1}, {1, 2}, {2, 1}, {2, 2}, {2, 4}, {4, 2}, {4, 4}}, {2, 1});
   add(WidgetType::kControlCenter, "control-center", i18n::S::kTypeControlCenter,
       Category::kSystem, {{2, 2}, {4, 2}, {4, 4}}, {4, 2});
   add(WidgetType::kToggle, "toggle", i18n::S::kTypeToggle, Category::kSystem,
       {{1, 1}, {1, 2}, {2, 1}, {2, 2}}, {1, 1});
+  add(WidgetType::kOrganizer,"organizer",i18n::S::kTypeOrganizer,Category::kSystem,
+      {{2,2},{4,2},{4,4}}, {4,2});
   add(WidgetType::kFolder, "folder", i18n::S::kTypeFolder, Category::kSystem,
       {{2, 2}, {2, 4}, {4, 2}, {4, 4}}, {2, 4});
   add(WidgetType::kClipboard, "clipboard", i18n::S::kTypeClipboard, Category::kSystem,
       {{2, 2}, {2, 4}, {4, 2}, {4, 4}}, {2, 4});
   add(WidgetType::kMedia, "media", i18n::S::kTypeMedia, Category::kSystem,
       {{2, 1}, {2, 2}, {4, 2}, {4, 4}}, {4, 2});
+  const std::initializer_list<Span> full{{2,2},{2,3},{2,4},{3,2},{3,3},{3,4},{4,2},{4,3},{4,4}};
+  add(WidgetType::kScreenTime, "screen-time", i18n::S::kTypeScreenTime, Category::kSystem, {{2,2},{4,2},{4,4}}, {4,2});
+  add(WidgetType::kStocks, "stocks", i18n::S::kTypeStocks, Category::kSystem, full, {4,2});
+  add(WidgetType::kMap, "map", i18n::S::kTypeMap, Category::kSystem, full, {2,2});
   add(WidgetType::kWeather, "weather", i18n::S::kTypeWeather, Category::kSystem,
       {{1, 1}, {1, 2}, {2, 1}, {2, 2}, {2, 4}, {4, 2}, {4, 4}}, {2, 2});
 
@@ -94,7 +101,7 @@ std::vector<WidgetDefinition> BuildDefinitions() {
   add(WidgetType::kTranslate, "translate", i18n::S::kTypeTranslate, Category::kTools,
       {{2, 2}, {4, 2}, {4, 4}}, {4, 2});
   add(WidgetType::kAiChat, "ai-chat", i18n::S::kTypeAiChat, Category::kTools,
-      {{1, 1}, {1, 2}, {2, 1}, {2, 2}, {2, 4}, {4, 2}, {4, 4}}, {4, 2});
+      {{2, 2}, {4, 2}}, {4, 2});
 
   add(WidgetType::kDice, "dice", i18n::S::kTypeDice, Category::kGames,
       {{1, 1}, {2, 2}}, {2, 2});
@@ -149,6 +156,10 @@ const WidgetDefinition* FindByName(const std::string& type_name) {
 }
 
 bool Supports(config::WidgetType type, const layout::Span& span) {
+  return type==config::WidgetType::kOrganizer ? layout::GridSpan(span) : Preset(type,span);
+}
+
+bool Preset(config::WidgetType type, const layout::Span& span) {
   const WidgetDefinition* definition = Find(type);
   if (!definition || !layout::LegalSpan(span)) return false;
   return std::find(definition->spans.begin(), definition->spans.end(), span) !=

@@ -8,10 +8,10 @@
 #include <utility>
 #include <vector>
 
-#include "app/editor_document.h"
-#include "app/editor_layout.h"
-#include "app/widget_metrics.h"
-#include "app/scene_builder.h"
+#include "editor/editor_document.h"
+#include "editor/editor_layout.h"
+#include "widget/widget_metrics.h"
+#include "widget/scene_builder.h"
 #include "common/path.h"
 #include "gfx/image_decode.h"
 
@@ -48,14 +48,16 @@ TEST_CASE(CompactWidgetScenesStayInsideActualWindowBounds) {
       const bool single = span.first == 1 && span.second == 1;
       const bool dial = type == config::WidgetType::kClock && single;
       const bool ring = type == config::WidgetType::kData && single;
+      const bool monitor=type==config::WidgetType::kData && span.first==2 && span.second==2;
       const bool timer = type == config::WidgetType::kPomodoro && span.first == 2 && span.second == 2;
       const bool battery = type == config::WidgetType::kBattery;
       const bool ticks = type == config::WidgetType::kClock && span.first == 2 && span.second == 2;
-      CHECK(scene.commands.size() <= (timer ? 12u : ticks ? 64u : ring ? 36u : 8u));
+      CHECK(scene.commands.size() <= (monitor ? 10u : timer ? 12u : ticks ? 64u : ring ? 36u : 8u));
       bool has_content = false;
       for (const scene::Command& command : scene.commands) {
         if (command.op == scene::Op::kCircle) {
-          CHECK(dial || timer || battery);
+          CHECK(dial || timer || battery || monitor);
+          if(monitor) CHECK(command.ring_fraction>=0 && command.ring_fraction<=1);
           if (timer || battery) {
             CHECK(command.ring_fraction > 0 && command.ring_fraction <= 1);
             CHECK(command.center_x >= command.radius + command.line_width/2);

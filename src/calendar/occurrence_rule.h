@@ -1,3 +1,4 @@
+// 重复日程的日期推算。主要接口为 ParseRecurrenceText、FormatRecurrenceText、OccursOn。
 #pragma once
 
 #include <cstddef>

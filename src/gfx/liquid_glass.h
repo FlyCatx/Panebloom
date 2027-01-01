@@ -1,14 +1,4 @@
-/*
- * 功能：GlassClone 液态玻璃材质合成。把监视器壁纸裁成卡片大小的来源位图，
- * 先做预置高斯模糊，再交给 GlassClone D2D 效果做折射/菲涅尔/眩光，最后烘焙
- * 成一张设备像素位图并缓存。
- * 结构：LiquidGlassSource 描述来源 BGRA 与壁纸显示方式；LiquidGlassPreset 是
- * 与克隆工程 84B 常量缓冲对应的光学预设；LiquidGlassMaterial 拥有设备上下文、
- * 效果链和输出缓存。
- * 生命周期：跟在 RenderDevice 之后创建、之前销毁；设备代次变化时释放全部 GPU
- * 资源，下一次 Render 重建。
- * 线程：只在拥有 RenderDevice 的 UI 线程调用；不读文件、不查询壁纸、不等待。
- */
+// UI 线程的壁纸裁块、模糊和贝塞尔边缘光学效果。设备变化时丢弃所有位图和效果。
 #pragma once
 
 #include <windows.h>
@@ -16,10 +6,12 @@
 #include <d3d11.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <string>
 #include <vector>
+#include "ui/tokens.h"
 
 namespace dw::gfx {
 
@@ -44,31 +36,25 @@ struct LiquidGlassSource {
   uint64_t stamp = 0;
 };
 
-// 功能：克隆工程 GlassClone 的光学预设。长度单位为 DIP，材质内部按监视器 DPI
-// 换成设备像素；折射/菲涅尔范围再按卡片短边相对克隆工程 500px 玻璃缩放。
-// 默认值取自 clone_d2d.cpp 的固定常量缓冲（gGlassCB）。
+// 长度按 DIP 输入，折射强度不影响边缘带宽。保留现有配置的数值范围。
 struct LiquidGlassPreset {
-  float blur = 7.0f;                  // 叠加在折射前的高斯模糊 sigma（DIP）
-  float refraction = 60.0f;           // RefThickness（500px 参考玻璃上的 DIP）
-  float refraction_factor = 1.7f;     // RefFactor
-  float dispersion = 1.0f;            // RefDispersion
-  float fresnel_range = 30.0f;
-  float fresnel_hardness = 20.0f;
-  float fresnel = 20.0f;              // RefFresnelFactor（百分比）
-  float glare_range = 0.5f;
-  float glare_hardness = 0.0f;
-  float glare = 40.0f;                // GlareFactor（百分比）
-  float glare_convergence = 10.0f;
-  float glare_opposite = 0.0f;
-  float glare_angle = 30.0f;
-  float tint_r = 0.0f;
-  float tint_g = 0.0f;
-  float tint_b = 0.0f;
-  float tint_alpha = 0.0f;            // 0..1
-  float roundness = 3.0f;             // 超椭球指数 2..8
-  // 为真时只做裁块 + 高斯模糊，不跑 GlassClone 光学效果（“高斯模糊”模式）。
+  float blur = 5.f;
+  ui::GlassEdgeStyle edge;
+  ui::Color fill{0,0,0,0};  // 可选底色，先着色再绘边，默认由组件自行合成底板。
+  float band_dip = 18.f;
+  float refraction = 20.f;
+  float refraction_factor = 1.7f;
+  float dispersion = 1.f;
+  float fresnel = .5f;
+  float glare = .5f;
+  float glare_angle = 30.f;
   bool plain = false;
 };
+
+// 短边和圆角已经是像素，只有绝对上限需要乘 DPI。在内缩圆角收至一点前平滑归零。
+inline float GlassBandPx(float short_px, float radius_px, float scale, float band_dip = 18.f) {
+  return std::min({short_px * .145f, radius_px * .84f, std::clamp(band_dip,16.f,20.f) * scale});
+}
 
 class LiquidGlassMaterial {
  public:
@@ -95,7 +81,7 @@ class LiquidGlassMaterial {
               const LiquidGlassSource& source, const LiquidGlassPreset& preset,
               std::string* error);
   // 功能：只烘焙卡片位图，不绘制；供需要自己控制混合（背景透明度、离屏预览）的调用方。
-  // 返回：位图由材质缓存持有；调用方 ComPtr 保活。失败写 error。
+  // 返回：调用方 ComPtr 保活；动态位图在两帧后可复用，不能作为长期快照。失败写 error。
   bool BakeToBitmap(const RECT& monitor_rect, const RECT& window_px, float dpi,
                     float width_dip, float height_dip, float radius_dip,
                     const LiquidGlassSource& source, const LiquidGlassPreset& preset,
@@ -109,6 +95,9 @@ class LiquidGlassMaterial {
   struct CacheEntry {
     Microsoft::WRL::ComPtr<ID2D1Bitmap1> bitmap;
     uint64_t bytes = 0;
+    uint64_t stamp = 0;
+    uint64_t used = 0;
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1> previous;  // 动态帧双缓冲，下一帧不能改写当前位图。
   };
 
   void ReleaseDeviceResources();
@@ -116,7 +105,7 @@ class LiquidGlassMaterial {
   bool BuildCrop(const LiquidGlassSource& source, int card_x, int card_y, int width_px,
                  int height_px, std::string* error);
   bool Bake(ID2D1Bitmap1* gpu_crop, const LiquidGlassPreset& preset, float scale, int width_px, int height_px,
-            float radius_dip, Microsoft::WRL::ComPtr<ID2D1Bitmap1>* baked,
+            float radius_dip, int pad, Microsoft::WRL::ComPtr<ID2D1Bitmap1>* baked,
             std::string* error);
   static std::wstring CacheKey(const LiquidGlassSource& source, const LiquidGlassPreset& preset,
                                float scale, int width_px, int height_px, float radius_dip,
@@ -133,6 +122,8 @@ class LiquidGlassMaterial {
   Microsoft::WRL::ComPtr<ID2D1Effect> glass_;
   std::vector<uint8_t> crop_;
   std::map<std::wstring, CacheEntry> cache_;
+  uint64_t sequence_ = 0;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> live_crop_;
   uint64_t cache_bytes_ = 0;
   uint64_t cache_budget_ = 32ull * 1024ull * 1024ull;
 };

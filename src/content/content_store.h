@@ -1,3 +1,4 @@
+// Store 持有笔记、清单和日程，Load 恢复本地状态。调用方负责串行变更。
 #pragma once
 
 #include <cstdint>
@@ -31,9 +32,17 @@ struct Note {
   int64_t updated_at = 0;
   uint64_t revision = 0;
   std::string line_styles;
+  std::string rich_text;
   std::vector<NoteAsset> assets;
   std::string folder_id;
   bool pinned = false;
+};
+
+// 列表外观跟随列表一起保存，旧数据使用橙色列表图标。
+struct ListStyle {
+  int color=1;
+  std::string icon;
+  bool shopping=false;
 };
 
 struct TaskList {
@@ -42,11 +51,16 @@ struct TaskList {
   int64_t created_at = 0;
   int64_t updated_at = 0;
   uint64_t revision = 0;
+  ListStyle style;
 };
 
 struct TaskDetails {
   int priority = 0;
   std::string notes;
+  bool flagged=false;
+  std::string tags;
+  std::string location;
+  std::string repeat;  // 与日历共用规范化重复规则。
 };
 
 struct Task {
@@ -137,17 +151,17 @@ class Store {
   std::string DefaultListId() const;
 
   Result CreateNote(const std::string& title, const std::string& body, std::string* id,
-                    const std::string& styles = {}, const std::string& folder = {});
+                    const std::string& styles = {}, const std::string& folder = {}, const std::string& rich = {});
   Result AttachFile(const std::string& id, uint64_t expected, const std::filesystem::path& source);
   Result CreateFolder(const std::string& name, std::string* id);
   Result OrganizeNote(const std::string& id, uint64_t expected, const std::string& folder, bool pinned);
   const std::vector<TaskList>& folders() const { return folders_; }
   Result UpdateNote(const std::string& id, uint64_t expected_revision,
                     const std::string& title, const std::string& body,
-                    const std::string* styles = nullptr);
+                    const std::string* styles = nullptr, const std::string* rich = nullptr);
   Result DeleteNote(const std::string& id);
 
-  Result CreateList(const std::string& name, std::string* id);
+  Result CreateList(const std::string& name, std::string* id, const ListStyle& style = {});
   Result RenameList(const std::string& id, uint64_t expected_revision,
                     const std::string& name);
   Result DeleteList(const std::string& id);
@@ -175,6 +189,8 @@ class Store {
   // 全部命令遵守同一规则：先校验、再改内存、最后一次原子提交；提交失败保留内存草稿，
   // SaveState 变为 kFailed，由 RetrySave 重试。expected_revision 为 0 表示不校验。
   Result ImportSchedule(const std::string& source, const std::vector<Event>& events);
+  Result CreateCourseSlots(std::vector<Event> events,const std::vector<std::string>& skipped);
+  Result DeleteTimetable(const std::string& id);
   Result CreateCalendarEvent(const Event& event, std::string* id);
   Result UpdateEvent(const std::string& id, uint64_t expected_revision, const Event& event);
   // 删除事件时连同该系列的例外一起进入回收站，恢复后不留孤儿实例。
@@ -223,6 +239,7 @@ class Store {
                     std::string* error, bool* unsupported_version) const;
   void Adopt(ParsedState state);
   std::string Serialize() const;
+  Result StageDeletion(const std::string& id);
   Result Commit();
   Result Fail(ResultCode code, const std::string& message) const;
   void BackupBeforeWrite();

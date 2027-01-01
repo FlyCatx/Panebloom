@@ -1,5 +1,5 @@
 // 仅验收使用：固定时间、背景、数据和 DPI，在 WIC 目标复用桌面实际场景及遮罩。
-#include "app/scene_builder.h"
+#include "widget/scene_builder.h"
 #include "widget/widget_ui.h"
 #include "gfx/render_device.h"
 #include "gfx/scene_painter.h"

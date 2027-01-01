@@ -1,3 +1,5 @@
+#include "i18n/localization.h"
+#include "ui/menu.h"
 /*
  * 功能：标题栏布局、红黄绿按钮和边框命中。
  * 主要函数：LayoutChrome、HitTestChrome、DrawChrome、HandleNcCalcSize。
@@ -75,7 +77,7 @@ void DrawChrome(Canvas& canvas, const Palette& palette, const Tokens& tokens,
                             const RectF& dot_rect) {
     const bool hover = group_hover && hot_action == action;
     const bool pressed = hover && pressed_action == action;
-    Color fill = active ? color : tokens.traffic.inactive;
+    Color fill = active || group_hover ? color : tokens.traffic.inactive;
     if (pressed) fill = PressedDot(fill);
     else if (active && hover) fill = Mix(fill, Color{1.0f, 1.0f, 1.0f, 1.0f}, 0.05f);
     const float radius = tokens.sizes.traffic_dot * 0.5f;
@@ -83,7 +85,7 @@ void DrawChrome(Canvas& canvas, const Palette& palette, const Tokens& tokens,
     const float center_y = (hit.top + hit.bottom) * 0.5f;
     canvas.FillCircle(center_x, center_y, radius, fill);
     if (group_hover) {
-      const Color mark = active ? SymbolColor(color) : Color{0.25f, 0.25f, 0.25f, 0.9f};
+      const Color mark = SymbolColor(color);
       if (action == ChromeAction::kClose) {
         canvas.DrawCloseMark(dot_rect, mark, 1.4f);
       } else if (action == ChromeAction::kMinimize) {
@@ -137,18 +139,51 @@ LRESULT HitTestFrame(HWND hwnd, const ChromeLayout& layout, float x, float y,
   return HTCLIENT;
 }
 
-LRESULT HandleNcCalcSize(HWND hwnd, WPARAM wparam, LPARAM lparam) {
-  if (!wparam) return 0;
-  auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lparam);
-  if (!params) return 0;
-  // 最大化时 Windows 会向窗口矩形外扩一圈边框；贴合工作区避免内容被裁。
-  if (IsZoomed(hwnd)) {
-    MONITORINFO monitor{};
-    monitor.cbSize = sizeof(monitor);
-    if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor)) {
-      params->rgrc[0] = monitor.rcWork;
-    }
+bool MaximizeBounds(const MONITORINFO& monitor, MINMAXINFO* limits) {
+  RECT work{};
+  if (!limits || !IntersectRect(&work, &monitor.rcWork, &monitor.rcMonitor)) return false;
+  limits->ptMaxPosition = {work.left - monitor.rcMonitor.left, work.top - monitor.rcMonitor.top};
+  limits->ptMaxSize = {work.right - work.left, work.bottom - work.top};
+  return true;
+}
+
+void QueryMaximizeBounds(HWND hwnd, MINMAXINFO* limits) {
+  MONITORINFO monitor{};
+  monitor.cbSize = sizeof(monitor);
+  if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor))
+    MaximizeBounds(monitor, limits);
+}
+
+// 窗口进入最大化后再取一次工作区，兼容停靠栏在状态变化后更新预留边距。
+void FitMaximizedWindow(HWND hwnd) {
+  if (!IsZoomed(hwnd) || IsIconic(hwnd)) return;
+  MONITORINFO monitor{};
+  monitor.cbSize = sizeof(monitor);
+  RECT current{};
+  MINMAXINFO limits{};
+  if (!GetWindowRect(hwnd, &current) ||
+      !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor) ||
+      !MaximizeBounds(monitor, &limits) || EqualRect(&current, &monitor.rcWork)) return;
+  RECT client{};
+  if (GetClientRect(hwnd, &client)) {
+    MapWindowPoints(hwnd, nullptr, reinterpret_cast<POINT*>(&client), 2);
+    if (EqualRect(&client, &monitor.rcWork)) return;
   }
+  SetWindowPos(hwnd, nullptr, monitor.rcWork.left, monitor.rcWork.top,
+               limits.ptMaxSize.x, limits.ptMaxSize.y,
+               SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+}
+
+LRESULT HandleNcCalcSize(HWND hwnd, WPARAM wparam, LPARAM lparam) {
+  // 系统或停靠栏可能额外添加不可见的缩放边框，按目标矩形所在屏幕裁切客户区。
+  if (!lparam || !IsZoomed(hwnd) || IsIconic(hwnd)) return 0;
+  auto* client = wparam ? &reinterpret_cast<NCCALCSIZE_PARAMS*>(lparam)->rgrc[0]
+                        : reinterpret_cast<RECT*>(lparam);
+  MONITORINFO monitor{};
+  monitor.cbSize = sizeof(monitor);
+  RECT visible{};
+  if (GetMonitorInfoW(MonitorFromRect(client, MONITOR_DEFAULTTONEAREST), &monitor) &&
+      IntersectRect(&visible, client, &monitor.rcWork)) *client = visible;
   return 0;
 }
 
@@ -168,11 +203,11 @@ bool IsWindows11OrGreater() {
 
 void ShowSystemMenu(HWND hwnd, int screen_x, int screen_y) {
   if (!hwnd) return;
-  HMENU menu = GetSystemMenu(hwnd, FALSE);
-  if (!menu) return;
-  const UINT command = TrackPopupMenu(
-      menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON, screen_x, screen_y,
-      0, hwnd, nullptr);
+  PopupMenu menu;
+  const int command = menu.ShowContext(hwnd,{screen_x,screen_y},{
+    {i18n::TW(i18n::S::kChromeRestore),L"",SC_RESTORE,!IsZoomed(hwnd)}, {i18n::TW(i18n::S::kTrafficMinimize),L"",SC_MINIMIZE},
+    {i18n::TW(i18n::S::kChromeMaximize),L"",SC_MAXIMIZE,IsZoomed(hwnd)!=FALSE},
+    {L"",L"",0,false,false,true},{i18n::TW(i18n::S::kAiThinkingOff),L"Alt+F4",SC_CLOSE}});
   if (command != 0) PostMessageW(hwnd, WM_SYSCOMMAND, command, 0);
 }
 

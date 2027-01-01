@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <filesystem>
 #include <string>
 
@@ -16,10 +17,44 @@ struct TypeStyle {
 struct Typography {
   std::string cjk_family = "Microsoft YaHei";
   std::string latin_family = "Microsoft YaHei";
-  TypeStyle body{14.0f, 400};
+  TypeStyle body{13.0f, 400};
   TypeStyle caption{12.0f, 400};
   TypeStyle section{16.0f, 600};
   TypeStyle title{22.0f, 600};
+  TypeStyle micro{10.f, 400};
+  TypeStyle heading{32.f, 700};
+
+  // 常规界面限定六级。图标和大号数据读数由各自布局控制。
+  float Size(float requested) const {
+    if (requested<9 || requested>35) return requested;
+    if (requested<11) return micro.size;
+    if (requested<12.5f) return caption.size;
+    if (requested<15) return body.size;
+    if (requested<19) return section.size;
+    if (requested<27) return title.size;
+    return heading.size;
+  }
+};
+
+// 功能：右键菜单各层的排版、半透明中性底色和前景。尺寸均为 DIP。
+struct ContextMenuStyle {
+  float radius = 18, row = 30, padding = 8, side = 16, check = 16;
+  float separator = 17, hover_inset = 5, min_width = 208;
+  std::string family = "Microsoft YaHei UI";
+  TypeStyle body{14, 600};
+  struct Colors { Color fill, text, hover, divider; };
+  Colors dark{{44/255.f,44/255.f,48/255.f,166/255.f}, {1,1,1,1},
+              {1,1,1,33/255.f}, {1,1,1,56/255.f}};
+  Colors light{{247/255.f,248/255.f,251/255.f,174/255.f}, {32/255.f,33/255.f,37/255.f,1},
+               {18/255.f,21/255.f,28/255.f,25/255.f}, {34/255.f,36/255.f,42/255.f,43/255.f}};
+  float glass_blur_dip = 5.f;
+};
+
+// 功能：各类弹出层共用的边光上限及其向内衰减距离。
+struct PopupEdgeStyle {
+  float gaussian_blur_dip = 24.f;
+  float picker_edge = .14f;
+  float highlight = .34155f, side = .29f, glow = .0845f, depth = 5;
 };
 
 struct Radii {
@@ -72,8 +107,8 @@ struct WidgetCardTokens {
     Color gray{119/255.f, 119/255.f, 125/255.f, 255/255.f};
   } surfaces;
   Typography typography;
-  float glass_dark = 0.64f;
-  float glass_light = 0.56f;
+  float glass_dark = 0.30f;
+  float glass_light = 0.22f;
   float glass_tinted = 0.7f;
   float glass_weather = 0.82f;
   float glass_plain = 0.6f;
@@ -125,6 +160,11 @@ struct Motion {
   int reduced_ms = 0;
 };
 
+// 玻璃上下高光、内发光、衰减距离、侧边强度。
+struct GlassEdgeStyle {
+  float rim=.4807f, inner=.182f, width_dip=5.f, side=.36f;
+};
+
 // 功能：运行期类型化设计参数。JSON 只在启动时解析一次，绘制代码只读取该结构。
 // 所有权：值类型；全局单例由 LoadTokensOnce 管理。
 struct Tokens {
@@ -133,6 +173,8 @@ struct Tokens {
   float curve_epsilon = 0.000155f;
   float spacing[6] = {4.0f, 8.0f, 12.0f, 16.0f, 24.0f, 32.0f};
   Radii radii;
+  ContextMenuStyle context_menu;
+  PopupEdgeStyle popup_edge;
   Sizes sizes;
   Typography typography;
   WidgetCardTokens widget_card;
@@ -144,6 +186,7 @@ struct Tokens {
   Palette light;
   TrafficColors traffic;
   Motion motion;
+  GlassEdgeStyle glass_edge;
 
   // 功能：从 design_tokens.json 读取并校验首版参数。
   // 失败：保留调用前内容，返回 false 并写入可读错误。

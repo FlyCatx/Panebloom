@@ -1,3 +1,6 @@
+// 桌面组件窗口、渲染调度与输入转发。主要接口为 IsDeviceLost、WidgetWindow::RegisterWindowClasses、WidgetWindow::Create。
+// 窗口和控件由创建线程管理，宿主传入的服务在窗口存续期间保持有效。
+#include "i18n/localization.h"
 #include "window/card_material.h"
 #include "window/widget_window.h"
 
@@ -9,12 +12,12 @@
 #include <cmath>
 #include <mutex>
 
-#include "app/scene_builder.h"
+#include "widget/scene_builder.h"
 #include "widget/widget_ui.h"
 #include "common/log.h"
 #include "common/strings.h"
 #include "runtime/activity_policy.h"
-#include "ui/geometry.h"
+#include "geometry/geometry.h"
 
 namespace dw::window {
 namespace {
@@ -23,8 +26,6 @@ constexpr wchar_t kWindowClass[] = L"DesktopWidget.WidgetWindow";
 constexpr UINT kRenderTimerId = 1;
 constexpr UINT kRenderMessage = WM_APP + 41;
 constexpr UINT kDragCancelTimerId = 2;
-constexpr UINT kDragRenderTimerId = 3;
-constexpr UINT kDragRenderIntervalMs = 33;
 
 std::once_flag g_register_once;
 
@@ -76,7 +77,7 @@ bool WidgetWindow::Create(gfx::RenderDevice* device, const config::Widget& widge
   // 整组件点击穿透已取消，圆角之外的形状命中由 WM_NCHITTEST 处理。
   layered_backend_ = false;
   DWORD ex_style = WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP;
-  if (widget_.no_activate && !edit_mode_) ex_style |= WS_EX_NOACTIVATE;
+  if (widget_.no_activate && !edit_mode_ && widget_.type!=config::WidgetType::kGame2048) ex_style |= WS_EX_NOACTIVATE;
   hwnd_ = CreateWindowExW(ex_style, kWindowClass, L"", WS_POPUP, rect.left, rect.top,
                           static_cast<int>(width_px_), static_cast<int>(height_px_), nullptr,
                           nullptr, GetModuleHandleW(nullptr), this);
@@ -127,6 +128,7 @@ bool WidgetWindow::RecreateSurface(std::string* error) {
 void WidgetWindow::Destroy() {
   if (destroying_) return;
   destroying_ = true;
+  outline_.Hide();
   if (hwnd_) {
     KillTimer(hwnd_, kRenderTimerId);
   }
@@ -240,6 +242,16 @@ void WidgetWindow::SetSceneProvider(SceneProvider provider) {
 // 按 DIP 换算绝对值，限制系统调用频率，松开时保证写入最终值。
 void WidgetWindow::UpdateSlider(double x, bool final) {
   if (slider_.action.empty() || !callbacks_.on_action) return;
+  if(slider_.action.starts_with("media.seek:")) {
+    if(!final) return;
+    const auto fraction=std::clamp((x-slider_.x)/std::max(1.,slider_.width),0.,1.);
+    const auto token=slider_.action.find('@');
+    const auto target=token==std::string::npos ? "" : slider_.action.substr(token);
+    slider_={};
+    if(GetCapture()==hwnd_) ReleaseCapture();
+    callbacks_.on_action(this,"media.seek:"+std::to_string(fraction)+target);
+    return;
+  }
   const auto now = GetTickCount64();
   if (!final && now - slider_tick_ < 80) return;
   slider_tick_ = now;
@@ -261,6 +273,14 @@ std::string WidgetWindow::SceneActionAt(double x, double y) const {
     }
   }
   return {};
+}
+
+// 只在跨入、跨出添加区或切换子项时刷新，悬停不改变键盘焦点。
+void WidgetWindow::SetTodoHover(std::string action) {
+  if (app::TodoCardAction(action) != "todo.add") action.clear();
+  if (action == todo_hover_) return;
+  todo_hover_ = std::move(action);
+  RequestRender(0);
 }
 
 int WidgetWindow::AccessibleChildCount() const {
@@ -333,6 +353,7 @@ void WidgetWindow::ApplyWidget(const config::Widget& widget, const config::Theme
 void WidgetWindow::SetVisible(bool visible) {
   if (!hwnd_) return;
   if (((GetWindowLongPtrW(hwnd_, GWL_STYLE) & WS_VISIBLE) != 0) == visible) return;
+  if (!visible) SetTodoHover({});
   if (!visible && dragging_) EndDrag(true);
   ShowWindow(hwnd_, visible ? SW_SHOWNOACTIVATE : SW_HIDE);
   if (visible) RequestRender(0);
@@ -344,6 +365,7 @@ bool WidgetWindow::visible() const {
 
 void WidgetWindow::RequestRender(int64_t delay_ms) {
   if (!hwnd_ || destroying_) return;
+  wallpaper_only_=false;
   ScheduleTimer(delay_ms);
 }
 
@@ -360,7 +382,54 @@ void WidgetWindow::ScheduleTimer(int64_t delay_ms) {
   SetTimer(hwnd_, kRenderTimerId, delay, nullptr);
 }
 
-void WidgetWindow::RenderNow() {
+std::string_view WidgetWindow::CardStyle() const {
+  if (widget_.card_style != "follow") return widget_.card_style;
+  if (!widget_.focus_glass) return "color";
+  return global_glass_.card_style;
+}
+
+bool WidgetWindow::Monochrome() const {
+  const auto style = CardStyle();
+  return widget_.panel && (style == "mono" ||
+      UseFocusGlass(attention_away_, style == "auto", edit_mode_ || dragging_started_,
+                    pointer_inside_, GetFocus() == hwnd_));
+}
+
+// 只有当前样式与上次成功提交不同才需要响应焦点事件。
+void WidgetWindow::RefreshFocusStyle() {
+  if (presented_mono_ != Monochrome()) RequestRender(0);
+}
+
+std::string_view WidgetWindow::EffectiveMaterial(bool mono) const {
+  if(mono){
+    if(config::UsesNativeSurface(widget_.type)||widget_.material=="follow")return global_glass_.mode;
+    return widget_.material;
+  }
+  return config::ResolveMaterial(widget_,global_glass_.mode);
+}
+
+bool WidgetWindow::UsesWallpaper() const {
+  return widget_.panel && EffectiveMaterial(Monochrome())!="solid";
+}
+
+void WidgetWindow::RequestWallpaperFrame(){
+  // 背景通知不取消前景定时器，也不能覆盖已经排队的内容更新。
+  if(!hwnd_||destroying_||render_posted_||!UsesWallpaper())return;
+  // 鼠标消息可能远快于刷新频率。只合并壁纸烘焙，位置与吸附仍逐次更新。
+  if (dragging_started_) {
+    const auto now=GetTickCount64();
+    if (now-drag_frame_tick_<8) {
+      drag_frame_pending_=true;
+      return;
+    }
+    drag_frame_tick_=now;
+    drag_frame_pending_=false;
+  }
+  wallpaper_only_=true;
+  render_posted_=PostMessageW(hwnd_,kRenderMessage,0,0)!=FALSE;
+}
+
+void WidgetWindow::RenderNow(bool wallpaper_only) {
   if (!hwnd_ || !surface_ || destroying_ || rendering_) return;
   if (width_px_ == 0 || height_px_ == 0) return;
   // 隐藏、最小化、锁屏或监视器离线时不持续绘制；期限事件由 App 计时器单独推进。
@@ -371,93 +440,15 @@ void WidgetWindow::RenderNow() {
   activity.monitor_online = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONULL) != nullptr;
   activity.stack_page_current = true;
   if (!runtime::Evaluate(activity).render) return;
-  if (dragging_started_) {
-    // 位移随指针即时生效，材质仅从最新位置采样。
-    const ULONGLONG now = GetTickCount64();
-    const ULONGLONG elapsed = now - drag_rendered_at_;
-    if (elapsed < kDragRenderIntervalMs) {
-      if (!drag_render_pending_) {
-        drag_render_pending_ = SetTimer(hwnd_, kDragRenderTimerId,
-            kDragRenderIntervalMs - static_cast<UINT>(elapsed), nullptr) != 0;
-      }
-      return;
-    }
-    if (drag_render_pending_) {
-      KillTimer(hwnd_, kDragRenderTimerId);
-      drag_render_pending_ = false;
-    }
-    drag_rendered_at_ = now;
-  }
   rendering_ = true;
   try {
-    scene::Scene built;
-    std::vector<widget::HitRegion> hits;
-    int64_t next_update_ms = 0;
-    if (scene_provider_) {
-      built = scene_provider_(&hits, &next_update_ms);
-    } else {
-      app::SceneContext context;
-      context.widget = &widget_;
-      context.theme = &theme_;
-      context.data_snapshot = data_.get();
-      context.plugin_scene = plugin_scene_.get();
-      context.plugin_status = plugin_status_;
-      context.now_unix_ms = NowUnixMs();
-      built = app::BuildWidgetScene(context, &hits, &next_update_ms);
-    }
-    if (!edit_mode_ && GetFocus() == hwnd_ && !focused_action_.empty()) {
-      const auto focused = std::find_if(hits.begin(), hits.end(), [this](const auto& hit) {
-        return hit.action == focused_action_;
-      });
-      if (focused != hits.end()) {
-        const scene::Color color = light_mode_ ? widget::RGBA(0x073B74FF)
-                                               : widget::RGBA(0xD2E8FFFF);
-        const double x = focused->x + 1;
-        const double y = focused->y + 1;
-        const double right = focused->x + focused->width - 1;
-        const double bottom = focused->y + focused->height - 1;
-        widget::AddLine(&built, x, y, right, y, 2, color);
-        widget::AddLine(&built, x, bottom, right, bottom, 2, color);
-        widget::AddLine(&built, x, y, x, bottom, 2, color);
-        widget::AddLine(&built, right, y, right, bottom, 2, color);
-      }
-    }
-    if (edit_mode_) {
-      const scene::Color accent{theme_.accent.r, theme_.accent.g, theme_.accent.b, 1.0f};
-      const double width = static_cast<double>(width_px_) / DpiScale();
-      const double height = static_cast<double>(height_px_) / DpiScale();
-      scene::Command border;
-      border.op = scene::Op::kRect;
-      border.color = accent;
-      border.x = 1;
-      border.y = 1;
-      border.width = std::max(0.0, width - 2);
-      border.height = 2;
-      built.commands.push_back(border);
-      border.y = std::max(0.0, height - 3);
-      built.commands.push_back(border);
-      border.x = 1;
-      border.y = 1;
-      border.width = 2;
-      border.height = std::max(0.0, height - 2);
-      built.commands.push_back(border);
-      border.x = std::max(0.0, width - 3);
-      built.commands.push_back(border);
-      scene::Command handle;
-      handle.op = scene::Op::kCircle;
-      handle.center_x = width - 8;
-      handle.center_y = height - 8;
-      handle.radius = 4;
-      handle.color = accent;
-      built.commands.push_back(handle);
-    }
     // 壁纸背景已经准备好为 GPU 位图；绘制只引用资源，不查询、不解码、不编码。
     // 位图在贝塞尔圆角遮罩内绘制，再叠加半透明底色与前景。
     std::string error;
     RECT screen_rect{};
-    const bool mono = UseFocusGlass(attention_away_, widget_.focus_glass && widget_.panel,
-                      edit_mode_ || inline_editing_ || dragging_started_,pointer_inside_,GetFocus()==hwnd_);
-    const bool has_background = (mono || config::ResolveMaterial(widget_, global_glass_.mode) != "solid") &&
+    const bool mono = Monochrome();
+    const auto material=EffectiveMaterial(mono);
+    const bool has_background = material!="solid" &&
                                 wallpaper_ && widget_.panel && wallpaper_->available() &&
                                 GetWindowRect(hwnd_, &screen_rect) != FALSE;
     const double width_dip = static_cast<double>(width_px_) / DpiScale();
@@ -467,27 +458,154 @@ void WidgetWindow::RenderNow() {
     bool ok = false;
     Microsoft::WRL::ComPtr<ID2D1Bitmap1> glass;
     std::string material_error;
-    if (has_background && !dragging_started_) {
+    if (has_background) {
       auto params = glass_params_;
       params.light_mode = light_mode_;
-      if (mono) params.plain = false;
+      if (mono) params.plain = material=="plain";
       if (widget_.type != config::WidgetType::kGlass) {
         params.tint = light_mode_ ? 0.10f : 0.12f;
         params.highlight = light_mode_ ? 0.62f : 0.72f;
       }
       glass = wallpaper_->PrepareGlass(screen_rect, static_cast<float>(dpi_), radius,
                                        params, &material_error);
+      if(!glass)wallpaper_->PrepareWindowBlur(screen_rect);
     }
     const bool glass_drawn = glass != nullptr;
-    if (mono) ApplyFocusGlass(built,width_dip,height_dip,light_mode_,glass_drawn);
+    const bool reuse=wallpaper_only && foreground_ready_ && mono==presented_mono_ &&
+                     cached_glass_==glass_drawn;
+    auto& built=foreground_;
+    if(!reuse)built={};
+    std::vector<widget::HitRegion> hits;
+    int64_t next_update_ms = 0;
+    if (!reuse) {
+      if (scene_provider_) {
+        built = scene_provider_(&hits, &next_update_ms);
+      } else {
+        app::SceneContext context;
+        context.widget = &widget_;
+        context.theme = &theme_;
+        context.data_snapshot = data_.get();
+        context.plugin_scene = plugin_scene_.get();
+        context.plugin_status = plugin_status_;
+        context.now_unix_ms = NowUnixMs();
+        built = app::BuildWidgetScene(context, &hits, &next_update_ms);
+      }
+      if (!todo_hover_.empty()) {
+        const auto region = std::find_if(hits.begin(), hits.end(), [this](const auto& hit) {
+          return hit.action == todo_hover_;
+        });
+        if (region == hits.end()) todo_hover_.clear();
+        else widget::AddRoundRect(&built, region->x + 2, region->y + 2,
+                                  region->width - 4, region->height - 4, 8,
+                                  widget::RGBA(0xFFFFFF18));
+      }
+      if (!edit_mode_ && GetFocus() == hwnd_ && !focused_action_.empty()) {
+        const auto focused = std::find_if(hits.begin(), hits.end(), [this](const auto& hit) {
+          return hit.action == focused_action_;
+        });
+        if (focused != hits.end()) {
+          const scene::Color color = light_mode_ ? widget::RGBA(0x073B74FF)
+                                                 : widget::RGBA(0xD2E8FFFF);
+          const double x = focused->x + 1;
+          const double y = focused->y + 1;
+          const double right = focused->x + focused->width - 1;
+          const double bottom = focused->y + focused->height - 1;
+          widget::AddLine(&built, x, y, right, y, 2, color);
+          widget::AddLine(&built, x, bottom, right, bottom, 2, color);
+          widget::AddLine(&built, x, y, x, bottom, 2, color);
+          widget::AddLine(&built, right, y, right, bottom, 2, color);
+        }
+      }
+      if (edit_mode_) {
+        const scene::Color accent{theme_.accent.r, theme_.accent.g, theme_.accent.b, 1.0f};
+        const double width = static_cast<double>(width_px_) / DpiScale();
+        const double height = static_cast<double>(height_px_) / DpiScale();
+        scene::Command border;
+        border.op = scene::Op::kRect;
+        border.color = accent;
+        border.x = 1;
+        border.y = 1;
+        border.width = std::max(0.0, width - 2);
+        border.height = 2;
+        built.commands.push_back(border);
+        border.y = std::max(0.0, height - 3);
+        built.commands.push_back(border);
+        border.x = 1;
+        border.y = 1;
+        border.width = 2;
+        border.height = std::max(0.0, height - 2);
+        built.commands.push_back(border);
+        border.x = std::max(0.0, width - 3);
+        built.commands.push_back(border);
+        scene::Command handle;
+        handle.op = scene::Op::kCircle;
+        handle.center_x = width - 8;
+        handle.center_y = height - 8;
+        handle.radius = 4;
+        handle.color = accent;
+        built.commands.push_back(handle);
+      }
+      // 用户字体优先，专用图标字形不参与替换。
+      for (auto& cmd : built.commands)
+        if (cmd.op==scene::Op::kText && cmd.font_family!="Segoe MDL2 Assets" &&
+            cmd.font_family!="Segoe Fluent Icons" && cmd.font_family!="Segoe UI Emoji")
+          cmd.font_family=widget_.font_family.empty()?"Microsoft YaHei":widget_.font_family;
+      if (mono && widget_.type==config::WidgetType::kMap) {
+        for (auto& cmd : built.commands) {
+          if (cmd.image_data && cmd.image_data->muted_tile) {
+            cmd.image_data=cmd.image_data->muted_tile;
+            cmd.opacity=.87;
+          } else if (cmd.op==scene::Op::kCircle) {
+            const float gray=.299f*cmd.color.r+.587f*cmd.color.g+.114f*cmd.color.b;
+            cmd.color.r=cmd.color.g=cmd.color.b=gray;
+          } else if (cmd.width>=width_dip-1 && cmd.height>=height_dip-1 && glass_drawn)
+            cmd.color.a=.2f;
+        }
+      } else if (mono && widget_.type==config::WidgetType::kColorPicker){
+        // 取色器失焦时统一底板和文字，保留采样色块的色相。
+        auto swatch=std::find_if(built.commands.begin(),built.commands.end(),
+                                 [](const auto& c){return c.color_sample;});
+        const auto pos=static_cast<size_t>(swatch-built.commands.begin());
+        auto color=swatch==built.commands.end()?scene::Color{}:swatch->color;
+        ApplyFocusGlass(built,width_dip,height_dip,light_mode_,glass_drawn,material=="plain");
+        if(pos+1<built.commands.size()){
+          auto& cmd=built.commands[pos+1];
+          color.a=.72f;cmd.color=color;
+          if(cmd.x==0){
+            cmd.x=width_dip*.18;cmd.y=height_dip*.18;
+            cmd.width=width_dip*.64;cmd.height=height_dip*.64;cmd.radius=cmd.width*.28;
+          }
+        }
+      } else if (mono &&
+                 widget_.type!=config::WidgetType::kSlideshow) {
+        ApplyFocusGlass(built,width_dip,height_dip,light_mode_,glass_drawn,material=="plain");
+        // 失焦会替换底板，实色天气卡仍需完全遮住桌面。
+        if(widget_.type==config::WidgetType::kWeather && material=="solid" && !built.commands.empty())
+          built.commands.front().color.a=1.f;
+        if(widget_.type==config::WidgetType::kOrganizer){
+          for(auto& cmd:built.commands){
+            if(cmd.op==scene::Op::kImage&&cmd.image_data&&cmd.image_data->muted_tile){
+              cmd.image_data=cmd.image_data->muted_tile;
+              cmd.monochrome=false;
+            }
+          }
+        }
+        if(widget_.type==config::WidgetType::kScreenTime)
+          for(auto& cmd:built.commands) if(cmd.op==scene::Op::kImage){
+            cmd.monochrome=false; cmd.opacity=1;
+          }
+      }
+      cached_glass_=glass_drawn;
+      foreground_ready_=true;
+    } // 前景未变化时仅重新合成当前壁纸。
     if (widget_.panel) {
       ok = surface_->DrawWithMaskedBackground(
           [&](ID2D1RenderTarget* target, std::string* draw_error) {
             if (!has_background) return true;
             if (glass) {
-              // 原生玻璃输出形状 Alpha；背景透明度作为最终混合不透明度。
+              // 客户区贝塞尔遮罩统一裁切，玻璃透明度只在位图合成时应用。
               const float glass_opacity =
-                  mono ? 1.f : std::clamp(glass_params_.background_opacity, 0.0f, 1.0f);
+                  std::clamp(glass_params_.background_opacity, 0.0f, 1.0f);
               target->DrawBitmap(glass.Get(), D2D1::RectF(0, 0, static_cast<float>(width_dip),
                                   static_cast<float>(height_dip)), glass_opacity,
                                   D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
@@ -501,11 +619,12 @@ void WidgetWindow::RenderNow() {
     } else {
       ok = surface_->Draw(built, &error);
     }
+    if (ok) presented_mono_ = mono;
     if (widget_.type == config::WidgetType::kGlass && !dragging_started_) {
       const bool previous = glass_material_ok_;
       glass_material_ok_ = ok && glass_drawn;
       glass_material_error_ = (plain_glass_ || glass_material_ok_) ? std::string()
-          : (material_error.empty() ? "已回退普通壁纸" : material_error);
+          : (material_error.empty() ? i18n::T(i18n::S::kGlassFallbackWallpaper) : material_error);
       if (!glass_logged_ || previous != glass_material_ok_) {
         glass_logged_ = true;
         LogInfo("glass.material",
@@ -548,12 +667,12 @@ void WidgetWindow::RenderNow() {
       }
     } else {
       last_ok_ = true;
-      scene_hits_ = std::move(hits);
+      if(!reuse)scene_hits_ = std::move(hits);
       render_failures_ = 0;
       const int64_t delay = scene_refresh_ms_ > 0
                                 ? scene_refresh_ms_
                                 : next_update_ms;
-      if (delay > 0) ScheduleTimer(delay);
+      if (!reuse && delay > 0) ScheduleTimer(delay);
     }
   } catch (...) {
     last_ok_ = false;
@@ -564,6 +683,8 @@ void WidgetWindow::RenderNow() {
 
 void WidgetWindow::SetEditMode(bool edit_mode) {
   if (!hwnd_ || edit_mode_ == edit_mode) return;
+  SetTodoHover({});
+  if (dragging_ && !app::TodoCardAction(pressed_action_).empty()) EndDrag(true);
   edit_mode_ = edit_mode;
   LONG_PTR ex = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
   if (edit_mode) {
@@ -571,7 +692,7 @@ void WidgetWindow::SetEditMode(bool edit_mode) {
     SetForegroundWindow(hwnd_);
     SetFocus(hwnd_);
   } else {
-    if (widget_.no_activate) ex |= WS_EX_NOACTIVATE;
+    if (widget_.no_activate && widget_.type!=config::WidgetType::kGame2048) ex |= WS_EX_NOACTIVATE;
   }
   SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, ex);
   SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
@@ -588,6 +709,7 @@ gfx::WallpaperBackdrop::GlassParams WidgetWindow::GlassSettings(
   const config::GlassPreferences& base = global ? *global : defaults;
   gfx::WallpaperBackdrop::GlassParams params;
   params.blur = static_cast<float>(base.blur);
+  params.band_dip = static_cast<float>(base.band_dip);
   params.refraction = static_cast<float>(base.refraction);
   params.dispersion = static_cast<float>(base.dispersion);
   params.tint = static_cast<float>(base.tint);
@@ -611,6 +733,7 @@ gfx::WallpaperBackdrop::GlassParams WidgetWindow::GlassSettings(
       params.plain = settings.GetString("mode", "glass", 12) == "plain";
     params.blur = static_cast<float>(settings.GetNumber("blur", base.blur, 0, 48));
     params.tint = static_cast<float>(settings.GetNumber("tint", base.tint, 0, 0.9));
+    params.band_dip = static_cast<float>(settings.GetNumber("band_dip", base.band_dip, 16, 20));
     params.refraction =
         static_cast<float>(settings.GetNumber("refraction", base.refraction, 0, 48));
     params.dispersion =
@@ -656,48 +779,23 @@ void WidgetWindow::UpdateGlassSettings() {
 // 只排除整像素透明的角落，部分覆盖像素仍由 D2D 抗锯齿。移动时复用区域。
 void WidgetWindow::UpdateWindowShape() {
   window_shape_.Reset();
-  SetWindowRgn(hwnd_, nullptr, TRUE);
-  if (!widget_.panel) return;
   RECT client{};
-  if (!GetClientRect(hwnd_, &client) || IsRectEmpty(&client)) return;
+  if (!widget_.panel || !GetClientRect(hwnd_, &client) || IsRectEmpty(&client)) {
+    SetWindowRgn(hwnd_, nullptr, TRUE);
+    return;
+  }
   const float scale = static_cast<float>(DpiScale());
   const float radius = std::max(ui::kWidgetCornerRadius, static_cast<float>(theme_.corner_radius));
-  if (FAILED(ui::CreateBezierRoundedRect(
-          device_->d2d_factory(), D2D1::RectF(0, 0, client.right / scale, client.bottom / scale),
-          radius, &window_shape_))) return;
   const int w = client.right, h = client.bottom;
-  const int limit = std::min({w / 2, h / 2, static_cast<int>(std::ceil(radius * scale))});
-  HRGN region = CreateRectRgn(0, 0, w, h);
-  if (!region) return;
-  int x = limit;
-  for (int y = 0; y < limit && x > 0; ++y) {
-    // 在每个像素靠中心的一角采样；曲线单调，整段扫描只需约两倍半径次查询。
-    while (x > 0) {
-      BOOL inside = FALSE;
-      if (FAILED(window_shape_->FillContainsPoint(
-              D2D1::Point2F((x + .05f) / scale, (y + 1.05f) / scale),
-              nullptr, .01f / scale, &inside))) {
-        DeleteObject(region);
-        return;
-      }
-      if (!inside) break;
-      --x;
-    }
-    if (!x) break;
-    for (int top : {y, h - 1 - y}) {
-      for (int left : {0, w - x}) {
-        HRGN corner = CreateRectRgn(left, top, left + x, top + 1);
-        if (!corner || CombineRgn(region, region, corner, RGN_DIFF) == ERROR) {
-          if (corner) DeleteObject(corner);
-          DeleteObject(region);
-          return;
-        }
-        DeleteObject(corner);
-      }
-    }
+  if (FAILED(ui::CreateBezierRoundedRect(device_->d2d_factory(),
+      D2D1::RectF(0, 0, w / scale, h / scale), radius, &window_shape_))) {
+    SetWindowRgn(hwnd_, nullptr, TRUE);
+    return;
   }
-  // 成功后区域归系统所有，失败则保留矩形窗口和精确的命中测试。
-  if (!SetWindowRgn(hwnd_, region, TRUE)) DeleteObject(region);
+  const int diameter = static_cast<int>(std::floor(2.f * radius * scale));
+  // 一次替换区域，避免拉伸时先清空掩码再重绘一次方角窗口。
+  HRGN region = ui::BezierRegion(0, 0, w, h, diameter, diameter, true);
+  if (!SetWindowRgn(hwnd_, region, TRUE) && region) DeleteObject(region);
 }
 
 RECT WidgetWindow::DragRect(POINT cursor) const {
@@ -709,26 +807,42 @@ RECT WidgetWindow::DragRect(POINT cursor) const {
 // 功能：鼠标与触摸只移动现有窗口，保留按下时的像素偏移与当前绘制资源。
 void WidgetWindow::MoveDrag(POINT cursor) {
   if (!dragging_) return;
-  if (!dragging_started_) {
+  const bool first=!dragging_started_;
+  if (first) {
     const int dx = cursor.x - drag_start_cursor_.x;
     const int dy = cursor.y - drag_start_cursor_.y;
     if (std::abs(dx) < GetSystemMetrics(SM_CXDRAG) &&
         std::abs(dy) < GetSystemMetrics(SM_CYDRAG)) return;
+    SetTodoHover({});
+    // 锁定位置只取消点击，不移动组件。退回按下点也不能恢复本次点击。
+    if (!widget_.draggable) {
+      EndDrag(false);
+      return;
+    }
     dragging_started_ = true;
     if (desktop_attached_) {
       SetWindowPos(hwnd_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
-    if (!desktop_mouse_drag_) SetTimer(hwnd_, kDragCancelTimerId, 25, nullptr);
+    if (!desktop_mouse_drag_) SetTimer(hwnd_, kDragCancelTimerId, 16, nullptr);
   }
   const RECT target = DragRect(cursor);
   if (EqualRect(&target, &drag_preview_rect_)) return;
   drag_preview_rect_ = target;
-  POINT position{target.left, target.top};
-  if (desktop_attached_ && desktop_parent_) ScreenToClient(desktop_parent_, &position);
-  SetWindowPos(hwnd_, nullptr, position.x, position.y, 0, 0,
-               SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-  RequestRender(0);
-  ScreenToClient(hwnd_, &cursor);
+  // 输入只改变窗口坐标，合成沿用已有交换链，耗时工作交给合并后的绘制消息。
+  POINT position{target.left,target.top};
+  if(desktop_attached_ && desktop_parent_)ScreenToClient(desktop_parent_,&position);
+  SetWindowPos(hwnd_,nullptr,position.x,position.y,0,0,
+               SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOCOPYBITS);
+  if(callbacks_.preview){
+    auto snap=callbacks_.preview(target,first);
+    if(!IsRectEmpty(&snap))outline_.Show(hwnd_,snap,std::max(ui::kWidgetCornerRadius,float(theme_.corner_radius)),
+                                        light_mode_,device_->d2d_factory());
+    else outline_.Hide();
+  }
+  if(first)RequestRender(0);
+  else RequestWallpaperFrame();
+  cursor.x-=target.left;
+  cursor.y-=target.top;
   SendPluginEvent(3, cursor.x / DpiScale(), cursor.y / DpiScale());
 }
 
@@ -744,10 +858,12 @@ void WidgetWindow::ReleaseDrag(POINT cursor) {
   const RECT final_rect = DragRect(cursor);
   if (was_dragging) EndDrag(false);
   SendPluginEvent(2, point.x / DpiScale(), point.y / DpiScale());
-  if (moved && callbacks_.on_moved) {
+  if (moved && widget_.draggable && callbacks_.on_moved) {
     callbacks_.on_moved(this, final_rect);
   } else if (was_dragging && !moved && !edit_mode_ && callbacks_.on_hit_test &&
-             (!scene_hits_.empty() || app::UsesDirectWidgetControls(widget_.type) ||
+             (widget_.type == config::WidgetType::kClock || widget_.type == config::WidgetType::kAnalogClock ||
+              widget_.type == config::WidgetType::kData || widget_.type == config::WidgetType::kBattery ||
+              !scene_hits_.empty() || app::UsesDirectWidgetControls(widget_.type) ||
               (widget_.span_columns <= 2 && widget_.span_rows <= 2 &&
                widget_.type != config::WidgetType::kRect))) {
     if (pressed == SceneActionAt(point.x / DpiScale(), point.y / DpiScale())) {
@@ -758,9 +874,7 @@ void WidgetWindow::ReleaseDrag(POINT cursor) {
 
 void WidgetWindow::EndDrag(bool restore) {
   const bool redraw = dragging_started_;
-  KillTimer(hwnd_, kDragRenderTimerId);
-  drag_render_pending_ = false;
-  drag_rendered_at_ = 0;
+  outline_.Hide();
   dragging_ = false;
   pressed_action_.clear();
   desktop_mouse_drag_ = false;
@@ -768,8 +882,9 @@ void WidgetWindow::EndDrag(bool restore) {
   touch_id_ = 0;
   KillTimer(hwnd_, kDragCancelTimerId);
   if (GetCapture() == hwnd_) ReleaseCapture();
-  if (restore && dragging_started_) SetRect(drag_start_rect_, dpi_, true);
   dragging_started_ = false;
+  drag_frame_pending_=false;
+  if (restore && redraw) SetRect(drag_start_rect_, dpi_, true);
   if (redraw) RequestRender(0);
 }
 
@@ -808,14 +923,22 @@ LRESULT WidgetWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPAR
       LayoutInlineHost();
       return 0;
     case WM_TIMER:
+      if(wparam==16048){
+        POINT pt{};
+        if(edit_mode_ || GetFocus()!=hwnd || !IsWindowVisible(hwnd) ||
+           (((GetAsyncKeyState(VK_LBUTTON)|GetAsyncKeyState(VK_RBUTTON)|GetAsyncKeyState(VK_MBUTTON))&0x8000)
+             && GetCursorPos(&pt) && WindowFromPoint(pt)!=hwnd)){
+          game_keyboard_=false;
+          KillTimer(hwnd,16048);
+          if(GetFocus()==hwnd && !edit_mode_) SetFocus(nullptr);
+        }
+        return 0;
+      }
       if (wparam == kRenderTimerId) {
         KillTimer(hwnd, kRenderTimerId);
         RenderNow();
-      } else if (wparam == kDragRenderTimerId) {
-        KillTimer(hwnd, kDragRenderTimerId);
-        drag_render_pending_ = false;
-        if (dragging_started_) RenderNow();
       } else if (wparam == kDragCancelTimerId && dragging_) {
+        if (drag_frame_pending_) RequestWallpaperFrame();
         if (GetAsyncKeyState(VK_ESCAPE) & 0x8000) {
           EndDrag(true);
         } else if (desktop_mouse_drag_) {
@@ -836,10 +959,12 @@ LRESULT WidgetWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPAR
         }
       }
       return 0;
-    case kRenderMessage:
-      render_posted_ = false;
-      RenderNow();
+    case kRenderMessage: {
+      const bool background=wallpaper_only_;
+      render_posted_=wallpaper_only_=false;
+      RenderNow(background);
       return 0;
+    }
     // Windows 为接触中的触点提供隐式捕获。使用实际物理坐标并阻止同一触点再生成鼠标拖动。
     case WM_POINTERDOWN:
     case WM_POINTERUPDATE:
@@ -854,29 +979,54 @@ LRESULT WidgetWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPAR
         if (touch_id_ || dragging_ || !IS_POINTER_PRIMARY_WPARAM(wparam)) return 0;
         touch_id_ = id;
         ScreenToClient(hwnd, &point);
-        HandleMessage(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(point.x, point.y));
+        SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(point.x, point.y));
       } else if (id == touch_id_) {
         if (IS_POINTER_CANCELED_WPARAM(wparam)) {
-          EndDrag(true);
+          SendMessageW(hwnd, WM_CANCELMODE, 0, 0);
         } else if (message == WM_POINTERUPDATE) {
-          MoveDrag(point);
+          if (dragging_) {
+            MoveDrag(point);
+          } else {
+            ScreenToClient(hwnd, &point);
+            SendMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(point.x, point.y));
+          }
         } else {
           ScreenToClient(hwnd, &point);
-          HandleMessage(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(point.x, point.y));
+          SendMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(point.x, point.y));
           touch_id_ = 0;
         }
       }
       return 0;
     }
     case WM_POINTERCAPTURECHANGED:
-      if (touch_id_ && GET_POINTERID_WPARAM(wparam) == touch_id_) EndDrag(true);
+      if (touch_id_ && GET_POINTERID_WPARAM(wparam) == touch_id_) SendMessageW(hwnd, WM_CANCELMODE, 0, 0);
       return 0;
     case WM_LBUTTONDOWN: {
-      if (inline_editing_) return 0;
+      if(!edit_mode_ && widget_.type==config::WidgetType::kGame2048){
+        SetFocus(hwnd);
+        game_keyboard_=GetFocus()==hwnd;
+        if(game_keyboard_) SetTimer(hwnd,16048,32,nullptr);
+      }
       desktop_release_polled_ = false;
       const POINT hit_point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+      if(!edit_mode_ && callbacks_.on_action && widget_.type==config::WidgetType::kMedia) {
+        const auto hit=SceneActionAt(hit_point.x/DpiScale(),hit_point.y/DpiScale());
+        if(hit.starts_with("media.seek:")) {
+          for(const auto& region:scene_hits_) {
+            if(!region.action.starts_with("media.seek:")) continue;
+            if(slider_.action.empty()) slider_=region;
+            else {
+              double right=std::max(slider_.x+slider_.width,region.x+region.width);
+              slider_.x=std::min(slider_.x,region.x);
+              slider_.width=right-slider_.x;
+            }
+          }
+          SetCapture(hwnd);
+          return 0;
+        }
+      }
       if (!edit_mode_ && !touch_id_ && callbacks_.on_action &&
-          widget_.type == config::WidgetType::kControlCenter) {
+          (widget_.type == config::WidgetType::kControlCenter || widget_.type==config::WidgetType::kToggle)) {
         const double x = hit_point.x / DpiScale(), y = hit_point.y / DpiScale();
         for (const auto& hit : scene_hits_) {
           if ((hit.action == "control.volume:" || hit.action == "brightness.set:") && x >= hit.x &&
@@ -891,13 +1041,17 @@ LRESULT WidgetWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPAR
       }
       const bool compact_card = widget_.span_columns <= 2 && widget_.span_rows <= 2 &&
                                 widget_.type != config::WidgetType::kRect;
+      const auto pressed = SceneActionAt(hit_point.x / DpiScale(), hit_point.y / DpiScale());
+      const bool todo_press = !edit_mode_ && !app::TodoCardAction(pressed).empty();
+      SetTodoHover({});
       if (!edit_mode_) {
         LogDebug("window.click",
                  {{"widget", widget_.id},
                   {"x", std::to_string(hit_point.x)},
                   {"y", std::to_string(hit_point.y)}});
-        const bool defer_click = widget_.draggable &&
-            (compact_card || !scene_hits_.empty());
+        const bool defer_click = todo_press || (widget_.draggable &&
+            (compact_card || widget_.type==config::WidgetType::kClock ||
+             widget_.type==config::WidgetType::kAnalogClock || !scene_hits_.empty()));
         if (!defer_click && callbacks_.on_hit_test &&
             callbacks_.on_hit_test(this, hit_point.x / DpiScale(), hit_point.y / DpiScale())) {
           return 0;
@@ -905,8 +1059,8 @@ LRESULT WidgetWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPAR
       } else {
         SetFocus(hwnd);
       }
-      if (widget_.draggable) {
-        pressed_action_ = SceneActionAt(hit_point.x / DpiScale(), hit_point.y / DpiScale());
+      if (widget_.draggable || todo_press) {
+        pressed_action_ = pressed;
         dragging_ = true;
         dragging_started_ = false;
         drag_start_cursor_ = hit_point;
@@ -936,22 +1090,30 @@ LRESULT WidgetWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPAR
     }
     case WM_MOUSELEAVE:
       pointer_inside_ = false;
-      if (attention_away_ && widget_.focus_glass) RequestRender(0);
+      SetTodoHover({});
+      RefreshFocusStyle();
       return 0;
     case WM_MOUSEMOVE: {
       if (!pointer_inside_ && widget_.input != config::InputMode::kNone) {
         TRACKMOUSEEVENT track{sizeof(TRACKMOUSEEVENT), TME_LEAVE, hwnd, 0};
         pointer_inside_ = TrackMouseEvent(&track) != FALSE;
-        if (pointer_inside_ && attention_away_ && widget_.focus_glass) RequestRender(0);
+        if (pointer_inside_) RefreshFocusStyle();
       }
       if (!slider_.action.empty()) {
         UpdateSlider(GET_X_LPARAM(lparam) / DpiScale(), !(wparam & MK_LBUTTON));
         return 0;
       }
-      // 拖动滑块时不触发整个窗口的位置调整。
-      if (dragging_ && !touch_id_) {
+      if (pointer_inside_ && !edit_mode_ && !dragging_ && !touch_id_ && !(wparam & (MK_LBUTTON | MK_RBUTTON)) &&
+          (widget_.type == config::WidgetType::kTodo || widget_.type == config::WidgetType::kGroup ||
+           config::IsStack(widget_.type))) {
+        SetTodoHover(SceneActionAt(GET_X_LPARAM(lparam) / DpiScale(), GET_Y_LPARAM(lparam) / DpiScale()));
+      }
+      // 捕获和窗口重定位也会产生无按键的移动通知，不能用它覆盖拖动预览。
+      // 最终落点由松手消息或桌面轮询提交，触摸仍使用独立指针路径。
+      if (dragging_ && !touch_id_ && (wparam & MK_LBUTTON)) {
         POINT cursor{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
-        if (ClientToScreen(hwnd, &cursor)) MoveDrag(cursor);
+        // 桌面轮询和消息使用同一屏幕坐标，避免旧客户区消息造成反向跳动。
+        if (desktop_mouse_drag_ ? GetCursorPos(&cursor) : ClientToScreen(hwnd,&cursor)) MoveDrag(cursor);
       }
       return 0;
     }
@@ -965,10 +1127,11 @@ LRESULT WidgetWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPAR
         return 0;
       }
       POINT cursor{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
-      if (ClientToScreen(hwnd, &cursor)) ReleaseDrag(cursor);
+      if (desktop_mouse_drag_ ? GetCursorPos(&cursor) : ClientToScreen(hwnd,&cursor)) ReleaseDrag(cursor);
       return 0;
     }
     case WM_CANCELMODE:
+      SetTodoHover({});
       if (!slider_.action.empty()) {
         slider_ = {};
         if (GetCapture() == hwnd) ReleaseCapture();
@@ -977,9 +1140,22 @@ LRESULT WidgetWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPAR
       return 0;
     case WM_CAPTURECHANGED:
       slider_ = {};
-      if (dragging_ && !touch_id_ && !desktop_mouse_drag_) EndDrag(true);
+      if (dragging_ && !touch_id_ && (!desktop_mouse_drag_ || !app::TodoCardAction(pressed_action_).empty()))
+        EndDrag(true);
       return 0;
+    case WM_MBUTTONUP:
+      if(!edit_mode_ && callbacks_.on_action && widget_.type==config::WidgetType::kTranslate){
+        callbacks_.on_action(this,"translate.swap");
+        return 0;
+      }
+      if(!edit_mode_ && callbacks_.on_action && widget_.type==config::WidgetType::kMinesweeper){
+        auto action=SceneActionAt(GET_X_LPARAM(lparam)/DpiScale(),GET_Y_LPARAM(lparam)/DpiScale());
+        if(action.starts_with("mine.cell:")) callbacks_.on_action(this,"mine.flag:"+action.substr(10));
+        return 0;
+      }
+      break;
     case WM_RBUTTONUP: {
+      SetTodoHover({});
       POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
       if (dragging_) EndDrag(true);
       if (callbacks_.on_context_menu && ClientToScreen(hwnd, &point)) {
@@ -988,6 +1164,9 @@ LRESULT WidgetWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPAR
       }
       return 0;
     }
+    case WM_SETCURSOR:
+      if(dragging_started_){SetCursor(LoadCursorW(nullptr,IDC_SIZEALL));return TRUE;}
+      break;
     case WM_NCHITTEST: {
       if (!edit_mode_ && widget_.input == config::InputMode::kNone) return HTTRANSPARENT;
       if (window_shape_) {
@@ -1003,6 +1182,7 @@ LRESULT WidgetWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPAR
       return HTCLIENT;
     }
     case WM_MOUSEACTIVATE:
+      if(widget_.type==config::WidgetType::kGame2048) return MA_ACTIVATE;
       if ((desktop_attached_ || widget_.no_activate) && !edit_mode_) return MA_NOACTIVATE;
       return MA_ACTIVATE;
     case WM_DPICHANGED: {
@@ -1049,7 +1229,9 @@ LRESULT WidgetWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPAR
     }
     case WM_SETFOCUS:
     case WM_KILLFOCUS:
-      RequestRender(0);
+      if(message==WM_KILLFOCUS){game_keyboard_=false;KillTimer(hwnd,16048);}
+      if (!focused_action_.empty()) RequestRender(0);
+      else RefreshFocusStyle();
       return 0;
     case WM_MOUSEWHEEL:
       if (!edit_mode_ && callbacks_.on_action &&
@@ -1108,11 +1290,11 @@ LRESULT WidgetWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPAR
       } else if (config::IsStack(widget_.type) && callbacks_.on_action) {
         if (wparam == VK_LEFT) callbacks_.on_action(this, "stack.prev");
         if (wparam == VK_RIGHT) callbacks_.on_action(this, "stack.next");
-      } else if (widget_.type == config::WidgetType::kGame2048 && callbacks_.on_action) {
-        if (wparam == VK_LEFT) callbacks_.on_action(this, "g2048.left");
-        if (wparam == VK_RIGHT) callbacks_.on_action(this, "g2048.right");
-        if (wparam == VK_UP) callbacks_.on_action(this, "g2048.up");
-        if (wparam == VK_DOWN) callbacks_.on_action(this, "g2048.down");
+      } else if (widget_.type == config::WidgetType::kGame2048 && game_keyboard_ && GetFocus()==hwnd && callbacks_.on_action) {
+        if (wparam == VK_LEFT || wparam == 'A') callbacks_.on_action(this, "g2048.left");
+        if (wparam == VK_RIGHT || wparam == 'D') callbacks_.on_action(this, "g2048.right");
+        if (wparam == VK_UP || wparam == 'W') callbacks_.on_action(this, "g2048.up");
+        if (wparam == VK_DOWN || wparam == 'S') callbacks_.on_action(this, "g2048.down");
       }
       return 0;
     default:

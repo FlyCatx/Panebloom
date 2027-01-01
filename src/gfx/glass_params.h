@@ -17,7 +17,8 @@ namespace dw::gfx {
 // 功能：用户可调的玻璃参数。字段由组件/设置页写入，材质入口再映射为
 // LiquidGlassPreset；旧字段保留原语义，避免配置和测试契约变化。
 struct GlassParams {
-  float blur = 18.0f;
+  float blur = 5.0f;
+  float band_dip = 18.0f;
   float refraction = 20.0f;
   float dispersion = 1.0f;
   float tint = 0.18f;
@@ -39,7 +40,8 @@ inline GlassParams ClampGlassParams(GlassParams p) {
   const auto finite = [](float v, float fallback) {
     return std::isfinite(v) ? v : fallback;
   };
-  p.blur = std::clamp(finite(p.blur, 18.0f), 0.0f, 48.0f);
+  p.blur = std::clamp(finite(p.blur, 5.0f), 0.0f, 48.0f);
+  p.band_dip = std::clamp(finite(p.band_dip,18.f),16.f,20.f);
   p.refraction = std::clamp(finite(p.refraction, 20.0f), 0.0f, 48.0f);
   p.dispersion = std::clamp(finite(p.dispersion, 1.0f), 0.0f, 8.0f);
   p.tint = std::clamp(finite(p.tint, 0.18f), 0.0f, 0.9f);
@@ -70,6 +72,7 @@ inline uint64_t HashGlassParams(const GlassParams& input) {
     hash *= 1099511628211ull;
   };
   mix(p.blur);
+  mix(p.band_dip);
   mix(p.refraction);
   mix(p.dispersion);
   mix(p.tint);

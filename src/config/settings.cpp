@@ -75,10 +75,17 @@ std::string Serialize(const UserSettings& settings) {
   out += settings.open_manager_on_start ? "true" : "false";
   out += ",\n  \"autostart\": ";
   out += settings.autostart ? "true" : "false";
+  out += ",\n  \"startup_method\": \"" + JsonEscape(settings.startup_method) + "\"";
   out += ",\n  \"edit_shortcut\": \"";
   out += JsonEscape(settings.edit_shortcut);
   out += "\",\n  \"ui_theme\": \"";
   out += JsonEscape(settings.ui_theme);
+  out += "\",\n  \"ui_material\": \"";
+  out += JsonEscape(settings.ui_material);
+  out += "\",\n  \"menu_material\": \"";
+  out += JsonEscape(settings.menu_material);
+  out += "\",\n  \"widget_scale\": "+std::to_string(settings.widget_scale)+",\n  \"task_style\": \"";
+  out += JsonEscape(settings.task_style);
   out += "\",\n  \"ui_accent\": \"";
   out += JsonEscape(settings.ui_accent);
   out += "\",\n  \"welcome_note_created\": ";
@@ -87,6 +94,7 @@ std::string Serialize(const UserSettings& settings) {
   out += settings.default_layout_seeded ? "true" : "false";
   out += ",\n  \"glass\": {\n    \"mode\": \"";
   out += JsonEscape(settings.glass.mode);
+  out += "\",\n    \"card_style\": \"" + JsonEscape(settings.glass.card_style);
   out += "\",\n    \"blur\": ";
   out += std::to_string(settings.glass.blur);
   out += ",\n    \"background_opacity\": ";
@@ -95,6 +103,8 @@ std::string Serialize(const UserSettings& settings) {
   out += std::to_string(settings.glass.tint);
   out += ",\n    \"refraction\": ";
   out += std::to_string(settings.glass.refraction);
+  out += ",\n    \"band_dip\": ";
+  out += std::to_string(settings.glass.band_dip);
   out += ",\n    \"ior\": ";
   out += std::to_string(settings.glass.ior);
   out += ",\n    \"dispersion\": ";
@@ -123,12 +133,14 @@ bool UserSettings::Load(const std::filesystem::path& data_dir, std::string* erro
   limits.max_bytes = 256 * 1024;
   std::string parse_error;
   if (!json::Document::ParseFile(path, limits, &document, &parse_error)) {
+    read_only = true;
     load_warning = "settings.json is unreadable: " + parse_error;
     if (error) *error = load_warning;
     return true;
   }
   const cJSON* root = document.root();
   if (!cJSON_IsObject(root)) {
+    read_only = true;
     load_warning = "settings.json root is not an object";
     if (error) *error = load_warning;
     return true;
@@ -161,6 +173,7 @@ bool UserSettings::Load(const std::filesystem::path& data_dir, std::string* erro
   }
   ReadBool(root, "open_manager_on_start", &open_manager_on_start);
   ReadBool(root, "autostart", &autostart);
+  if(ReadString(root,"startup_method",&text)&&(text=="registry"||text=="task"||text=="service"))startup_method=text;
   ReadBool(root, "welcome_note_created", &welcome_note_created);
   ReadBool(root, "default_layout_seeded", &default_layout_seeded);
   if (ReadString(root, "edit_shortcut", &text)) {
@@ -196,16 +209,27 @@ bool UserSettings::Load(const std::filesystem::path& data_dir, std::string* erro
       ui_accent.clear();
     }
   }
+  widget_scale=1.;
+  ReadNumberInRange(root,"widget_scale",.8,1.25,&widget_scale);
+  task_style = ReadString(root,"task_style",&text) && text=="activity" ? "activity" : "classic";
+  menu_material = "glass";
+  if (ReadString(root, "menu_material", &text)) {
+    if (text == "glass" || text == "blur" || text == "solid") menu_material = text;
+    else load_warning = "settings.json has an unknown menu_material; using glass";
+  }
   if (ReadString(root, "ui_material", &text)) {
-    if (text == "system" || text == "solid") {
-      ui_material = text;
+    if (text == "system" || text == "glass" || text == "blur" || text == "solid") {
+      ui_material = text == "solid" ? "solid" : "blur";
     } else {
-      load_warning = "settings.json has an unknown ui_material; using system";
-      ui_material = "system";
+      load_warning = "settings.json has an unknown ui_material; using blur";
+      ui_material = "blur";
     }
   }
   const cJSON* glass_json = Opt(root, "glass");
   if (cJSON_IsObject(glass_json)) {
+    if (ReadString(glass_json,"card_style",&text) &&
+        (text=="auto" || text=="color" || text=="mono"))
+      this->glass.card_style=text;
     if (ReadString(glass_json, "mode", &text)) {
       if (text == "glass" || text == "plain" || text == "auto" || text == "solid") {
         this->glass.mode = text;
@@ -225,6 +249,7 @@ bool UserSettings::Load(const std::filesystem::path& data_dir, std::string* erro
     read_glass("blur", 0.0, 48.0, &this->glass.blur);
     read_glass("background_opacity", 0.0, 1.0, &this->glass.background_opacity);
     read_glass("tint", 0.0, 0.9, &this->glass.tint);
+    read_glass("band_dip", 16.0, 20.0, &this->glass.band_dip);
     read_glass("refraction", 0.0, 48.0, &this->glass.refraction);
     read_glass("ior", 1.0, 2.0, &this->glass.ior);
     read_glass("dispersion", 0.0, 8.0, &this->glass.dispersion);
@@ -238,18 +263,19 @@ bool UserSettings::Load(const std::filesystem::path& data_dir, std::string* erro
 
 bool UserSettings::Save(std::string* error) {
   if (read_only) {
-    if (error) *error = "settings.json uses a newer schema version and is read-only";
+    if (error) *error = i18n::T(i18n::S::kInvalidSettings);
     return false;
   }
   if (path.empty()) {
     if (error) *error = "settings path is not set";
     return false;
   }
+  const auto previous_revision = revision;
   ++revision;
   if (revision == 0) revision = 1;
   std::string write_error;
   if (!path::WriteFileAtomic(path, Serialize(*this), &write_error)) {
-    --revision;
+    revision = previous_revision;
     if (error) *error = write_error;
     return false;
   }

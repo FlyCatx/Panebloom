@@ -26,6 +26,7 @@ struct FolderSnapshot {
 };
 
 struct MediaSnapshot {
+  uint64_t track = 0;
   uint64_t generation = 0;
   bool has_session = false;
   bool playing = false;
@@ -50,6 +51,7 @@ struct ClipboardSnapshot {
 };
 
 struct AudioSnapshot {
+  std::string device;
   uint64_t generation = 0;
   bool valid = false;
   bool muted = false;

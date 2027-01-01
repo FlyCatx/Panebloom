@@ -1,3 +1,4 @@
+// Direct2D 绘图与文字布局。主要接口为 Clear、FillRect、FillRoundRect。
 #pragma once
 
 #include <d2d1.h>
@@ -10,11 +11,13 @@
 #include <unordered_map>
 #include <vector>
 
-#include "ui/geometry.h"
-#include "ui/svg_icons.h"
+#include "geometry/geometry.h"
+#include "geometry/text_cache.h"
+#include "geometry/svg_icons.h"
 #include "ui/tokens.h"
 #include "ui/types.h"
 
+namespace dw::scene { struct HostImage; }
 namespace dw::ui {
 
 enum class TextAlign { kLeft, kCenter, kRight };
@@ -68,10 +71,16 @@ class Canvas {
   // 功能：绘制已准备好的位图，使用与场景绘制相同的 fit 规则。
   // 参数：fit 支持 stretch/contain/none；opacity 为 0..1。
   // 线程：只在拥有 target 的 UI 线程；不读文件、不解码、不等待。
+  // 图标随画布的渲染目标缓存，设备重建时一并释放。
+  bool DrawUsageIcon(const scene::HostImage& image,const RectF& rect);
+  void DrawBrand(const RectF& rect);
   bool DrawBitmap(ID2D1Bitmap* bitmap, const RectF& rect, const std::string& fit,
                   float opacity);
 
-  // 功能：将既有图标标识映射为内置 SVG 路径，供导航和状态使用。
+  // 云朵在单条闭合路径内填充，避免半透明时重复叠色。
+  void DrawWeatherCloud(const RectF& rect, const Color& color) {
+    svg_icons_.Draw(target_,"weather-cloud",rect.ToD2D(),Brush(color).Get());
+  }
   void DrawGlyph(wchar_t glyph, const RectF& rect, float size, const Color& color);
 
   // 功能：绘制勾选、箭头、加减号和窗口按钮符号，全部为几何路径。
@@ -82,6 +91,13 @@ class Canvas {
   void DrawMaximizeMark(const RectF& rect, const Color& color, float width, bool restore);
 
   GeometryCache& geometry_cache() { return geometry_cache_; }
+  // 仅合成窗口借用同一设备已完成的高斯壁纸纹理。
+  bool (*draw_wallpaper)(ID2D1RenderTarget*,HWND,float)=nullptr;
+  // 拖动时将侧栏的壁纸留给逐帧合成，缓存中只保留半透明底色及控件。
+  struct RailBackdrop { RectF rect{}; float radius=0; };
+  RailBackdrop* deferred_rail=nullptr;
+  HWND window=nullptr;
+  float window_dpi=96;
   ID2D1RenderTarget* target() const { return target_; }
   const Tokens& tokens() const { return tokens_; }
 
@@ -92,13 +108,17 @@ class Canvas {
   std::wstring ResolveFamily(const std::wstring& text, const TextStyle& style) const;
   static uint32_t ColorKey(const Color& color);
 
+  std::map<uint64_t,Microsoft::WRL::ComPtr<ID2D1Bitmap>> usage_icons_;
+  Microsoft::WRL::ComPtr<ID2D1Bitmap> brand_;
   ID2D1RenderTarget* target_ = nullptr;
   IDWriteFactory* dwrite_ = nullptr;
   const Tokens& tokens_;
   GeometryCache geometry_cache_;
   SvgIconCache svg_icons_;
   std::map<uint32_t, Microsoft::WRL::ComPtr<ID2D1SolidColorBrush>> brushes_;
-  std::unordered_map<std::string, Microsoft::WRL::ComPtr<IDWriteTextLayout>> layouts_;
+  using LayoutKey = std::tuple<float, float, float, float, int, TextAlign, TextVAlign,
+                               bool, bool, std::string, std::wstring>;
+  TextCache<LayoutKey, 384> layouts_;
   // 功能：每个活动深度独占图层；失败的圆角压栈用空裁剪保持配对且不泄漏内容。
   std::vector<Microsoft::WRL::ComPtr<ID2D1Layer>> round_layers_;
   std::vector<bool> round_clip_stack_;

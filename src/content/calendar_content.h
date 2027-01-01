@@ -63,6 +63,8 @@ struct Event {
   uint64_t revision = 0;
   int64_t created_at = 0;
   int64_t updated_at = 0;
+  std::string course_color, course_file;
+  std::string location,invitees,url,attachment,travel;  // 本地日程详情，不触发外部发送。
 };
 
 // 功能：重复系列中某一次的例外。“仅此次”的移动、改标题、取消与完成状态都落在这里，

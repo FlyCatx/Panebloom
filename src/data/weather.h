@@ -1,5 +1,7 @@
+// 天气数据请求与预报解析。预报由 Open-Meteo 提供，空气质量由地图工作线程单独请求。
 #pragma once
 
+#include "i18n/localization.h"
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -8,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -23,6 +26,7 @@ struct WeatherHour {
   int rain_chance = -1;
   int daylight = -1;
   std::string local_stamp;
+  std::optional<double> precipitation, wind_speed, direction;
 };
 
 struct WeatherDay {
@@ -36,7 +40,8 @@ struct WeatherDay {
   int rain_chance = -1;
   std::string local_date;
   int slot = 0;
-  std::optional<double> precipitation;
+  std::optional<double> precipitation, wind_max, direction, moon_phase;
+  std::string moonrise, moonset;
 };
 
 // 功能：不可变天气快照。UI 只读；status 为 stale 时必须同时展示 error 与时间。
@@ -60,6 +65,12 @@ struct WeatherSnapshot {
   double daily_maximum = 0;
   std::vector<WeatherHour> hourly;
   std::vector<WeatherDay> daily;
+  // 仅截取指定日历区间，缺测日不使用区间外的数据补齐。
+  std::span<const WeatherDay> Forecast(int days) const {
+    size_t count=0;
+    while(count<daily.size() && daily[count].slot<days) ++count;
+    return {daily.data(),count};
+  }
   int64_t fetched_at_unix_ms = 0;
   int64_t expires_at_unix_ms = 0;
   std::string error;
@@ -69,7 +80,7 @@ struct WeatherSnapshot {
 struct WeatherRequest {
   double latitude = 31.2304;
   double longitude = 121.4737;
-  std::string location = "上海";
+  std::string location = i18n::T(i18n::S::kAppShanghai);
   std::string unit = "celsius";
   int refresh_minutes = 10;
   bool force = false;

@@ -31,7 +31,7 @@ WIDGET_TYPES = ["rect", "text", "clock", "image", "data", "plugin"]
 
 def default_paths() -> tuple[Path, Path, Path]:
     root = Path(__file__).resolve().parent.parent
-    return root / "config", root / "schemas", root / "desktop_widget.exe"
+    return root / "config", root / "schemas", root / "panebloom.exe"
 
 
 def load_json(path: Path) -> dict:

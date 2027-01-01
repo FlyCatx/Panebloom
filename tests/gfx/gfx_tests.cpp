@@ -18,6 +18,8 @@
 #include "common/path.h"
 #include "common/strings.h"
 #include "gfx/host_image_cache.h"
+#include "gfx/liquid_glass.h"
+#include "geometry/geometry.h"
 #include "gfx/image_decode.h"
 #include "gfx/render_device.h"
 #include "gfx/surface.h"
@@ -295,8 +297,8 @@ TEST_CASE(WallpaperCacheReusesContentKeyAndRebuildsOnChange) {
   gfx::WallpaperSource repeated = source;
   repeated.request_id = 2;
   backdrop.SetSourceForTesting(repeated);
-  backdrop.Prepare();
-  // 状态可从 pending 回到 active，但不得产生新的上传/模糊/编码。
+  // 查询序号变化不应重绘静态卡片，也不应重建纹理。
+  CHECK(!backdrop.Prepare());
   CHECK_EQ(backdrop.build_count(), static_cast<uint64_t>(1));
   CHECK_EQ(backdrop.resident_bytes(), static_cast<uint64_t>(64 * 64 * 4 * 2));
 
@@ -350,6 +352,269 @@ TEST_CASE(HostImageCacheDecodesOffThreadAndReusesResult) {
     CHECK(image->bgra.size() >= static_cast<size_t>(image->pitch) * image->height);
   }
   cache.Stop();
+}
+
+// 同一逻辑卡片在五种 DPI 下只转换一次。短边、曲率和绝对宽度分别约束。
+TEST_CASE(GlassBandIsIndependentOfDpi) {
+  for (float scale : {1.f, 1.25f, 1.5f, 1.75f, 2.f}) {
+    CHECK(std::abs(gfx::GlassBandPx(126*scale, 26*scale, scale)/scale - 18.f) < .001f);
+    CHECK(std::abs(gfx::GlassBandPx(260*scale, 26*scale, scale)/scale - 18.f) < .001f);
+    CHECK(std::abs(gfx::GlassBandPx(60*scale,26*scale,scale)/scale-8.7f)<.001f);
+    CHECK(gfx::GlassBandPx(800*scale, 90*scale, scale) == 18.f*scale);
+    for (float dip : {16.f,18.f,20.f})
+      CHECK_NEAR(gfx::GlassBandPx(260*scale,26*scale,scale,dip)/scale,dip,.001f);
+  }
+}
+
+// 固定灰底验证小组件和菜单共用的边光。换底色时命中正确的材质缓存。
+TEST_CASE(Build032MenuGlassDirections) {
+  const HRESULT hr=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+  struct Scope {bool owns; ~Scope(){if(owns)CoUninitialize();}} scope{SUCCEEDED(hr)};
+  gfx::RenderDevice device;
+  std::string error;
+  CHECK(device.Initialize(&error));
+  gfx::LiquidGlassMaterial glass;
+  CHECK(glass.Initialize(&device,&error));
+  constexpr int n=200;
+  std::vector<uint8_t> input(n*n*4,255);
+  for(size_t k=0;k<input.size();k+=4)input[k]=input[k+1]=input[k+2]=100;
+  gfx::LiquidGlassSource source;
+  source.bgra=input.data(); source.bytes=input.size(); source.width=n; source.height=n;
+  source.draw_width=n; source.draw_height=n; source.pitch=n*4; source.stamp=32;
+  gfx::LiquidGlassPreset preset;
+  for(float alpha:{0.f,.6f}){
+    preset.fill={.1f,.1f,.1f,alpha};
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1> bitmap;
+    CHECK(glass.BakeToBitmap({0,0,n,n},{0,0,n,n},96,n,n,26,source,preset,&bitmap,nullptr,&error));
+    UINT w=0,h=0;
+    std::vector<uint8_t> pixels;
+    CHECK(glass.ReadbackBitmap(bitmap.Get(),&pixels,&w,&h,&error));
+    CHECK(w==n && h==n);
+    auto sample=[&](int x,int y){return int(pixels[(y*n+x)*4]);};
+    const int center=sample(n/2,n/2);
+    CHECK_NEAR(center,100*(1-alpha)+25.5*alpha,1);
+    CHECK(sample(0,n/2)<center && sample(n-1,n/2)<center);
+    CHECK(sample(n/2,0)>center && sample(n/2,n-1)>center);
+    CHECK_NEAR(sample(5,5),center,1);
+  }
+  glass.Shutdown();
+  device.Shutdown();
+}
+
+// 用合成网格和纯灰分别测试 UV 位移、外围采样、无色偏及圆角过渡，不改用户壁纸。
+TEST_CASE(GlassOpticsStayOnBezierRim) {
+  CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  gfx::RenderDevice device;
+  std::string error;
+  CHECK(device.Initialize(&error));
+  gfx::LiquidGlassMaterial glass;
+  CHECK(glass.Initialize(&device, &error));
+  constexpr int n = 390, margin = 70, w = n + margin*2;
+  std::vector<uint8_t> data(w*w*4, 255);
+  for (int y=0; y<w; ++y) for (int x=0; x<w; ++x) {
+    auto* px = &data[(y*w+x)*4];
+    const bool line = x%19<2 || y%19<2;
+    px[0] = line ? 245 : 40;
+    px[1] = line ? 245 : static_cast<uint8_t>((x%32)*7);
+    px[2] = line ? 245 : static_cast<uint8_t>(y/3);
+  }
+  gfx::LiquidGlassSource source;
+  source.bgra=data.data(); source.bytes=data.size(); source.width=w; source.height=w;
+  source.draw_width=w; source.draw_height=w; source.pitch=w*4; source.stamp=42;
+  gfx::LiquidGlassPreset preset;
+  preset.glare=0; preset.fresnel=0; preset.dispersion=0;
+  auto render = [&](std::vector<uint8_t>& pixels) {
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1> bitmap;
+    UINT width=0, height=0;
+    return glass.BakeToBitmap({0,0,w,w}, {margin,margin,n+margin,n+margin},144,
+        260,260,26,source,preset,&bitmap,nullptr,&error) &&
+        glass.ReadbackBitmap(bitmap.Get(),&pixels,&width,&height,&error) &&
+        width==n && height==n;
+  };
+  for (float sigma : {0.f, 1.5f, 5.f, 18.f}) {
+    std::vector<uint8_t> base, lens;
+    preset.blur=sigma; preset.refraction=0;
+    CHECK(render(base));
+    preset.refraction=20;
+    CHECK(render(lens));
+    if (base.size()!=n*n*4 || lens.size()!=base.size()) break;
+    unsigned changed[4]{};
+    const int band = static_cast<int>(std::ceil(gfx::GlassBandPx(n,39,1.5f)));
+    int beyond_old_band=0;
+    int center=0, zero=0;
+    for (int y=0; y<n; ++y) for (int x=0; x<n; ++x) {
+      const int k=(y*n+x)*4;
+      if (sigma==0) zero=std::max(zero,std::abs(base[k]-data[((y+margin)*w+x+margin)*4]));
+      const int diff=std::max(std::abs(lens[k]-base[k]),std::abs(lens[k+1]-base[k+1]));
+      if (x>=39 && x<n-39 && y>=39 && y<n-39) center=std::max(center,diff);
+      if (diff>1 && y>=39 && y<n-39) {
+        if (x>=15 && x<band) ++beyond_old_band;
+        if (x<band) ++changed[0];
+        if (x>=n-band) ++changed[1];
+        if (x>=band && x<n-band) center=std::max(center,diff);
+      }
+      if (diff>1 && x>=39 && x<n-39) {
+        if (y<band) ++changed[2];
+        if (y>=n-band) ++changed[3];
+        if (y>=band && y<n-band) center=std::max(center,diff);
+      }
+    }
+    CHECK(zero<=1);
+    if (sigma==0) CHECK(beyond_old_band>100);
+    CHECK(center==0);
+    if (sigma<2) for (auto count : changed) CHECK(count>100);
+    if (sigma==1.5f) {
+      SaveBgraBmp(WorkDir()/L"grid-reference.bmp",base,n,n);
+      SaveBgraBmp(WorkDir()/L"grid-glass.bmp",lens,n,n);
+    }
+  }
+  // 背景坐标用两个独立通道编码。四个角在同一深度应连续跨过角平分线，
+  // 且不能将远处条纹突然挤回边缘。另存一张彩带用于复核。
+  for (int y=0;y<w;++y) for (int x=0;x<w;++x) {
+    const int k=(y*w+x)*4;
+    data[k]=static_cast<uint8_t>(std::clamp(std::min(x-margin,margin+n-1-x),0,255));
+    data[k+1]=static_cast<uint8_t>(std::clamp(std::min(y-margin,margin+n-1-y),0,255));
+    data[k+2]=0;
+  }
+  ++source.stamp;
+  preset.blur=0;
+  std::vector<uint8_t> coords;
+  CHECK(render(coords));
+  if (coords.size()==n*n*4) for(int c=0;c<4;++c) {
+    auto at=[&](int x,int y,int ch) {
+      return int(coords[((c&2?n-1-y:y)*n+(c&1?n-1-x:x))*4+ch]);
+    };
+    CHECK(at(11,11,0)>45 && at(11,11,1)>45);
+    CHECK(std::abs(at(11,11,0)-at(11,11,1))<=1);
+    for(int i=-3;i<3;++i) {
+      const int a=at(11+i,11-i,0)-at(11+i,11-i,1);
+      const int b=at(12+i,10-i,0)-at(12+i,10-i,1);
+      CHECK(a<=b && b-a<6);
+    }
+    CHECK(std::abs(at(90,70,0)-90)<=1);
+  }
+  // 4×2 卡片。亮度随深度线性增加，四条边的倒影应先反向，再回到原始梯度。
+  constexpr int h=189;
+  for (int y=0;y<w;++y) for (int x=0;x<w;++x) {
+    const int depth=std::min({x-margin,y-margin,margin+n-1-x,margin+h-1-y});
+    const int k=(y*w+x)*4;
+    data[k]=data[k+1]=data[k+2]=static_cast<uint8_t>(std::clamp(64+depth,0,255));
+  }
+  ++source.stamp;
+  preset.blur=5;
+  for (bool plain : {false,true}) {
+    preset.plain=plain;
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1> bitmap;
+    std::vector<uint8_t> ramp;
+    UINT width=0,height=0;
+    CHECK(glass.BakeToBitmap({0,0,w,w},{margin,margin,margin+n,margin+h},144,
+        260,126,26,source,preset,&bitmap,nullptr,&error));
+    CHECK(glass.ReadbackBitmap(bitmap.Get(),&ramp,&width,&height,&error));
+    CHECK(width==n && height==h);
+    if (ramp.size()!=n*h*4) break;
+    for (int side=0;side<4;++side) {
+      auto sample=[&](int d) {
+        const int x=side==0 ? d : side==1 ? n-1-d : n/2;
+        const int y=side==2 ? d : side==3 ? h-1-d : h/2;
+        return int(ramp[(y*n+x)*4])-64;
+      };
+      if (plain) CHECK(sample(1)<sample(10));
+      else CHECK(sample(1)>sample(10)+15);
+      if (!plain) {
+        // 同等深度变化在外沿跨过更多背景，倒影由内向外逐渐贴边。
+        CHECK(sample(1)-sample(5) > sample(5)-sample(9));
+        CHECK(sample(5)-sample(9) > sample(9)-sample(13));
+        CHECK(sample(1)>47);
+      }
+      CHECK(std::abs(sample(28)-28)<=1);
+      CHECK(std::abs(sample(35)-35)<=1);
+    }
+  }
+  preset.plain=false;
+  for (size_t k=0;k<data.size();k+=4) data[k]=data[k+1]=data[k+2]=100;
+  ++source.stamp;
+  preset.fresnel=.5f; preset.glare=.5f;
+  std::vector<uint8_t> gray;
+  CHECK(render(gray));
+  int chroma=0, jump=0;
+  if (gray.size()==n*n*4) {
+    for (int y=0;y<n;++y) for (int x=0;x<n;++x) {
+      const int k=(y*n+x)*4;
+      chroma=std::max({chroma,std::abs(gray[k]-gray[k+1]),std::abs(gray[k]-gray[k+2])});
+      if (x>=37 && x<=41 && y<14) jump=std::max(jump,std::abs(gray[k]-gray[k-4]));
+    }
+    CHECK(std::abs(gray[(n/2*n+n/2)*4]-100)<=1);
+    CHECK(chroma==0);
+    auto glow=[&](int y) { return int(gray[(y*n+n/2)*4])-100; };
+    CHECK(glow(0)>glow(2) && glow(0)<55);
+    CHECK(glow(2)>glow(5) && glow(5)>=0 && glow(8)==0);
+    CHECK(glow(n-1)>glow(n-3) && glow(n-1)<55);
+    CHECK(jump<=5);
+    SaveBgraBmp(WorkDir()/L"neutral-glass.bmp",gray,n,n);
+  }
+  glass.Shutdown();
+  device.Shutdown();
+  CoUninitialize();
+}
+
+// 切换样张时比较真实 GPU 结果，返回文字图时应恢复相同内容。
+TEST_CASE(GlassPreviewSwitchesSourceWithoutStaleTiles) {
+  CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  gfx::RenderDevice device;
+  std::string error;
+  CHECK(device.Initialize(&error));
+  gfx::WallpaperBackdrop backdrop;
+  backdrop.Initialize(&device);
+  gfx::GlassParams params;
+  params.blur=1.f;
+  Microsoft::WRL::ComPtr<ID2D1DeviceContext> dc;
+  CHECK(SUCCEEDED(device.d2d_device()->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE,&dc)));
+  auto read=[&](ID2D1Bitmap1* bitmap) {
+    std::vector<uint8_t> result;
+    if (!bitmap) return result;
+    auto size=bitmap->GetPixelSize();
+    auto props=D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_CPU_READ|D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                                        bitmap->GetPixelFormat());
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1> copy;
+    if (FAILED(dc->CreateBitmap(size,nullptr,0,props,&copy)) ||
+        FAILED(copy->CopyFromBitmap(nullptr,bitmap,nullptr))) return result;
+    D2D1_MAPPED_RECT map{};
+    if(FAILED(copy->Map(D2D1_MAP_OPTIONS_READ,&map))) return result;
+    for(UINT y=0;y<size.height;++y)
+      result.insert(result.end(),map.bits+map.pitch*y,map.bits+map.pitch*y+size.width*4);
+    copy->Unmap();
+    return result;
+  };
+  using Sample=gfx::GlassPreviewPattern;
+  std::vector<uint8_t> first,previous,prior_base;
+  int index=0;
+  for(auto pattern:{Sample::Text,Sample::Stripes,Sample::Diagonals,Sample::Text}) {
+    gfx::GlassPreviewFrame sample;
+    CHECK(backdrop.RenderGlassPreview(360,264,26,144,pattern,params,&sample,&error));
+    CHECK(sample.backdrop && sample.pane);
+    if(!sample.pane || !sample.backdrop) break;
+    const auto pixels=read(sample.pane.Get());
+    const auto base=read(sample.backdrop.Get());
+    CHECK(pixels.size()==273*211*4 && pixels!=previous);
+    CHECK(base.size()==360*264*4 && base!=prior_base);
+    if(index==0) first=pixels;
+    if(index==3) CHECK(first==pixels);
+    SaveBgraBmp(WorkDir()/(L"preview-"+std::to_wstring(index)+L".bmp"),pixels,273,211);
+    previous=pixels;
+    prior_base=base;
+    ++index;
+  }
+  gfx::GlassPreviewFrame narrow,wide;
+  params.band_dip=16;
+  CHECK(backdrop.RenderGlassPreview(360,264,26,144,Sample::Diagonals,params,&narrow,&error));
+  params.band_dip=20;
+  CHECK(backdrop.RenderGlassPreview(360,264,26,144,Sample::Diagonals,params,&wide,&error));
+  CHECK(read(narrow.pane.Get())!=read(wide.pane.Get()));
+  CHECK(narrow.backdrop==wide.backdrop);
+  backdrop.Shutdown();
+  dc.Reset();
+  device.Shutdown();
+  CoUninitialize();
 }
 
 TEST_CASE(GlassMaterialBlursBeforeOpticalRefractionAndAddsHighlight) {
@@ -671,11 +936,20 @@ TEST_CASE(LiveWallpaperInjectedFramesFeedGlassSampling) {
   std::vector<uint8_t> dark_pixels;
   CHECK(render(&dark_pixels));
   const double dark_luma = average_luma(dark_pixels);
+  auto initial_target=backdrop.PrepareGlass(RECT{0,0,64,64},96.f,12.f,params,&error);
+  CHECK(initial_target!=nullptr);
   std::vector<uint8_t> bright(static_cast<size_t>(64) * 64 * 4, 255);
   CHECK(backdrop.InjectLiveFrameForTesting(bright, 64, 64));
   std::vector<uint8_t> bright_pixels;
   CHECK(render(&bright_pixels));
   const double bright_luma = average_luma(bright_pixels);
+  auto updated_target=backdrop.PrepareGlass(RECT{0,0,64,64},96.f,12.f,params,&error);
+  CHECK(updated_target!=nullptr);
+  CHECK(initial_target.Get()!=updated_target.Get());
+  // 再注入一帧，验证双缓冲确实复用第一个目标，第二个目标仍可供合成。
+  CHECK(backdrop.InjectLiveFrameForTesting(bright, 64, 64));
+  auto third_target=backdrop.PrepareGlass(RECT{0,0,64,64},96.f,12.f,params,&error);
+  CHECK(third_target.Get()==initial_target.Get());
   // 注入帧变化必须改变玻璃采样结果，否则说明动态帧没有进入材质。
   CHECK(bright_luma > dark_luma + 40.0);
   CHECK(render(&bright_pixels, true));
@@ -748,6 +1022,15 @@ TEST_CASE(WidgetMaskClipsOpaqueForegroundAtFractionalDpi) {
     }
   }
   for (int count : partial) CHECK(count >= 4);
+  foreground.commands.front().color = {.5,.5,.5,1};
+  // 内容绘制完毕后不应再额外覆盖白色轮廓。
+  CHECK(surface->DrawWithMaskedBackground(
+      [](ID2D1RenderTarget*, std::string*) { return true; }, foreground, 64,64,26,&error));
+  CHECK(surface->CaptureBgra(&bgra,&width,&height,&error));
+  auto green = [&](UINT x, UINT y) { return bgra[4*(y*width+x)+1]; };
+  CHECK(std::abs(green(width/2,0)-128)<=1 && std::abs(green(width/2,height-1)-128)<=1);
+  CHECK(std::abs(green(0,height/2)-128)<=1 && std::abs(green(width-1,height/2)-128)<=1);
+  CHECK(bgra[3]==0);
   surface.reset();
   DestroyWindow(hwnd);
   device.Shutdown();

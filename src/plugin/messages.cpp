@@ -1,3 +1,4 @@
+// 插件消息的编解码。主要接口为 Writer::Key、Writer::String、Writer::Number。
 #include "plugin/messages.h"
 
 #include <cmath>

@@ -1,3 +1,5 @@
+// 按日期查询日程与任务。主要接口为 FormatHourMinute、JoinDateTime、ParseStartText。
+#include "i18n/localization.h"
 #include "content/agenda_query.h"
 
 #include <algorithm>
@@ -93,12 +95,12 @@ void AppendEventSlices(const AgendaQuery& query, const CalendarContent& calendar
                        const calendar::Date& range_end, size_t limit, AgendaResult* result) {
   const LocalSpan span = EventLocalSpan(event);
   if (!span.valid) {
-    result->warning = "存在时段非法的事件，已跳过";
+    result->warning = i18n::T(i18n::S::kAgendaQuerySkippedEventsWithInvalidTimes);
     return;
   }
   if (!event.zone_id.empty() && event.zone_id != "local" && query.display_zone.empty()) {
     // 0.9.6 只做本地区换算；带显式时区的事件在 0.9.8 接入 ClockRules 后精确换算。
-    result->warning = "部分事件使用显式时区，当前按本地时间显示";
+    result->warning = i18n::T(i18n::S::kAgendaQueryShowingZonedEventsInLocal);
   }
 
   std::vector<calendar::Date> occurrences;
@@ -216,7 +218,7 @@ AgendaResult QueryAgenda(const AgendaQuery& query, const CalendarContent& calend
   if (!calendar::ParseDate(query.start_date, &range_start) ||
       !calendar::ParseDate(query.end_exclusive, &range_end) ||
       calendar::CompareDate(range_start, range_end) >= 0) {
-    result.warning = "议程查询范围非法";
+    result.warning = i18n::T(i18n::S::kAgendaQueryInvalidDateRange);
     return result;
   }
   const size_t limit = query.limit > 0 ? query.limit : 512;

@@ -200,11 +200,8 @@ void DrawInputFrame(Canvas& canvas, const Palette& palette, const RectF& rect,
                        state.disabled ? WithAlpha(palette.control, 0.55f) : palette.control);
   const Color border = state.error ? palette.error
                                    : (state.focused ? palette.focus : palette.border);
-  canvas.StrokeRoundRect(rect, radius, border, state.focused || state.error ? 1.75f : 1.0f);
-  if (state.focused) {
-    canvas.DrawFocusRing(rect.Inset(-2.0f), radius + 2.0f,
-                         WithAlpha(palette.focus, 0.55f), 2.0f);
-  }
+  const float stroke=state.focused || state.error ? 1.75f : 1.f;
+  canvas.StrokeRoundRect(rect.Inset(stroke/2),std::max(0.f,radius-stroke/2),border,stroke);
 }
 
 void DrawDropdownFrame(Canvas& canvas, const Palette& palette, const RectF& rect,

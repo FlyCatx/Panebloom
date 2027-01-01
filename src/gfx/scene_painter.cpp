@@ -4,6 +4,7 @@
  * 生命周期：target 由 Surface 借用；缓存随目标或设备代次重建。
  */
 #include "gfx/scene_painter.h"
+#include "gfx/chart.h"
 
 #include <d2d1helper.h>
 #include <d2d1_1.h>
@@ -67,7 +68,7 @@ ScenePainter::~ScenePainter() = default;
 void ScenePainter::InvalidateCaches() {
   brushes_.clear();
   formats_.clear();
-  layouts_.clear();
+  layouts_.Clear();
   images_.clear();
 }
 
@@ -84,8 +85,7 @@ Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> ScenePainter::Brush(const scene::Co
 
 Microsoft::WRL::ComPtr<IDWriteTextFormat> ScenePainter::Format(const std::string& family,
                                                               float size, int weight) {
-  const std::string key = (family.empty() ? std::string("Microsoft YaHei") : family) + "|" +
-                          FormatDouble(size, 3) + "|" + std::to_string(weight);
+  const FormatKey key{family, size, weight};
   auto it = formats_.find(key);
   if (it != formats_.end()) return it->second;
   Microsoft::WRL::ComPtr<IDWriteTextFormat> format;
@@ -95,19 +95,17 @@ Microsoft::WRL::ComPtr<IDWriteTextFormat> ScenePainter::Format(const std::string
       DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"en-us", &format);
   if (FAILED(hr)) return nullptr;
   format->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+  if (formats_.size() >= 128) formats_.erase(formats_.begin());
   formats_[key] = format;
   return format;
 }
 
 Microsoft::WRL::ComPtr<IDWriteTextLayout> ScenePainter::Layout(const scene::Command& command) {
-  const std::string format_key =
-      (command.font_family.empty() ? std::string("Microsoft YaHei") : command.font_family) + "|" +
-      FormatDouble(command.font_size, 3) + "|" + std::to_string(command.font_weight);
-  const std::string key = format_key + "|" + FormatDouble(command.width, 2) + "x" +
-                          FormatDouble(command.height, 2) + "|" + command.align + "|" +
-                          (command.wrap ? "wrap" : "nowrap") + (command.top_aligned ? "|top|" : "|middle|") + command.text;
-  auto it = layouts_.find(key);
-  if (it != layouts_.end()) return it->second;
+  LayoutKey key{FormatKey{command.font_family, static_cast<float>(command.font_size),
+                          command.font_weight},
+                command.width, command.height, command.align, command.wrap,
+                command.top_aligned, command.fit_clock_line, command.text};
+  if (auto cached = layouts_.Find(key)) return cached;
   auto format = Format(command.font_family, static_cast<float>(command.font_size),
                        command.font_weight);
   if (!format) return nullptr;
@@ -147,14 +145,18 @@ Microsoft::WRL::ComPtr<IDWriteTextLayout> ScenePainter::Layout(const scene::Comm
     }
   } else {
     layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-    // 时间不能截断。按实际字体的 DirectWrite 度量保留所有数字。
-    if ((wide.size() == 5 || wide.size() == 8) && wide[2] == L':' &&
-        wide.find_first_not_of(L"0123456789:") == std::wstring::npos) {
+    // 时钟的数字、日期和星期按最终字体度量，避免自定义字号触发省略号。
+    if (command.fit_clock_line || ((wide.size() == 5 || wide.size() == 8) && wide[2] == L':' &&
+        wide.find_first_not_of(L"0123456789:") == std::wstring::npos)) {
       DWRITE_TEXT_METRICS metrics{};
-      if (SUCCEEDED(layout->GetMetrics(&metrics)) && metrics.width > command.width &&
-          command.width > 0) {
-        const float fit = static_cast<float>(command.font_size * command.width * .98 / metrics.width);
-        layout->SetFontSize(fit, DWRITE_TEXT_RANGE{0, static_cast<UINT32>(wide.size())});
+      if (SUCCEEDED(layout->GetMetrics(&metrics)) && metrics.width>0 && metrics.height>0 &&
+          command.width>0 && command.height>0) {
+        const double factor=std::min(command.width/metrics.width,
+            command.fit_clock_line?command.height/metrics.height:1.);
+        if(factor<1){
+          const float fit = static_cast<float>(command.font_size * factor * .98);
+          layout->SetFontSize(fit, DWRITE_TEXT_RANGE{0, static_cast<UINT32>(wide.size())});
+        }
       }
     }
     DWRITE_TRIMMING trimming{};
@@ -165,8 +167,7 @@ Microsoft::WRL::ComPtr<IDWriteTextLayout> ScenePainter::Layout(const scene::Comm
       layout->SetTrimming(&trimming, ellipsis.Get());
     }
   }
-  layouts_[key] = layout;
-  if (layouts_.size() > 512) layouts_.clear();
+  if (command.text.size() <= 8192) layouts_.Insert(std::move(key), layout);
   return layout;
 }
 
@@ -326,15 +327,41 @@ bool ScenePainter::DrawWithMaskedBackground(const BackgroundDraw& background,
   const bool background_ok = !background || background(target_, error);
   target_->SetTransform(D2D1::IdentityMatrix());
   const bool drawn = background_ok && DrawCommands(scene_value, error);
+  // 边光已由材质依据底色合成，内容上方不再覆盖固定白线。
   target_->PopLayer();
   return drawn;
 }
 
 bool ScenePainter::DrawCommands(const scene::Scene& scene_value, std::string* error) {
+  struct TileLayer {
+    ID2D1RenderTarget* target;
+    scene::Command::Tile active;
+    ~TileLayer(){ if(active.r>0) target->PopLayer(); }
+  } layer{target_,{}};
   for (size_t index = 0; index < scene_value.commands.size(); ++index) {
     const scene::Command& command = scene_value.commands[index];
+    const auto& tile=command.tile;
+    auto& current=layer.active;
+    if(tile.x!=current.x || tile.y!=current.y || tile.r!=current.r ||
+       tile.w!=current.w || tile.h!=current.h){
+      if(current.r>0) target_->PopLayer();
+      current={};
+      if(tile.r>0){
+        auto mask=geometry_cache_.Get(float(tile.w),float(tile.h),float(tile.r));
+        if(!mask) return false;
+        target_->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(),mask.Get(),
+            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            D2D1::Matrix3x2F::Translation(float(tile.x),float(tile.y))),nullptr);
+        current=tile;
+      }
+    }
     switch (command.op) {
       case scene::Op::kRect: {
+        if (!command.chart_points.empty()) {
+          const auto box=ToRect(command);
+          FillChart(target_,command.chart_points,box.top,box.bottom,ToD2D(command.color));
+          break;
+        }
         auto brush = Brush(command.color);
         if (!brush) {
           if (error) *error = "cannot create rect brush";

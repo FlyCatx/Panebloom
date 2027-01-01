@@ -1,3 +1,4 @@
+// EncodeFrame 生成进程通信帧，DecodeHeader 校验消息类型与字节数。
 #include "ipc/frame.h"
 
 #include <cstring>

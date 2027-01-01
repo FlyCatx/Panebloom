@@ -110,6 +110,7 @@
           "enabled": { "type": "boolean" },
           "material": { "enum": ["follow", "auto", "glass", "tinted", "solid", "plain"] },
           "alternate_style": { "type": "boolean" },
+          "card_style": { "enum": ["follow","auto","color","mono"] },
           "focus_glass": { "type": "boolean" },
           "recent_notes": { "type": "boolean" },
           "background_color": { "type": "string", "pattern": "^#[0-9A-Fa-f]{8}$" },

@@ -1,3 +1,4 @@
+// 命名管道的连接与传输。主要接口为 FromSddl、CreateServer、Connect。
 #pragma once
 
 #include <windows.h>

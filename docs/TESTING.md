@@ -27,6 +27,11 @@ also keeps `build/<preset>/test-work/<Config>/`.
 | `input` | `dw_input_tests` | cross-process click/wheel click-through, local hit-region isolation, drag movement |
 | `ui` | `dw_ui_tests` | user bezier geometry and invalid inputs, geometry cache, token curve enforcement, palette contrast, traffic hit layout, MSAA names/roles/states/actions |
 | `app` | `dw_app_tests` | static widget presents once, hot reload accepted/rejected transactionally, controlled GPU rebuild, desktop WorkerW binding, management/editor/page/DPI capture, `--validate` exit codes |
+| `organizer` | `dw_organizer_smoke` | Isolated desktop file and folder recovery, duplicate names, interrupted restores, journal write failures, exit and restart, visible item order and resize geometry. |
+
+### Packaging checks
+
+The packaging script separately runs staging configuration validation, a staging launch, an unpacked ZIP launch with a plugin worker, and offline translation IPC. These checks are outside CTest. With `-SkipTests`, the script skips both CTest and these runtime checks. The release metadata records the skip.
 
 The tests use unique data directories. Input and GUI tests launch real windows
 and a separate `input_probe.exe` process; they require an interactive desktop
@@ -50,13 +55,13 @@ matrix item to its evidence path.
 Useful manual runs:
 
 ```powershell
-.\Desktop-widget-local\build\dev-debug\bin\Debug\desktop_widget.exe `
+.\Desktop-widget-local\build\dev-debug\bin\Debug\panebloom.exe `
   --config .\config --schemas .\schemas `
   --plugins .\Desktop-widget-local\build\dev-debug\bin\Debug\plugins `
   --worker .\Desktop-widget-local\build\dev-debug\bin\Debug\plugin_worker.exe `
   --data-dir .\Desktop-widget-local\runtime\manual --diagnostics .\Desktop-widget-local\runtime\manual\diag.json
 
-.\Desktop-widget-local\build\dev-debug\bin\Debug\desktop_widget.exe --validate `
+.\Desktop-widget-local\build\dev-debug\bin\Debug\panebloom.exe --validate `
   --config .\config --schemas .\schemas
 ```
 

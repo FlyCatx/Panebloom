@@ -1,3 +1,4 @@
+// Direct3D 与 Direct2D 设备初始化和恢复。主要接口为 Initialize、Rebuild、Shutdown。
 #pragma once
 
 #include <windows.h>

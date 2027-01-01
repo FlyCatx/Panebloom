@@ -3,7 +3,9 @@
  * 主要函数：Canvas 构造/析构、FillRoundRect、DrawText、PushRoundClip。
  * 生命周期：target/dwrite 借用；Canvas 短于目标和工厂，仅 UI 线程使用。
  */
+#include "ui/brand.h"
 #include "ui/canvas.h"
+#include "scene/scene.h"
 
 #include <d2d1helper.h>
 #include <dwrite.h>
@@ -26,22 +28,14 @@ bool HasNonAscii(const std::wstring& text) {
   return false;
 }
 
-std::string StyleKey(const TextStyle& style, const RectF& rect) {
-  char buffer[160] = {};
-  std::snprintf(buffer, sizeof(buffer), "%.2f|%.2fx%.2f|%d|%d|%d|%d|%d",
-                static_cast<double>(style.size), static_cast<double>(rect.Width()),
-                static_cast<double>(rect.Height()), style.weight, static_cast<int>(style.align),
-                static_cast<int>(style.valign), style.wrap ? 1 : 0,
-                style.ellipsis ? 1 : 0);
-  return std::string(buffer) + "|" + style.family;
-}
-
 }  // namespace
 
 Canvas::Canvas(ID2D1RenderTarget* target, IDWriteFactory* dwrite, const Tokens& tokens)
     : target_(target), dwrite_(dwrite), tokens_(tokens), geometry_cache_(nullptr) {
   Microsoft::WRL::ComPtr<ID2D1Factory> factory;
   if (target_) {
+    // 菜单、弹窗和工作区共用几何抗锯齿，文字模式由各自的渲染目标决定。
+    target_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     target_->GetFactory(&factory);
     geometry_cache_ = GeometryCache(factory.Get());
   }
@@ -95,13 +89,13 @@ void Canvas::FillRoundRect(const RectF& rect, float radius, const Color& color) 
     return;
   }
   auto geometry = geometry_cache_.Get(rect.Width(), rect.Height(), radius);
-  if (!geometry) {
-    target_->FillRectangle(rect.ToD2D(), brush.Get());
-    return;
-  }
-  target_->SetTransform(D2D1::Matrix3x2F::Translation(rect.left, rect.top));
+  // 圆角路径创建失败时跳过这次填充，避免把透明角画成方角。
+  if (!geometry) return;
+  D2D1::Matrix3x2F previous;
+  target_->GetTransform(&previous);
+  target_->SetTransform(D2D1::Matrix3x2F::Translation(rect.left, rect.top) * previous);
   target_->FillGeometry(geometry.Get(), brush.Get());
-  target_->SetTransform(D2D1::Matrix3x2F::Identity());
+  target_->SetTransform(previous);
 }
 
 void Canvas::FillCircle(float center_x, float center_y, float radius, const Color& color) {
@@ -113,6 +107,7 @@ void Canvas::FillCircle(float center_x, float center_y, float radius, const Colo
   }
 }
 
+// 菜单与弹窗沿同一条连续贝塞尔轮廓绘制上下高光和两侧灰边。
 void Canvas::StrokeRoundRect(const RectF& rect, float radius, const Color& color, float width) {
   if (!target_ || rect.Width() <= 0.0f || rect.Height() <= 0.0f || color.a <= 0.0f ||
       width <= 0.0f) {
@@ -124,9 +119,11 @@ void Canvas::StrokeRoundRect(const RectF& rect, float radius, const Color& color
   if (inner.Width() <= 0.0f || inner.Height() <= 0.0f) return;
   auto geometry = geometry_cache_.Get(inner.Width(), inner.Height(), std::max(0.0f, radius - width * 0.5f));
   if (!geometry) return;
-  target_->SetTransform(D2D1::Matrix3x2F::Translation(inner.left, inner.top));
+  D2D1::Matrix3x2F previous;
+  target_->GetTransform(&previous);
+  target_->SetTransform(D2D1::Matrix3x2F::Translation(inner.left, inner.top) * previous);
   target_->DrawGeometry(geometry.Get(), brush.Get(), width);
-  target_->SetTransform(D2D1::Matrix3x2F::Identity());
+  target_->SetTransform(previous);
 }
 
 void Canvas::DrawLine(float x1, float y1, float x2, float y2, const Color& color, float width) {
@@ -171,9 +168,9 @@ void Canvas::PushRoundClip(const RectF& rect, float radius) {
   if (round_layers_.size() <= depth) round_layers_.resize(depth + 1);
   auto& layer = round_layers_[depth];
   if (!layer && FAILED(target_->CreateLayer(&layer))) { push_empty(); return; }
-  D2D1_MATRIX_3X2_F previous;
+  D2D1::Matrix3x2F previous;
   target_->GetTransform(&previous);
-  target_->SetTransform(D2D1::Matrix3x2F::Translation(rect.left, rect.top));
+  target_->SetTransform(D2D1::Matrix3x2F::Translation(rect.left, rect.top) * previous);
   const D2D1_LAYER_PARAMETERS parameters = D2D1::LayerParameters(
       D2D1::InfiniteRect(), geometry.Get(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
   target_->PushLayer(parameters, layer.Get());
@@ -198,13 +195,18 @@ std::wstring Canvas::ResolveFamily(const std::wstring& text, const TextStyle& st
 
 Microsoft::WRL::ComPtr<IDWriteTextLayout> Canvas::Layout(const std::wstring& text,
                                                          const RectF& rect,
-                                                         const TextStyle& style) {
+                                                         const TextStyle& requested) {
   if (!dwrite_ || text.empty()) return nullptr;
+  auto style=requested;
+  if (style.family.empty() || style.family==tokens_.typography.cjk_family ||
+      style.family==tokens_.typography.latin_family) {
+    style.size=tokens_.typography.Size(style.size);
+    if (style.size<=35) style.weight=style.weight>=700 ? 700 : style.weight>=550 ? 600 : 400;
+  }
+  LayoutKey key{style.size, rect.Width(), rect.Height(), style.line_spacing, style.weight,
+                style.align, style.valign, style.wrap, style.ellipsis, style.family, text};
+  if (auto cached = layouts_.Find(key)) return cached;
   const std::wstring family = ResolveFamily(text, style);
-  const std::string key = StyleKey(style, rect) + "|" + Utf16ToUtf8(family) + "|" +
-                          Utf16ToUtf8(text);
-  auto it = layouts_.find(key);
-  if (it != layouts_.end()) return it->second;
   Microsoft::WRL::ComPtr<IDWriteTextFormat> format;
   if (FAILED(dwrite_->CreateTextFormat(
           family.c_str(), nullptr, static_cast<DWRITE_FONT_WEIGHT>(style.weight),
@@ -240,8 +242,7 @@ Microsoft::WRL::ComPtr<IDWriteTextLayout> Canvas::Layout(const std::wstring& tex
       layout->SetTrimming(&trimming, ellipsis.Get());
     }
   }
-  if (layouts_.size() > 768) layouts_.clear();
-  layouts_[key] = layout;
+  if (text.size() <= 4096) layouts_.Insert(std::move(key), layout);
   return layout;
 }
 
@@ -252,7 +253,7 @@ void Canvas::DrawText(const std::wstring& text, const RectF& rect, const TextSty
   auto brush = Brush(color);
   if (!layout || !brush) return;
   target_->DrawTextLayout(D2D1::Point2F(rect.left, rect.top), layout.Get(), brush.Get(),
-                          D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                          static_cast<D2D1_DRAW_TEXT_OPTIONS>(D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT));
 }
 
 void Canvas::DrawTextUtf8(const std::string& text, const RectF& rect, const TextStyle& style,
@@ -269,6 +270,45 @@ D2D1_SIZE_F Canvas::MeasureText(const std::wstring& text, const TextStyle& style
   DWRITE_TEXT_METRICS metrics{};
   if (FAILED(layout->GetMetrics(&metrics))) return D2D1::SizeF(0.0f, style.size);
   return D2D1::SizeF(metrics.widthIncludingTrailingWhitespace, metrics.height);
+}
+
+// 从嵌入资源创建预乘位图，随渲染目标一起失效。
+// UI 线程仅上传已解码的预乘像素。缓存上限与使用时间快照一致。
+bool Canvas::DrawUsageIcon(const scene::HostImage& image,const RectF& rect) {
+  if (!target_ || !image.width || !image.height || image.width>128 || image.height>128 ||
+      image.pitch!=4*image.width || image.bgra.size()!=image.pitch*image.height) return false;
+  if (!usage_icons_.contains(image.id) && usage_icons_.size()>=128) usage_icons_.erase(usage_icons_.begin());
+  auto& bitmap=usage_icons_[image.id];
+  if (!bitmap && FAILED(target_->CreateBitmap(D2D1::SizeU(image.width,image.height),
+        image.bgra.data(),image.pitch,D2D1::BitmapProperties(D2D1::PixelFormat(
+        DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_PREMULTIPLIED)),bitmap.GetAddressOf()))) return false;
+  return DrawBitmap(bitmap.Get(),rect,"contain",1.f);
+}
+void Canvas::DrawBrand(const RectF& rect) {
+  if (!target_) return;
+  if (!brand_) {
+    constexpr int size = 128;
+    HDC dc = CreateCompatibleDC(nullptr);
+    if (!dc) return;
+    BITMAPINFO info{};
+    info.bmiHeader = {sizeof(BITMAPINFOHEADER), size, -size, 1, 32, BI_RGB};
+    void* pixels = nullptr;
+    HBITMAP image = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
+    if (image && pixels) {
+      auto old = SelectObject(dc, image);
+      ZeroMemory(pixels, size * size * 4);
+      if (DrawIconEx(dc, 0, 0, BrandIcon(false, size), size, size, 0, nullptr, DI_NORMAL)) {
+        GdiFlush();
+        const D2D1_BITMAP_PROPERTIES props{{DXGI_FORMAT_B8G8R8A8_UNORM,
+                                            D2D1_ALPHA_MODE_PREMULTIPLIED}, 96, 96};
+        target_->CreateBitmap({size, size}, pixels, size * 4, &props, brand_.GetAddressOf());
+      }
+      SelectObject(dc, old);
+    }
+    if (image) DeleteObject(image);
+    DeleteDC(dc);
+  }
+  DrawBitmap(brand_.Get(), rect, "contain", 1.f);
 }
 
 bool Canvas::DrawBitmap(ID2D1Bitmap* bitmap, const RectF& rect, const std::string& fit,
@@ -333,19 +373,16 @@ void Canvas::DrawMinusMark(const RectF& rect, const Color& color, float width) {
 }
 
 void Canvas::DrawMaximizeMark(const RectF& rect, const Color& color, float width, bool restore) {
-  const RectF box = restore ? rect.Inset(rect.Width() * 0.28f)
-                            : RectF{rect.left + rect.Width() * 0.28f, rect.top + rect.Height() * 0.28f,
-                                    rect.right - rect.Width() * 0.28f,
-                                    rect.bottom - rect.Height() * 0.28f};
-  if (restore) {
-    const float dx = rect.Width() * 0.12f;
-    const float dy = rect.Height() * 0.10f;
-    StrokeRoundRect(RectF{box.left + dx, box.top - dy, box.right + dx, box.bottom - dy}, 1.0f,
-                    color, width);
-    StrokeRoundRect(RectF{box.left - dx, box.top + dy, box.right - dx, box.bottom + dy}, 1.0f,
-                    color, width);
-  } else {
-    StrokeRoundRect(box, 1.0f, color, width);
+  const auto center=rect.Center();
+  const float d=rect.Width()*.235f;
+  for (float sign : {-1.f,1.f}) {
+    const float step=d*sign;
+    const float x=center.x+(restore ? .14f : 1.f)*step;
+    const float y=center.y-(restore ? .14f : 1.f)*step;
+    const float arm=(restore ? .9f : -.9f)*step;
+    DrawLine(x,y,x+arm,y,color,width);
+    DrawLine(x,y,x,y-arm,color,width);
+    DrawLine(x,y,x+arm*.62f,y-arm*.62f,color,width);
   }
 }
 

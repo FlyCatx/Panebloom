@@ -1,3 +1,4 @@
+// 系统壁纸查询和后台解码。主要接口为 Start、Stop、Request。
 #pragma once
 
 #include <windows.h>

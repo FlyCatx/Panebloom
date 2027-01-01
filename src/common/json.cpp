@@ -1,3 +1,4 @@
+// 带大小和深度限制的 JSON 解析。主要接口为 CLocale、AppendCodePointUtf8、Run。
 #include "common/json.h"
 
 #include <cmath>

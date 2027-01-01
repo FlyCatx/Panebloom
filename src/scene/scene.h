@@ -16,6 +16,7 @@ struct HostImage {
   uint32_t height = 0;
   uint32_t pitch = 0;
   std::vector<uint8_t> bgra;
+  std::shared_ptr<const HostImage> muted_tile;
 };
 
 enum class Op {
@@ -55,6 +56,7 @@ struct Command {
   int font_weight = 400;
   std::string align = "left";
   bool wrap = true;
+  bool fit_clock_line = false;  // 数字钟单行文字在最终字号下自适应。
   bool top_aligned = false;
   std::string image;  // 图片路径，或内置 SVG 图标名。
   // 仅宿主构造的场景可置 true：图片来自用户显式选择的系统文件（轮播）。插件
@@ -64,12 +66,17 @@ struct Command {
   std::shared_ptr<const HostImage> image_data;
   // 仅宿主生成，沿贝塞尔填充区纵向渐变；不从插件协议读取。
   bool monochrome = false;
+  bool color_sample = false;  // 失焦时仍保留取色器采样色。
   // 选中日期与勾选标记在玻璃态保留反向字形。
   float numeral_scale_y = 1;  // 主机数字钟字面调整，插件命令保持原比例。
   bool reverse_ink = false;
   bool emphasis = false;
+  std::vector<float> chart_points;
   bool gradient = false;
   Color gradient_end;
+  // Host-only group tile clip in final scene coordinates.
+  struct Tile { double x=0,y=0,w=0,h=0,r=0; };
+  Tile tile;
   std::string fit = "stretch";  // contain | stretch | none
 };
 

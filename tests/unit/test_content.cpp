@@ -8,6 +8,7 @@
 #include "content/agenda_query.h"
 #include "content/note_model.h"
 #include "runtime/time_session.h"
+#include "runtime/clock_rules.h"
 
 using namespace dw;
 using namespace dw::content;
@@ -24,6 +25,26 @@ std::filesystem::path FreshDir(const char* name) {
 }
 
 }  // namespace
+
+TEST_CASE(ReminderListStyleAndFlagsRoundTrip) {
+  auto directory = FreshDir("reminder-styles");
+  Store store;
+  std::string error, list, task;
+  CHECK(store.Load(directory, &error));
+  CHECK(!store.CreateList("无效", &list, {12, "", false}).ok());
+  CHECK(store.CreateList("采购", &list, {3, "🥕", true}).ok());
+  TaskDetails details{3, "备忘", true, "#蔬菜", "菜市场"};
+  CHECK(store.CreateTask(list, "胡萝卜", "", &task, "", 0, details).ok());
+  CHECK(store.SetTaskDone(task, true).ok());
+  Store restored;
+  CHECK(restored.Load(directory, &error));
+  const auto* category = restored.FindList(list);
+  const auto* entry = restored.FindTask(task);
+  CHECK(category && entry);
+  CHECK(category->style.shopping && category->style.color == 3 && category->style.icon == "🥕");
+  CHECK(entry->done && entry->details.flagged && entry->details.priority == 3);
+  CHECK(entry->details.tags == "#蔬菜" && entry->details.location == "菜市场");
+}
 
 TEST_CASE(ContentNotesListsTasksPersistAndReload) {
   const std::filesystem::path directory = FreshDir("content-basic");
@@ -50,6 +71,20 @@ TEST_CASE(ContentNotesListsTasksPersistAndReload) {
   CHECK_EQ(reloaded.FindNote(note_id)->body, std::string("第一行\n第二行"));
   CHECK_EQ(reloaded.FindTask(task_id)->title, std::string("买牛奶"));
   CHECK_EQ(reloaded.OpenCountsByDate().at("2026-10-22"), 1);
+}
+
+TEST_CASE(NoteRichTextRoundTripAndPlainEdit) {
+  const auto directory = FreshDir("content-rich");
+  Store store;
+  std::string error,id;
+  CHECK(store.Load(directory,&error));
+  const std::string rich=R"({\rtf1\ansi\b sample\b0})";
+  CHECK(store.CreateNote("标题","sample",&id,{}, {},rich).ok());
+  Store reloaded;
+  CHECK(reloaded.Load(directory,&error));
+  CHECK_EQ(reloaded.FindNote(id)->rich_text,rich);
+  CHECK(reloaded.UpdateNote(id,reloaded.FindNote(id)->revision,"标题","已更改").ok());
+  CHECK(reloaded.FindNote(id)->rich_text.empty());
 }
 
 TEST_CASE(ContentMissingReferenceClassifiesRecycleBin) {
@@ -237,6 +272,32 @@ TEST_CASE(ContentRejectsUnsupportedVersionWithoutOverwrite) {
   CHECK_EQ(after, before);
 }
 
+TEST_CASE(RecurringReminderSkipsWeekendAndSupportsUndo) {
+  const auto dir=FreshDir("task-weekdays");
+  Store store;
+  std::string err,list,id;
+  CHECK(store.Load(dir,&err));
+  CHECK(store.CreateList("工作",&list).ok());
+  TaskDetails details;
+  details.repeat="weekly:1:1,2,3,4,5";
+  CHECK(store.CreateTask(list,"周报","2026-12-18",&id,"09:00",15,details).ok());
+  Store loaded;
+  CHECK(loaded.Load(dir,&err));
+  CHECK(loaded.SetTaskDone(id,true).ok());
+  CHECK_EQ(loaded.FindTask(id)->due_date,std::string("2026-12-21"));
+  CHECK(!loaded.FindTask(id)->done && loaded.FindTask(id)->reminder_minutes==15);
+  CHECK(loaded.UndoTaskChange().ok());
+  CHECK_EQ(loaded.FindTask(id)->due_date,std::string("2026-12-18"));
+}
+
+TEST_CASE(WeeklyRepeatWithTwoEndConditionsRoundTrips) {
+  calendar::Recurrence rule;
+  const std::string value="weekly:2:1,3,5;until=2027-01-31;count=6";
+  CHECK(calendar::ParseRecurrenceText(value,&rule));
+  CHECK_EQ(calendar::FormatRecurrenceText(rule),value);
+  CHECK(rule.weekdays.size()==3 && rule.count==6 && rule.interval==2);
+}
+
 TEST_CASE(WorkspaceContentRoundTrip) {
   const auto dir = FreshDir("workspace-roundtrip");
   Store store;
@@ -251,6 +312,10 @@ TEST_CASE(WorkspaceContentRoundTrip) {
   meeting.start_local = "2026-12-14 23:30";
   meeting.end_local = "2026-12-15 01:00";
   meeting.title = "跨日";
+  meeting.location="会议室";meeting.invitees="小明";meeting.travel="15 min";
+  meeting.url="https://example.org";meeting.attachment="agenda.txt";
+  meeting.reminder.kind=ReminderKind::kMinutesBefore;
+  meeting.reminder.minutes_before=15;
   CHECK(store.CreateCalendarEvent(meeting, &event).ok());
   CHECK(store.CreateFolder("文档", &folder).ok());
   CHECK(store.CreateNote("备忘录", "第一行\n第二行", &note, "1x", folder).ok());
@@ -261,6 +326,10 @@ TEST_CASE(WorkspaceContentRoundTrip) {
   CHECK_EQ(again.folders().size(), size_t{1});
   CHECK_EQ(again.notes().size(), size_t{1});
   CHECK_EQ(again.calendar().events.size(), size_t{1});
+  const auto& savedMeeting=again.calendar().events.at(0);
+  CHECK(savedMeeting.location==meeting.location && savedMeeting.invitees==meeting.invitees);
+  CHECK(savedMeeting.url==meeting.url && savedMeeting.attachment==meeting.attachment);
+  CHECK(savedMeeting.travel==meeting.travel && savedMeeting.reminder.minutes_before==15);
   NoteDocument doc;
   CHECK(DocumentFromLegacyNote(*again.FindNote(note), &doc, &error));
   CHECK(doc.pinned && doc.folder_id == folder && doc.blocks.size() == 2);
@@ -288,6 +357,38 @@ TEST_CASE(WorkspaceContentRoundTrip) {
   CHECK_EQ(restored.FindTask(task)->details.notes, std::string("任务备注"));
   CHECK(restored.FindTask(task)->done);
   CHECK_EQ(restored.FindTask(task)->due_time, std::string("15:00"));
+}
+
+TEST_CASE(RecentTimersRoundTripFiveAndPromoteDuplicates) {
+  runtime::TimeSession session;
+  for(int i=1;i<=6;++i) session.RememberTimer(i*60000,i%4);
+  CHECK_EQ(session.recent().size(),size_t(5));
+  session.RememberTimer(120000,2);
+  CHECK_EQ(session.recent().front().duration_ms,120000);
+  runtime::TimeSession loaded;
+  std::string error;
+  CHECK(loaded.LoadFromJson(session.Serialize(),&error));
+  CHECK_EQ(loaded.recent().size(),size_t(5));
+  CHECK_EQ(loaded.recent()[0].sound,2);
+  CHECK_EQ(loaded.recent()[1].duration_ms,360000);
+  loaded.ForgetTimer(0);
+  CHECK_EQ(loaded.recent().size(),size_t(4));
+  CHECK_EQ(loaded.recent().front().duration_ms,360000);
+}
+
+TEST_CASE(WorldClockUsesWindowsRulesForExtendedCatalog) {
+  for(auto zone:{"SE Asia Standard Time","Russian Standard Time","E. South America Standard Time",
+                 "SA Pacific Standard Time","Egypt Standard Time","E. Africa Standard Time",
+                 "New Zealand Standard Time","W. Australia Standard Time","Hawaiian Standard Time",
+                 "Alaskan Standard Time","Central Standard Time (Mexico)","Argentina Standard Time",
+                 "Bangladesh Standard Time","Pakistan Standard Time","Turkey Standard Time"}){
+    runtime::CityEntry city{"sample",zone,"city"};
+    auto result=runtime::LocalTimeFor(city,1735689600000LL);
+    CHECK(result.local_minutes>=0 && result.local_minutes<1440);
+  }
+  runtime::CityEntry nz{"nz","New Zealand Standard Time","Auckland"};
+  CHECK_EQ(runtime::LocalTimeFor(nz,1735689600000LL).offset_minutes,780);
+  CHECK_EQ(runtime::LocalTimeFor(nz,1751328000000LL).offset_minutes,720);
 }
 
 TEST_CASE(WorkspaceTimerClaimOnce) {
@@ -332,4 +433,33 @@ TEST_CASE(WorkspaceAttachmentAndLegacyImport) {
   CHECK(again.DeleteNote(id).ok());
   CHECK(again.RestoreTrash(again.trash().front().id,nullptr).ok());
   CHECK_EQ(again.FindNote(id)->assets.front().name,std::string("export.txt"));
+}
+
+TEST_CASE(CourseSlotsWeeksAndTrash) {
+  auto directory=FreshDir("term-weeks");
+  Store store;std::string error,id;
+  CHECK(store.Load(directory,&error));
+  CHECK(store.CreateCategory({"course-a","春季","#3389EF","local"},&id).ok());
+  Event a;a.calendar_id=id;a.title="课程";a.start_local="2026-12-14 08:30";a.end_local="2026-12-14 09:15";
+  a.repeat.freq=calendar::RepeatFreq::kWeekly;a.repeat.interval=1;a.repeat.until="2027-01-04";
+  a.course_color="#3389EF";a.course_file="lesson.pdf";
+  Event b=a;b.start_local="2026-12-16 14:00";b.end_local="2026-12-16 14:45";b.repeat.until="2027-01-06";
+  auto invalid=b;invalid.title.clear();
+  CHECK(!store.CreateCourseSlots({a,invalid},{}).ok());
+  CHECK(store.calendar().events.empty());
+  CHECK(store.CreateCourseSlots({a,b},{"2026-12-21"}).ok());
+  Store loaded;CHECK(loaded.Load(directory,&error));
+  CHECK_EQ(loaded.calendar().events.size(),size_t(2));
+  if(loaded.calendar().events.empty())return;
+  CHECK_EQ(loaded.calendar().events.front().course_file,a.course_file);
+  CHECK_EQ(loaded.calendar().events.front().course_color,a.course_color);
+  AgendaQuery q;q.start_date="2026-12-14";q.end_exclusive="2027-01-10";q.category_ids={id};
+  auto all=QueryAgenda(q,loaded.calendar(),{},{});
+  CHECK_EQ(all.items.size(),size_t(6));
+  for(auto& e:all.items)CHECK(e.day<"2026-12-21"||e.day>="2026-12-28");
+  CHECK(loaded.DeleteTimetable(id).ok());
+  CHECK(loaded.calendar().events.empty());
+  CHECK(loaded.calendar().exceptions.empty());
+  CHECK(!loaded.calendar().FindCategory(id));
+  CHECK_EQ(loaded.trash().size(),size_t(2));
 }

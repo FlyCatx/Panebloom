@@ -1,6 +1,9 @@
+// 桌面组件窗口、渲染调度与输入转发。主要接口为 Create、Destroy、SetRect。
+// 窗口和控件由创建线程管理，宿主传入的服务在窗口存续期间保持有效。
 #pragma once
 
 #include <windows.h>
+#include "window/drop_outline.h"
 
 #include <cstdint>
 #include <functional>
@@ -26,6 +29,7 @@ namespace dw::window {
 class WidgetWindow;
 
 struct WindowCallbacks {
+  std::function<RECT(const RECT&,bool)> preview;
   std::function<void(WidgetWindow*, const RECT&)> on_moved;
   std::function<void(WidgetWindow*, const std::string& action)> on_action;
   std::function<void(WidgetWindow*, long hresult)> on_surface_error;
@@ -89,8 +93,9 @@ class WidgetWindow : private ui::AccessibleHost {
   void SetAttentionAway(bool away) {
     if (away == attention_away_) return;
     attention_away_ = away;
-    if (widget_.focus_glass && widget_.panel) RequestRender(0);
+    RefreshFocusStyle();
   }
+  bool light_mode()const { return light_mode_; }
   void SetLightMode(bool enabled) {
     if (light_mode_ == enabled) return;
     light_mode_ = enabled;
@@ -101,12 +106,12 @@ class WidgetWindow : private ui::AccessibleHost {
   // 功能：会话锁定期间停止持续绘制；期限事件仍由宿主计时器按绝对时间处理。
   void SetSessionLocked(bool locked) { session_locked_ = locked; }
   void RequestRender(int64_t delay_ms = 0);
-  void RenderNow();
+  void RenderNow(bool wallpaper_only=false);
+  void RequestWallpaperFrame();
+  bool UsesWallpaper() const;
   void SetEditMode(bool edit_mode);
   bool edit_mode() const { return edit_mode_; }
   // 原位文本编辑期间禁用拖动手势；文本宿主仍是本窗口的子窗口。
-  void SetInlineEditing(bool editing) { inline_editing_ = editing; }
-  bool inline_editing() const { return inline_editing_; }
   // 设置原位输入宿主的子窗口，并在窗口尺寸/DPI 变化时重新铺满客户区。
   void SetInlineHost(HWND host);
   void LayoutInlineHost();
@@ -115,6 +120,9 @@ class WidgetWindow : private ui::AccessibleHost {
       const config::Widget& widget,
       const config::GlassPreferences* global = nullptr);
   HWND hwnd() const { return hwnd_; }
+  UINT render_dpi() const { return dpi_; }
+  void NextMonitorPage(){++widget_.monitor_page; RequestRender(0);}
+  void SetRuntimeSettings(const std::string& json){ widget_.settings_json=json; RequestRender(0); }
   const config::Widget& config() const { return widget_; }
   const config::Theme& theme() const { return theme_; }
   RECT window_rect() const;
@@ -175,12 +183,15 @@ class WidgetWindow : private ui::AccessibleHost {
   void AccessibleFocus(int action_id) override;
   std::wstring AccessibleWindowName() const override;
   HWND AccessibleHwnd() const override { return hwnd_; }
+  bool game_keyboard_=false;
   std::string focused_action_;
   // 仅持有滑块手势的几何副本，刷新场景时不引用旧命中列表。
   widget::HitRegion slider_{};
   ULONGLONG slider_tick_ = 0;
   void UpdateSlider(double x, bool final);
   std::string pressed_action_;
+  void SetTodoHover(std::string action);
+  std::string todo_hover_;
 
   std::vector<widget::HitRegion> scene_hits_;
   int64_t scene_refresh_ms_ = 0;
@@ -192,13 +203,17 @@ class WidgetWindow : private ui::AccessibleHost {
   bool desktop_attached_ = false;
   bool layered_backend_ = false;
   bool edit_mode_ = false;
-  bool inline_editing_ = false;
   bool session_locked_ = false;
   bool dragging_ = false;
   bool desktop_mouse_drag_ = false;
   bool desktop_release_polled_ = false;
   HWND drag_foreground_ = nullptr;
   bool render_posted_ = false;
+  bool wallpaper_only_ = false;
+  bool cached_glass_ = false;
+  bool foreground_ready_ = false;
+  scene::Scene foreground_;
+  std::string_view EffectiveMaterial(bool mono) const;
   bool rendering_ = false;
   bool destroying_ = false;
   bool last_ok_ = true;
@@ -207,6 +222,10 @@ class WidgetWindow : private ui::AccessibleHost {
   bool plain_glass_ = false;
   bool glass_logged_ = false;
   bool glass_material_ok_ = false;
+  std::string_view CardStyle() const;
+  bool Monochrome() const;
+  void RefreshFocusStyle();
+  bool presented_mono_ = false;
   bool attention_away_ = false;
   bool pointer_inside_ = false;
   bool light_mode_ = false;
@@ -214,10 +233,11 @@ class WidgetWindow : private ui::AccessibleHost {
   POINT drag_start_cursor_{};
   RECT drag_start_rect_{};
   RECT drag_preview_rect_{};
+  DropOutline outline_;
   Microsoft::WRL::ComPtr<ID2D1PathGeometry> window_shape_;
   bool dragging_started_ = false;
-  bool drag_render_pending_ = false;
-  ULONGLONG drag_rendered_at_ = 0;
+  bool drag_frame_pending_ = false;
+  ULONGLONG drag_frame_tick_ = 0;
   UINT32 touch_id_ = 0;
   UINT_PTR timer_id_ = 1;
   uint64_t render_failures_ = 0;

@@ -1,3 +1,4 @@
+// 结构化运行日志写入。主要接口为 LogLevelName、ParseLogLevel、Logger::Get。
 #include "common/log.h"
 
 #include <windows.h>

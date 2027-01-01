@@ -3,6 +3,7 @@
  * 主要函数：Tokens::LoadFromFile、ParseTokens、LoadTokensOnce。
  * 生命周期：全局 token 只读；单例首次加载失败时使用编译期默认值。
  */
+#include "i18n/localization.h"
 #include "ui/tokens.h"
 
 #include <algorithm>
@@ -37,11 +38,11 @@ bool ReadString(const cJSON* object, const char* key, std::string* value) {
 bool ReadColorObject(const cJSON* object, const char* key, Color* color, std::string* error) {
   std::string text;
   if (!ReadString(object, key, &text)) {
-    if (error) *error = std::string("缺少颜色字段 ") + key;
+    if (error) *error = std::string(i18n::T(i18n::S::kTokensMissingColor)) + key;
     return false;
   }
   if (!ParseColor(text, color)) {
-    if (error) *error = std::string("颜色格式非法: ") + key;
+    if (error) *error = std::string(i18n::T(i18n::S::kTokensInvalidColor)) + key;
     return false;
   }
   return true;
@@ -82,12 +83,12 @@ bool ReadPalette(const cJSON* object, Palette* palette, std::string* error) {
 
 bool ParseDocument(const cJSON* root, Tokens* tokens, std::string* error) {
   if (!cJSON_IsObject(root)) {
-    if (error) *error = "design_tokens.json 根节点不是对象";
+    if (error) *error = i18n::T(i18n::S::kTokensInvalidDesignTokensJsonRoot);
     return false;
   }
   const cJSON* version = cJSON_GetObjectItemCaseSensitive(root, "schema_version");
   if (!cJSON_IsNumber(version) || version->valuedouble != 1) {
-    if (error) *error = "design_tokens.json schema_version 必须为 1";
+    if (error) *error = i18n::T(i18n::S::kTokensDesignTokensJsonSchemaVersion);
     return false;
   }
   const cJSON* curve = cJSON_GetObjectItemCaseSensitive(root, "curve");
@@ -95,12 +96,12 @@ bool ParseDocument(const cJSON* root, Tokens* tokens, std::string* error) {
   float epsilon = 0.0f;
   if (!cJSON_IsObject(curve) || !ReadNumber(curve, "handle_factor", 0.0f, 2.0f, &handle) ||
       !ReadNumber(curve, "epsilon_factor", 0.0f, 1.0f, &epsilon)) {
-    if (error) *error = "design_tokens.json 缺少有效的 curve 参数";
+    if (error) *error = i18n::T(i18n::S::kTokensMissingCurveParameters);
     return false;
   }
   // 用户给定的两个系数是视觉契约，不在运行期允许“自动优化”。
   if (std::fabs(handle - 0.675f) > 1e-7f || std::fabs(epsilon - 0.000155f) > 1e-9f) {
-    if (error) *error = "curve 系数必须为 0.675 与 0.000155";
+    if (error) *error = i18n::T(i18n::S::kTokensCurveCoefficientsMustBe0);
     return false;
   }
   tokens->curve_handle = handle;
@@ -111,7 +112,7 @@ bool ParseDocument(const cJSON* root, Tokens* tokens, std::string* error) {
     for (int i = 0; i < 6; ++i) {
       const cJSON* item = cJSON_GetArrayItem(spacing, i);
       if (!cJSON_IsNumber(item) || item->valuedouble <= 0 || item->valuedouble > 128) {
-        if (error) *error = "spacing 数值非法";
+        if (error) *error = i18n::T(i18n::S::kTokensInvalidSpacing);
         return false;
       }
       tokens->spacing[i] = static_cast<float>(item->valuedouble);
@@ -124,6 +125,42 @@ bool ParseDocument(const cJSON* root, Tokens* tokens, std::string* error) {
     ReadNumber(radii, "card", 0.0f, 64.0f, &tokens->radii.card);
     ReadNumber(radii, "control", 0.0f, 64.0f, &tokens->radii.control);
     ReadNumber(radii, "menu", 0.0f, 64.0f, &tokens->radii.menu);
+  }
+  if (const auto* menu = cJSON_GetObjectItemCaseSensitive(root, "context_menu")) {
+    auto& style = tokens->context_menu;
+    ReadNumber(menu, "radius", 8, 32, &style.radius);
+    ReadNumber(menu, "row", 24, 48, &style.row);
+    ReadNumber(menu, "padding", 4, 16, &style.padding);
+    ReadNumber(menu, "side", 8, 24, &style.side);
+    ReadNumber(menu, "check", 14, 24, &style.check);
+    ReadNumber(menu, "separator", 8, 32, &style.separator);
+    ReadNumber(menu, "hover_inset", 2, 10, &style.hover_inset);
+    ReadNumber(menu, "min_width", 160, 320, &style.min_width);
+    ReadString(menu, "family", &style.family);
+    ReadNumber(menu, "size", 12, 20, &style.body.size);
+    float weight = static_cast<float>(style.body.weight);
+    if (ReadNumber(menu, "weight", 400, 800, &weight))
+      style.body.weight = static_cast<int>(std::lround(weight));
+    const auto read_colors = [&](const char* key, ContextMenuStyle::Colors& colors) {
+      const auto* values = cJSON_GetObjectItemCaseSensitive(menu, key);
+      if (!cJSON_IsObject(values)) return;
+      ReadColorObject(values, "fill", &colors.fill, nullptr);
+      ReadColorObject(values, "text", &colors.text, nullptr);
+      ReadColorObject(values, "hover", &colors.hover, nullptr);
+      ReadColorObject(values, "divider", &colors.divider, nullptr);
+    };
+    read_colors("dark", style.dark);
+    read_colors("light", style.light);
+    ReadNumber(menu, "glass_blur_dip", 0, 48, &style.glass_blur_dip);
+  }
+  if (const auto* edge = cJSON_GetObjectItemCaseSensitive(root, "popup_edge")) {
+    auto& style = tokens->popup_edge;
+    ReadNumber(edge, "gaussian_blur_dip", 0, 48, &style.gaussian_blur_dip);
+    ReadNumber(edge, "highlight", 0, .5f, &style.highlight);
+    ReadNumber(edge, "side", 0, .3f, &style.side);
+    ReadNumber(edge, "picker_edge", 0, .3f, &style.picker_edge);
+    ReadNumber(edge, "glow", 0, .2f, &style.glow);
+    ReadNumber(edge, "depth", 3, 6, &style.depth);
   }
   const cJSON* sizes = cJSON_GetObjectItemCaseSensitive(root, "sizes");
   if (cJSON_IsObject(sizes)) {
@@ -138,6 +175,12 @@ bool ParseDocument(const cJSON* root, Tokens* tokens, std::string* error) {
     ReadNumber(sizes, "traffic_hit_height", 10.0f, 40.0f, &tokens->sizes.traffic_hit_height);
   }
 
+  if (const auto* e=cJSON_GetObjectItemCaseSensitive(root, "glass_edge"); cJSON_IsObject(e)) {
+    ReadNumber(e, "rim", 0.f, 1.f, &tokens->glass_edge.rim);
+    ReadNumber(e, "inner", 0.f, .4f, &tokens->glass_edge.inner);
+    ReadNumber(e, "width_dip", 3.f, 6.f, &tokens->glass_edge.width_dip);
+    ReadNumber(e, "side", 0.f, .5f, &tokens->glass_edge.side);
+  }
   const cJSON* typography = cJSON_GetObjectItemCaseSensitive(root, "typography");
   if (cJSON_IsObject(typography)) {
     ReadString(typography, "cjk", &tokens->typography.cjk_family);
@@ -148,7 +191,8 @@ bool ParseDocument(const cJSON* root, Tokens* tokens, std::string* error) {
     } styles[] = {{"body", &tokens->typography.body},
                   {"caption", &tokens->typography.caption},
                   {"section", &tokens->typography.section},
-                  {"title", &tokens->typography.title}};
+                  {"title", &tokens->typography.title}, {"micro", &tokens->typography.micro},
+                  {"heading", &tokens->typography.heading}};
     for (const auto& item : styles) {
       const cJSON* style = cJSON_GetObjectItemCaseSensitive(typography, item.key);
       if (!cJSON_IsObject(style)) continue;
@@ -219,7 +263,7 @@ bool ParseDocument(const cJSON* root, Tokens* tokens, std::string* error) {
   const cJSON* dark = cJSON_GetObjectItemCaseSensitive(root, "dark");
   const cJSON* light = cJSON_GetObjectItemCaseSensitive(root, "light");
   if (!cJSON_IsObject(dark) || !cJSON_IsObject(light)) {
-    if (error) *error = "design_tokens.json 缺少 dark/light 调色板";
+    if (error) *error = i18n::T(i18n::S::kTokensMissingDarkLightPalettes);
     return false;
   }
   if (!ReadPalette(dark, &tokens->dark, error) || !ReadPalette(light, &tokens->light, error)) {
@@ -308,7 +352,7 @@ bool Tokens::LoadFromFile(const std::filesystem::path& path, std::string* error)
   std::string content;
   std::string read_error;
   if (!path::ReadFileToString(path, 1024 * 1024, &content, &read_error)) {
-    if (error) *error = "读取 design_tokens.json 失败: " + read_error;
+    if (error) *error = i18n::T(i18n::S::kTokensCannotReadDesignTokensJson) + read_error;
     return false;
   }
   Tokens parsed = Defaults();
@@ -319,7 +363,7 @@ bool Tokens::LoadFromFile(const std::filesystem::path& path, std::string* error)
 
 bool ParseTokens(const std::string& json, Tokens* tokens, std::string* error) {
   if (!tokens) {
-    if (error) *error = "tokens 输出为空";
+    if (error) *error = i18n::T(i18n::S::kTokensMissingTokenOutput);
     return false;
   }
   json::Document document;
@@ -327,7 +371,7 @@ bool ParseTokens(const std::string& json, Tokens* tokens, std::string* error) {
   limits.max_bytes = 1024 * 1024;
   std::string parse_error;
   if (!json::Document::Parse(json, limits, &document, &parse_error)) {
-    if (error) *error = "design_tokens.json 解析失败: " + parse_error;
+    if (error) *error = i18n::T(i18n::S::kTokensCannotParseDesignTokensJson) + parse_error;
     return false;
   }
   Tokens parsed = Tokens::Defaults();
@@ -346,7 +390,7 @@ const Tokens& LoadTokensOnce(const std::filesystem::path& path, std::string* war
     if (!path.empty() && path::PathExists(path)) {
       if (!tokens.LoadFromFile(path, &error)) load_warning = error;
     } else {
-      load_warning = "design_tokens.json 不存在，使用编译期默认值";
+      load_warning = i18n::T(i18n::S::kTokensUsingBuiltInDefaultTokens);
     }
   });
   if (warning) *warning = load_warning;

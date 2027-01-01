@@ -8,7 +8,7 @@ namespace dw::i18n {
 enum class Locale { kZhCN, kEnUS };
 
 // Stable message IDs. The translatable text lives in one table in
-// localization.cpp; JSON protocol keys, widget IDs and user content never use
+// resources/language.ini; JSON protocol keys, widget IDs and user content never use
 // these strings.
 enum class S {
 #define DW_STRING_ID(name) k##name,
@@ -26,6 +26,7 @@ bool ParseLocale(const std::string& text, Locale* locale);
 // Localized text for the current locale; falls back to Simplified Chinese and
 // finally to the stable ID itself if a translation is missing.
 const char* T(S id);
+const wchar_t* TW(S id);
 std::string F(S id, const std::vector<std::string>& arguments);
 std::string F(S id, const std::string& argument0);
 std::string F(S id, const std::string& argument0, const std::string& argument1);

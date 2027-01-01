@@ -1,3 +1,4 @@
+// 插件清单发现与校验。主要接口为 Item、ReadString、Catalog::Load。
 #include "plugin/catalog.h"
 
 #include <algorithm>

@@ -1,3 +1,4 @@
+// 结构化运行日志写入。主要接口为 LogLevelName、ParseLogLevel、Get。
 #pragma once
 
 #include <cstdint>

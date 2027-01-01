@@ -6,6 +6,7 @@
  * 生命周期：Stop 等待当前 HTTP 超时返回；不 detach 持有宿主对象的线程。
  * 线程：Request/Get 在 UI 线程；网络与解析只在工作线程。
  */
+#include "i18n/localization.h"
 #include "data/weather.h"
 
 #include <windows.h>
@@ -79,16 +80,16 @@ std::string WeatherProvider::MakeKey(double latitude, double longitude,
 }
 
 std::string WeatherProvider::CodeText(int code, bool chinese) {
-  if (code == 0) return chinese ? "晴" : "Clear";
-  if (code >= 1 && code <= 3) return chinese ? "多云" : "Cloudy";
-  if (code == 45 || code == 48) return chinese ? "雾" : "Fog";
-  if (code >= 51 && code <= 57) return chinese ? "毛毛雨" : "Drizzle";
-  if (code >= 61 && code <= 67) return chinese ? "雨" : "Rain";
-  if (code >= 71 && code <= 77) return chinese ? "雪" : "Snow";
-  if (code >= 80 && code <= 82) return chinese ? "阵雨" : "Showers";
-  if (code == 85 || code == 86) return chinese ? "阵雪" : "Snow showers";
-  if (code >= 95 && code <= 99) return chinese ? "雷雨" : "Thunderstorm";
-  return chinese ? "未知" : "Unknown";
+  if (code == 0) return i18n::Raw(i18n::S::kWeatherClear,chinese?i18n::Locale::kZhCN:i18n::Locale::kEnUS);
+  if (code >= 1 && code <= 3) return i18n::Raw(i18n::S::kWeatherCloudy,chinese?i18n::Locale::kZhCN:i18n::Locale::kEnUS);
+  if (code == 45 || code == 48) return i18n::Raw(i18n::S::kWeatherFog,chinese?i18n::Locale::kZhCN:i18n::Locale::kEnUS);
+  if (code >= 51 && code <= 57) return i18n::Raw(i18n::S::kWeatherDrizzle,chinese?i18n::Locale::kZhCN:i18n::Locale::kEnUS);
+  if (code >= 61 && code <= 67) return i18n::Raw(i18n::S::kWeatherRain,chinese?i18n::Locale::kZhCN:i18n::Locale::kEnUS);
+  if (code >= 71 && code <= 77) return i18n::Raw(i18n::S::kWeatherSnow,chinese?i18n::Locale::kZhCN:i18n::Locale::kEnUS);
+  if (code >= 80 && code <= 82) return i18n::Raw(i18n::S::kWeatherShowers,chinese?i18n::Locale::kZhCN:i18n::Locale::kEnUS);
+  if (code == 85 || code == 86) return i18n::Raw(i18n::S::kWeatherSnowShowers,chinese?i18n::Locale::kZhCN:i18n::Locale::kEnUS);
+  if (code >= 95 && code <= 99) return i18n::Raw(i18n::S::kWeatherThunderstorms,chinese?i18n::Locale::kZhCN:i18n::Locale::kEnUS);
+  return i18n::Raw(i18n::S::kLabelUnknown,chinese?i18n::Locale::kZhCN:i18n::Locale::kEnUS);
 }
 
 bool WeatherProvider::Start(Callback callback, std::string* error) {
@@ -171,7 +172,7 @@ bool WeatherProvider::FetchHttp(const std::string& url, std::string* body,
   if (components.dwExtraInfoLength > 0) {
     target.append(components.lpszExtraInfo, components.dwExtraInfoLength);
   }
-  HINTERNET session = WinHttpOpen(L"DesktopWidget/0.1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+  HINTERNET session = WinHttpOpen(L"PaneBloom/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
   if (!session) {
     if (error) *error = "WinHttpOpen failed";
@@ -300,6 +301,11 @@ bool WeatherProvider::ParseForecast(const std::string& body,
   parsed.rainfall = metric("precipitation", 0, 2000);
   parsed.uv = metric("uv_index", 0, 100);
   parsed.visibility = metric("visibility", 0, 1000000);
+  auto sample = [](const cJSON* obj,const char* key,int i,double max) -> std::optional<double> {
+    const auto* v=cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(obj,key),i);
+    if (cJSON_IsNumber(v) && v->valuedouble>=0 && v->valuedouble<=max) return v->valuedouble;
+    return std::nullopt;
+  };
   auto chance = [](const cJSON* obj, const char* key, int i) {
     const auto* v = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(obj, key), i);
     return cJSON_IsNumber(v) && v->valuedouble >= 0 && v->valuedouble <= 100
@@ -318,7 +324,7 @@ bool WeatherProvider::ParseForecast(const std::string& body,
     const cJSON* temps = cJSON_GetObjectItemCaseSensitive(hourly, "temperature_2m");
     const cJSON* codes = cJSON_GetObjectItemCaseSensitive(hourly, "weather_code");
     const int count = cJSON_IsArray(times) ? cJSON_GetArraySize(times) : 0;
-    if (count > 0 && count <= 240 && cJSON_IsArray(temps) && cJSON_IsArray(codes) &&
+    if (count > 0 && count <= 16 * 24 + 1 && cJSON_IsArray(temps) && cJSON_IsArray(codes) &&
         cJSON_GetArraySize(temps) == count && cJSON_GetArraySize(codes) == count) {
       for (int i = 0; i < count && parsed.hourly.size() < 24; ++i) {
         const cJSON* time = cJSON_GetArrayItem(times, i);
@@ -341,6 +347,9 @@ bool WeatherProvider::ParseForecast(const std::string& body,
         const auto* light = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(hourly,"is_day"),i);
         if (cJSON_IsNumber(light)) hour.daylight = light->valueint == 0 ? 0 : 1;
         hour.rain_chance = chance(hourly, "precipitation_probability", i);
+        hour.precipitation = sample(hourly,"precipitation",i,2000);
+        hour.wind_speed = sample(hourly,"wind_speed_10m",i,500);
+        hour.direction = sample(hourly,"wind_direction_10m",i,360);
         parsed.hourly.push_back(std::move(hour));
       }
     }
@@ -356,7 +365,7 @@ bool WeatherProvider::ParseForecast(const std::string& body,
         cJSON_IsArray(maximums) && cJSON_IsArray(codes) &&
         cJSON_GetArraySize(minimums) == count && cJSON_GetArraySize(maximums) == count &&
         cJSON_GetArraySize(codes) == count) {
-      for (int i = 0; i < count && i < 10; ++i) {
+      for (int i = 0; i < count && i < 15; ++i) {
         const cJSON* time = cJSON_GetArrayItem(times, i);
         const cJSON* min = cJSON_GetArrayItem(minimums, i);
         const cJSON* max = cJSON_GetArrayItem(maximums, i);
@@ -391,6 +400,11 @@ bool WeatherProvider::ParseForecast(const std::string& body,
         };
         day.sunrise = solar("sunrise");
         day.sunset = solar("sunset");
+        day.wind_max = sample(daily,"wind_speed_10m_max",i,500);
+        day.direction = sample(daily,"wind_direction_10m_dominant",i,360);
+        day.moonrise = solar("moonrise");
+        day.moonset = solar("moonset");
+        day.moon_phase = sample(daily,"moon_phase",i,1);
         parsed.daily.push_back(std::move(day));
       }
     }
@@ -416,15 +430,15 @@ std::shared_ptr<const WeatherSnapshot> WeatherProvider::Fetch(
       previous = it->second;
     }
   }
-  char url[768] = {};
+  char url[1024] = {};
   std::snprintf(
       url, sizeof(url),
       "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f"
       "&current=temperature_2m,weather_code,wind_speed_10m,wind_direction_10m,wind_gusts_10m,dew_point_2m,is_day,relative_humidity_2m,apparent_temperature,"
       "surface_pressure,precipitation,uv_index,visibility"
-      "&hourly=temperature_2m,weather_code,precipitation_probability,is_day"
-      "&daily=weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,precipitation_sum,precipitation_probability_max"
-      "&timezone=auto&forecast_days=10&temperature_unit=%s",
+      "&hourly=temperature_2m,weather_code,precipitation_probability,is_day,precipitation,wind_speed_10m,wind_direction_10m"
+      "&daily=weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,precipitation_sum,precipitation_probability_max,wind_speed_10m_max,wind_direction_10m_dominant,moonrise,moonset,moon_phase"
+      "&timezone=auto&forecast_days=15&temperature_unit=%s",
       request.latitude, request.longitude,
       request.unit == "fahrenheit" ? "fahrenheit" : "celsius");
   std::string body;
@@ -434,10 +448,21 @@ std::shared_ptr<const WeatherSnapshot> WeatherProvider::Fetch(
     std::lock_guard<std::mutex> lock(mutex_);
     transport = transport_;
   }
-  const bool fetched = transport ? transport(url, &body, &error)
-                                 : FetchHttp(url, &body, &error);
+  auto fetch=[&](const std::string& endpoint) {
+    body.clear();
+    return transport?transport(endpoint,&body,&error):FetchHttp(endpoint,&body,&error);
+  };
   WeatherSnapshot snapshot;
-  if (fetched && ParseForecast(body, request, &snapshot, &error)) {
+  bool ok=fetch(url);
+  // 部分服务节点不支持月相字段，仅在明确拒绝参数时以基础预报重试。
+  if (!ok && !stop_ && error=="weather HTTP status 400") {
+    std::string basic=url;
+    constexpr std::string_view optional=",moonrise,moonset,moon_phase";
+    basic.erase(basic.find(optional),optional.size());
+    error.clear();
+    ok=fetch(basic);
+  }
+  if (ok && ParseForecast(body, request, &snapshot, &error)) {
     snapshot.fetched_at_unix_ms = now;
     snapshot.expires_at_unix_ms =
         now + static_cast<int64_t>(std::max(5, request.refresh_minutes)) * 60000;
@@ -482,7 +507,7 @@ std::shared_ptr<const WeatherSnapshot> WeatherProvider::Fetch(
 uint64_t WeatherProvider::SearchCities(const std::string& name, bool chinese) {
   if (name.empty() || name.size() > 96) return 0;
   constexpr char hex[] = "0123456789ABCDEF";
-  std::string url = "https://geocoding-api.open-meteo.com/v1/search?count=6&language=";
+  std::string url = "https://geocoding-api.open-meteo.com/v1/search?count=15&language=";
   url += chinese ? "zh&name=" : "en&name=";
   for (char ch : name) {
     const auto c = static_cast<unsigned char>(ch);
@@ -528,7 +553,7 @@ void WeatherProvider::Lookup(std::string url, uint64_t id, Transport transport) 
         continue;
       row.region = field("admin1") + " " + field("country");
       response.results.push_back(std::move(row));
-      if (response.results.size() >= 6) break;
+      if (response.results.size() >= 15) break;
     }
   }
   Callback notify;

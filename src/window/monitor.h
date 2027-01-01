@@ -1,3 +1,4 @@
+// 显示器枚举与工作区查询。主要接口为 EnumerateMonitors、ResolveMonitor、MonitorForRect。
 #pragma once
 
 #include <windows.h>
@@ -19,6 +20,8 @@ struct MonitorInfo {
   std::wstring device_name;
 };
 
+std::vector<MonitorInfo> LayoutMonitors();
+std::wstring DisplayLabel(const MonitorInfo& monitor);
 std::vector<MonitorInfo> EnumerateMonitors();
 const MonitorInfo* ResolveMonitor(const std::string& selector,
                                   const std::vector<MonitorInfo>& monitors);

@@ -1,3 +1,5 @@
+// 日历事件的读写和校验。主要接口为 ReadDateText、FormatHourMinute、RepeatFreqName。
+#include "i18n/localization.h"
 #include "content/calendar_content.h"
 
 #include <algorithm>
@@ -103,7 +105,7 @@ bool OptionalNumber(const cJSON* object, const char* key, const std::string& pat
   if (!cJSON_GetObjectItemCaseSensitive(object, key)) return true;
   if (!json::GetNumber(object, key, json::ChildPath(path, key), output, error)) return false;
   if (*output < 0 || *output > 9.0e15) {
-    if (error) *error = json::ChildPath(path, key) + " 超出可表示范围";
+    if (error) *error = json::ChildPath(path, key) + i18n::T(i18n::S::kCalendarContentOutOfRange);
     return false;
   }
   return true;
@@ -113,7 +115,7 @@ bool RequiredString(const cJSON* object, const char* key, const std::string& pat
                     size_t max_bytes, std::string* output, std::string* error) {
   if (!json::GetString(object, key, json::ChildPath(path, key), output, error)) return false;
   if (output->empty()) {
-    if (error) *error = json::ChildPath(path, key) + " 不能为空";
+    if (error) *error = json::ChildPath(path, key) + i18n::T(i18n::S::kCalendarContentIsRequired);
     return false;
   }
   return CheckBytes(*output, max_bytes, key, path, error);
@@ -219,17 +221,17 @@ bool EventSortLess(const Event& a, const Event& b) {
 bool ValidateCategory(const CalendarCategory& category, std::string* error) {
   if (error) error->clear();
   if (category.id.empty()) {
-    if (error) *error = "分类缺少 ID";
+    if (error) *error = i18n::T(i18n::S::kCalendarContentMissingCategoryId);
     return false;
   }
   if (category.name.empty() || category.name.size() > kMaxCategoryNameBytes) {
-    if (error) *error = "分类名称缺失或超过上限";
+    if (error) *error = i18n::T(i18n::S::kCalendarContentInvalidCategoryName);
     return false;
   }
   if (!category.color.empty()) {
     // 颜色只接受 #RRGGBB，避免主题层再解析多种写法。
     if (category.color.size() != 7 || category.color[0] != '#') {
-      if (error) *error = "分类颜色必须是 #RRGGBB";
+      if (error) *error = i18n::T(i18n::S::kCalendarContentUseRrggbb);
       return false;
     }
   }
@@ -239,56 +241,62 @@ bool ValidateCategory(const CalendarCategory& category, std::string* error) {
 bool ValidateEvent(const Event& event, std::string* error) {
   if (error) error->clear();
   if (event.id.empty() || event.calendar_id.empty()) {
-    if (error) *error = "事件缺少 ID 或分类";
+    if (error) *error = i18n::T(i18n::S::kCalendarContentMissingEventIdOrCategory);
     return false;
   }
   if (event.title.empty()) {
-    if (error) *error = "事件标题不能为空";
+    if (error) *error = i18n::T(i18n::S::kCalendarContentEnterAnEventTitle);
     return false;
   }
   if (event.title.size() > kMaxEventTitleBytes) {
-    if (error) *error = "事件标题超过 512 字节上限";
+    if (error) *error = i18n::T(i18n::S::kCalendarContentTitleExceeds512Bytes);
     return false;
   }
+  for(const auto* field:{&event.location,&event.invitees,&event.url,&event.attachment,&event.travel}){
+    if(field->size()>4096 || !IsValidUtf8(*field) || field->find('\0')!=std::string::npos){
+      if(error)*error=i18n::T(i18n::S::kParamsInvalid);
+      return false;
+    }
+  }
   if (event.notes.size() > kMaxEventNotesBytes) {
-    if (error) *error = "事件备注超过 8 KiB 上限";
+    if (error) *error = i18n::T(i18n::S::kCalendarContentNotesExceed8Kib);
     return false;
   }
   if (event.zone_id.size() > kMaxZoneIdBytes) {
-    if (error) *error = "事件时区标识超过上限";
+    if (error) *error = i18n::T(i18n::S::kCalendarContentTimeZoneIdTooLong);
     return false;
   }
   if (!IsValidUtf8(event.title) || !IsValidUtf8(event.notes)) {
-    if (error) *error = "事件文本不是合法 UTF-8";
+    if (error) *error = i18n::T(i18n::S::kCalendarContentInvalidEventUtf8);
     return false;
   }
   if (!EventLocalSpan(event).valid) {
-    if (error) *error = "事件起止非法，结束必须晚于开始";
+    if (error) *error = i18n::T(i18n::S::kCalendarContentEndMustFollowStart);
     return false;
   }
   if (event.repeat.interval < 1 || event.repeat.interval > calendar::kMaxRecurrenceInterval) {
-    if (error) *error = "重复间隔超出范围";
+    if (error) *error = i18n::T(i18n::S::kCalendarContentInvalidRepeatInterval);
     return false;
   }
   if (!event.repeat.until.empty()) {
     calendar::Date until;
     if (!calendar::ParseDate(event.repeat.until, &until)) {
-      if (error) *error = "重复结束日不是合法日期";
+      if (error) *error = i18n::T(i18n::S::kCalendarContentInvalidRepeatEndDate);
       return false;
     }
   }
   if (event.repeat.count < 0 || event.repeat.count > calendar::kMaxRepeatCount) {
-    if (error) *error = "重复次数超出范围";
+    if (error) *error = i18n::T(i18n::S::kCalendarContentInvalidRepeatCount);
     return false;
   }
   if (event.all_day && event.reminder.kind == ReminderKind::kMinutesBefore) {
     // 全天事件没有时刻，提前 N 分钟无从计算；要求显式改成本地时刻提醒。
-    if (error) *error = "全天事件不能使用“提前 N 分钟”，请改设时刻提醒";
+    if (error) *error = i18n::T(i18n::S::kCalendarContentUseAFixedAlertTime);
     return false;
   }
   if (event.reminder.kind == ReminderKind::kMinutesBefore &&
       (event.reminder.minutes_before < 0 || event.reminder.minutes_before > 7 * 24 * 60)) {
-    if (error) *error = "提前提醒分钟数超出范围";
+    if (error) *error = i18n::T(i18n::S::kCalendarContentInvalidAlertOffset);
     return false;
   }
   return true;
@@ -308,18 +316,18 @@ bool ParseCalendarContent(const cJSON* root, CalendarContent* content, std::stri
     return true;
   }
   if (!cJSON_IsObject(block)) {
-    if (error) *error = "calendar 必须是对象";
+    if (error) *error = i18n::T(i18n::S::kCalendarContentInvalidCalendar);
     return false;
   }
 
   const cJSON* categories = cJSON_GetObjectItemCaseSensitive(block, "categories");
   if (categories) {
     if (!cJSON_IsArray(categories)) {
-      if (error) *error = "calendar.categories 必须是数组";
+      if (error) *error = i18n::T(i18n::S::kCalendarContentInvalidCategories);
       return false;
     }
     if (cJSON_GetArraySize(categories) > static_cast<int>(kMaxCategoryCount)) {
-      if (error) *error = "calendar.categories 超过条数上限";
+      if (error) *error = i18n::T(i18n::S::kCalendarContentTooManyCategories);
       return false;
     }
     int index = 0;
@@ -327,7 +335,7 @@ bool ParseCalendarContent(const cJSON* root, CalendarContent* content, std::stri
     cJSON_ArrayForEach(item, categories) {
       const std::string path = "calendar.categories[" + std::to_string(index) + "]";
       if (!cJSON_IsObject(item)) {
-        if (error) *error = path + " 必须是对象";
+        if (error) *error = path + i18n::T(i18n::S::kCalendarContentMustBeAnObject);
         return false;
       }
       CalendarCategory category;
@@ -351,11 +359,11 @@ bool ParseCalendarContent(const cJSON* root, CalendarContent* content, std::stri
       }
       std::string reason;
       if (!ValidateCategory(category, &reason)) {
-        if (error) *error = path + " 无效: " + reason;
+        if (error) *error = path + i18n::T(i18n::S::kCalendarContentInvalid) + reason;
         return false;
       }
       if (!category_ids.insert(category.id).second) {
-        if (error) *error = path + ".id 重复: " + category.id;
+        if (error) *error = path + i18n::T(i18n::S::kCalendarContentIdDuplicated) + category.id;
         return false;
       }
       parsed.categories.push_back(std::move(category));
@@ -366,11 +374,11 @@ bool ParseCalendarContent(const cJSON* root, CalendarContent* content, std::stri
   const cJSON* events = cJSON_GetObjectItemCaseSensitive(block, "events");
   if (events) {
     if (!cJSON_IsArray(events)) {
-      if (error) *error = "calendar.events 必须是数组";
+      if (error) *error = i18n::T(i18n::S::kCalendarContentInvalidEvents);
       return false;
     }
     if (cJSON_GetArraySize(events) > static_cast<int>(kMaxEventCount)) {
-      if (error) *error = "calendar.events 超过条数上限";
+      if (error) *error = i18n::T(i18n::S::kCalendarContentTooManyEvents);
       return false;
     }
     int index = 0;
@@ -378,7 +386,7 @@ bool ParseCalendarContent(const cJSON* root, CalendarContent* content, std::stri
     cJSON_ArrayForEach(item, events) {
       const std::string path = "calendar.events[" + std::to_string(index) + "]";
       if (!cJSON_IsObject(item)) {
-        if (error) *error = path + " 必须是对象";
+        if (error) *error = path + i18n::T(i18n::S::kCalendarContentMustBeAnObject);
         return false;
       }
       Event event;
@@ -388,6 +396,13 @@ bool ParseCalendarContent(const cJSON* root, CalendarContent* content, std::stri
           !RequiredString(item, "start", path, 32, &event.start_local, error) ||
           !RequiredString(item, "end", path, 32, &event.end_local, error) ||
           !OptionalString(item, "zone_id", path, kMaxZoneIdBytes, &event.zone_id, error) ||
+          !OptionalString(item,"course_color",path,7,&event.course_color,error) ||
+          !OptionalString(item,"location",path,4096,&event.location,error) ||
+          !OptionalString(item,"invitees",path,4096,&event.invitees,error) ||
+          !OptionalString(item,"url",path,4096,&event.url,error) ||
+          !OptionalString(item,"attachment",path,4096,&event.attachment,error) ||
+          !OptionalString(item,"travel",path,4096,&event.travel,error) ||
+          !OptionalString(item,"course_file",path,4096,&event.course_file,error) ||
           !OptionalString(item, "notes", path, kMaxEventNotesBytes, &event.notes, error)) {
         return false;
       }
@@ -398,7 +413,7 @@ bool ParseCalendarContent(const cJSON* root, CalendarContent* content, std::stri
       const cJSON* repeat = cJSON_GetObjectItemCaseSensitive(item, "repeat");
       if (repeat) {
         if (!cJSON_IsObject(repeat)) {
-          if (error) *error = json::ChildPath(path, "repeat") + " 必须是对象";
+          if (error) *error = json::ChildPath(path, "repeat") + i18n::T(i18n::S::kCalendarContentMustBeAnObject);
           return false;
         }
         std::string freq_name = "none";
@@ -408,7 +423,7 @@ bool ParseCalendarContent(const cJSON* root, CalendarContent* content, std::stri
           return false;
         }
         if (!ParseRepeatFreq(freq_name, &event.repeat.freq)) {
-          if (error) *error = json::ChildPath(path, "repeat") + " 的 freq 非法: " + freq_name;
+          if (error) *error = json::ChildPath(path, "repeat") + i18n::T(i18n::S::kCalendarContentInvalidFrequency) + freq_name;
           return false;
         }
         if (cJSON_GetObjectItemCaseSensitive(repeat, "interval") &&
@@ -418,13 +433,13 @@ bool ParseCalendarContent(const cJSON* root, CalendarContent* content, std::stri
         const cJSON* weekdays = cJSON_GetObjectItemCaseSensitive(repeat, "weekdays");
         if (weekdays) {
           if (!cJSON_IsArray(weekdays)) {
-            if (error) *error = json::ChildPath(path, "repeat.weekdays") + " 必须是数组";
+            if (error) *error = json::ChildPath(path, "repeat.weekdays") + i18n::T(i18n::S::kCalendarContentMustBeAnArray);
             return false;
           }
           const cJSON* day = nullptr;
           cJSON_ArrayForEach(day, weekdays) {
             if (!cJSON_IsNumber(day) || day->valueint < 0 || day->valueint > 6) {
-              if (error) *error = json::ChildPath(path, "repeat.weekdays") + " 含非法星期值";
+              if (error) *error = json::ChildPath(path, "repeat.weekdays") + i18n::T(i18n::S::kCalendarContentInvalidWeekday);
               return false;
             }
             event.repeat.weekdays.push_back(day->valueint);
@@ -442,7 +457,7 @@ bool ParseCalendarContent(const cJSON* root, CalendarContent* content, std::stri
       const cJSON* reminder = cJSON_GetObjectItemCaseSensitive(item, "reminder");
       if (reminder) {
         if (!cJSON_IsObject(reminder)) {
-          if (error) *error = json::ChildPath(path, "reminder") + " 必须是对象";
+          if (error) *error = json::ChildPath(path, "reminder") + i18n::T(i18n::S::kCalendarContentMustBeAnObject);
           return false;
         }
         std::string kind_name = "none";
@@ -452,7 +467,7 @@ bool ParseCalendarContent(const cJSON* root, CalendarContent* content, std::stri
           return false;
         }
         if (!ParseReminderKind(kind_name, &event.reminder.kind)) {
-          if (error) *error = json::ChildPath(path, "reminder.kind") + " 非法: " + kind_name;
+          if (error) *error = json::ChildPath(path, "reminder.kind") + i18n::T(i18n::S::kCalendarContentInvalid2) + kind_name;
           return false;
         }
         if (cJSON_GetObjectItemCaseSensitive(reminder, "minutes_before") &&
@@ -467,7 +482,7 @@ bool ParseCalendarContent(const cJSON* root, CalendarContent* content, std::stri
       }
       std::string reason;
       if (!ValidateEvent(event, &reason)) {
-        if (error) *error = path + " 无效: " + reason;
+        if (error) *error = path + i18n::T(i18n::S::kCalendarContentInvalid) + reason;
         return false;
       }
       // 版本与时间戳必须读回：否则重载后 revision 归零，冲突检测与“未保存”判断失效。
@@ -481,7 +496,7 @@ bool ParseCalendarContent(const cJSON* root, CalendarContent* content, std::stri
       if (!OptionalNumber(item, "updated_at", path, &number, error)) return false;
       event.updated_at = static_cast<int64_t>(number);
       if (!event_ids.insert(event.id).second) {
-        if (error) *error = path + ".id 重复: " + event.id;
+        if (error) *error = path + i18n::T(i18n::S::kCalendarContentIdDuplicated) + event.id;
         return false;
       }
       parsed.events.push_back(std::move(event));
@@ -492,11 +507,11 @@ bool ParseCalendarContent(const cJSON* root, CalendarContent* content, std::stri
   const cJSON* exceptions = cJSON_GetObjectItemCaseSensitive(block, "exceptions");
   if (exceptions) {
     if (!cJSON_IsArray(exceptions)) {
-      if (error) *error = "calendar.exceptions 必须是数组";
+      if (error) *error = i18n::T(i18n::S::kCalendarContentInvalidExceptions);
       return false;
     }
     if (cJSON_GetArraySize(exceptions) > static_cast<int>(kMaxExceptionCount)) {
-      if (error) *error = "calendar.exceptions 超过条数上限";
+      if (error) *error = i18n::T(i18n::S::kCalendarContentTooManyExceptions);
       return false;
     }
     int index = 0;
@@ -504,7 +519,7 @@ bool ParseCalendarContent(const cJSON* root, CalendarContent* content, std::stri
     cJSON_ArrayForEach(item, exceptions) {
       const std::string path = "calendar.exceptions[" + std::to_string(index) + "]";
       if (!cJSON_IsObject(item)) {
-        if (error) *error = path + " 必须是对象";
+        if (error) *error = path + i18n::T(i18n::S::kCalendarContentMustBeAnObject);
         return false;
       }
       EventException exception;
@@ -533,7 +548,7 @@ bool ParseCalendarContent(const cJSON* root, CalendarContent* content, std::stri
       exception.revision = static_cast<uint64_t>(number);
       if (!exception_keys.insert(exception.series_id + "@" + exception.original_local_start)
                .second) {
-        if (error) *error = path + " 与已有例外重复（同系列同原始起点）";
+        if (error) *error = path + i18n::T(i18n::S::kCalendarContentDuplicateException);
         return false;
       }
       parsed.exceptions.push_back(std::move(exception));
@@ -585,6 +600,13 @@ void WriteCalendarContent(cJSON* root, const CalendarContent& content) {
       if (!event.zone_id.empty()) {
         cJSON_AddStringToObject(item, "zone_id", event.zone_id.c_str());
       }
+      if(!event.course_color.empty())cJSON_AddStringToObject(item,"course_color",event.course_color.c_str());
+      if(!event.location.empty())cJSON_AddStringToObject(item,"location",event.location.c_str());
+      if(!event.invitees.empty())cJSON_AddStringToObject(item,"invitees",event.invitees.c_str());
+      if(!event.url.empty())cJSON_AddStringToObject(item,"url",event.url.c_str());
+      if(!event.attachment.empty())cJSON_AddStringToObject(item,"attachment",event.attachment.c_str());
+      if(!event.travel.empty())cJSON_AddStringToObject(item,"travel",event.travel.c_str());
+      if(!event.course_file.empty())cJSON_AddStringToObject(item,"course_file",event.course_file.c_str());
       if (!event.notes.empty()) {
         cJSON_AddStringToObject(item, "notes", event.notes.c_str());
       }

@@ -10,6 +10,7 @@
 #include <cstring>
 #include <string>
 #include "calendar/calendar_model.h"
+#include "i18n/localization.h"
 
 namespace dw::widget {
 // 系统模块在进程内共享，每次转换使用独立日历对象。
@@ -31,7 +32,7 @@ inline std::string LunarLabel(calendar::Date date) {
   if (!open || !close || !set || !get) return {};
   static thread_local int last = 0;
   static thread_local std::string label;
-  const int key = date.year*10000 + date.month*100 + date.day;
+  const int key = (i18n::CurrentLocale()==i18n::Locale::kEnUS?100000000:0) + date.year*10000 + date.month*100 + date.day;
   if (key == last) return label;
   SYSTEMTIME time{};
   time.wYear = static_cast<WORD>(date.year);
@@ -52,11 +53,17 @@ inline std::string LunarLabel(calendar::Date date) {
   const int leap = get(cal,UCAL_IS_LEAP_MONTH,&status);
   close(cal);
   if (U_FAILURE(status) || m<0 || m>11 || d<1 || d>30) return {};
-  const char* months[] = {"正","二","三","四","五","六","七","八","九","十","冬","腊"};
-  const char* numbers[] = {"十","一","二","三","四","五","六","七","八","九"};
-  label = std::string(leap ? "闰" : "")+months[m]+"月";
-  label += d==20 ? "二十" : d==30 ? "三十" :
-           std::string(d<=10 ? "初" : d<20 ? "十" : "廿")+numbers[d%10];
+  if(i18n::CurrentLocale()==i18n::Locale::kEnUS) {
+    // 英文也区分闰月，避免日历把同月同日的闰月日期识别为节日。
+    label=i18n::F(i18n::S::kLunarEnglish,std::to_string(m+1),std::to_string(d));
+    if (leap) label += std::string(" (") + i18n::T(i18n::S::kLunarLeap) + ")";
+    last=key;return label;
+  }
+  const char* months[] = {i18n::T(i18n::S::kLunar1),i18n::T(i18n::S::kDayShort1),i18n::T(i18n::S::kDayShort2),i18n::T(i18n::S::kDayShort3),i18n::T(i18n::S::kDayShort4),i18n::T(i18n::S::kDayShort5),i18n::T(i18n::S::kLunar7),i18n::T(i18n::S::kLunar8),i18n::T(i18n::S::kLunar9),i18n::T(i18n::S::kLunar10),i18n::T(i18n::S::kLunar11),i18n::T(i18n::S::kLunar12)};
+  const char* numbers[] = {i18n::T(i18n::S::kLunar10),i18n::T(i18n::S::kDayShort0),i18n::T(i18n::S::kDayShort1),i18n::T(i18n::S::kDayShort2),i18n::T(i18n::S::kDayShort3),i18n::T(i18n::S::kDayShort4),i18n::T(i18n::S::kDayShort5),i18n::T(i18n::S::kLunar7),i18n::T(i18n::S::kLunar8),i18n::T(i18n::S::kLunar9)};
+  label = std::string(leap ? i18n::T(i18n::S::kLunarLeap) : "")+months[m]+i18n::T(i18n::S::kCalViewMonth);
+  label += d==20 ? i18n::T(i18n::S::kLunar20) : d==30 ? i18n::T(i18n::S::kLunar30) :
+           std::string(d<=10 ? i18n::T(i18n::S::kLunarDay) : d<20 ? i18n::T(i18n::S::kLunar10) : i18n::T(i18n::S::kLunar202))+numbers[d%10];
   last = key;
   return label;
 }

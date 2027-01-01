@@ -4,6 +4,18 @@
   "curve": { "handle_factor": 0.675, "epsilon_factor": 0.000155 },
   "spacing": [4, 8, 12, 16, 24, 32],
   "radii": { "window": 24, "card": 12, "control": 8, "menu": 10 },
+  "context_menu": {
+    "radius": 18, "row": 30, "padding": 8, "side": 16, "check": 16,
+    "separator": 17, "hover_inset": 5, "min_width": 208,
+    "family": "Microsoft YaHei UI", "size": 14, "weight": 600,
+    "dark": { "fill": "#2C2C30A6", "text": "#FFFFFF", "hover": "#FFFFFF21", "divider": "#FFFFFF38" },
+    "light": { "fill": "#F7F8FBAE", "text": "#202125", "hover": "#12151C19", "divider": "#22242A2B" },
+    "glass_blur_dip": 5
+  },
+  "popup_edge": {
+    "gaussian_blur_dip": 24,
+    "highlight": 0.34155, "side": 0.29, "picker_edge": 0.14, "glow": 0.0845, "depth": 5
+  },
   "sizes": {
     "titlebar": 44,
     "sidebar": 215,
@@ -15,9 +27,12 @@
     "traffic_hit_width": 20,
     "traffic_hit_height": 24
   },
+  "glass_edge": { "rim": 0.4807, "inner": 0.182, "width_dip": 5, "side": 0.36 },
   "typography": {
     "cjk": "Microsoft YaHei",
     "latin": "Microsoft YaHei",
+    "micro": { "size": 10, "weight": 400 },
+    "heading": { "size": 32, "weight": 700 },
     "body": { "size": 13, "weight": 400 },
     "caption": { "size": 12, "weight": 400 },
     "section": { "size": 16, "weight": 600 },
@@ -29,8 +44,8 @@
   },
   "widget_card": {
     "radius": 26,
-    "glass_dark": 0.64,
-    "glass_light": 0.56,
+    "glass_dark": 0.30,
+    "glass_light": 0.22,
     "glass_tinted": 0.7,
     "glass_weather": 0.82,
     "glass_plain": 0.6,
@@ -163,15 +178,15 @@
       "dial_face": "#000000"
     },
     "light": {
-      "rail_top": "#EAF1F6",
-      "rail_bottom": "#EEF3F1",
+      "rail_top": "#DEF7FF",
+      "rail_bottom": "#E6F8F5",
       "rail_selected": "#D8E5EF",
       "row_hover": "#E3EAEF",
       "segment_track": "#E9E9ED",
       "segment_thumb": "#FFFFFF",
       "today": "#D93036",
       "event_accent": "#7A3C84",
-      "note_selected": "#FFE49A",
+      "note_selected": "#FFE583",
       "map_ocean": "#C9D6E2",
       "map_land_dark": "#9AA7B2",
       "map_land_light": "#F2F5F8",

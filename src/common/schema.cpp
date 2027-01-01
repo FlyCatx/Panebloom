@@ -1,3 +1,4 @@
+// 配置结构与字段校验。主要接口为 IsSchemaObjectOrBool、Item、ChildPath。
 #include "common/schema.h"
 
 #include <cmath>

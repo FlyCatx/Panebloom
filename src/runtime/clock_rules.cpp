@@ -1,6 +1,9 @@
+// 闹钟触发与时间规则。主要接口为 Rad、Deg、FloorDiv。
 #include "runtime/clock_rules.h"
 
 #include <algorithm>
+#include <windows.h>
+#include <map>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -374,12 +377,39 @@ bool SplitLocal(int64_t utc_ms, const std::string& zone_id, LocalStamp* local,
   return SplitWith(DefaultZoneRules(), utc_ms, zone_id, local, offset_seconds);
 }
 
+// 缓存 Windows 动态时区目录，按目标日期换算夏令时。
+static bool WindowsCityTime(const std::string& key,int64_t ms,LocalStamp& stamp,int& offset){
+  static const auto zones=[]{
+    std::map<std::wstring,DYNAMIC_TIME_ZONE_INFORMATION> result;
+    DYNAMIC_TIME_ZONE_INFORMATION entry{};
+    for(DWORD i=0;EnumDynamicTimeZoneInformation(i,&entry)==ERROR_SUCCESS;++i)
+      result.emplace(entry.TimeZoneKeyName,entry);
+    return result;
+  }();
+  auto it=zones.find(std::wstring(key.begin(),key.end()));
+  if(it==zones.end() || ms< -11644473600000LL || ms>253402300799999LL) return false;
+  ULARGE_INTEGER ticks{};
+  ticks.QuadPart=(ms+11644473600000LL)*10000;
+  FILETIME utc{ticks.LowPart,ticks.HighPart},local{};
+  SYSTEMTIME in{},out{};
+  auto zone=it->second;
+  if(!FileTimeToSystemTime(&utc,&in) || !SystemTimeToTzSpecificLocalTimeEx(&zone,&in,&out)
+     || !SystemTimeToFileTime(&out,&local)) return false;
+  ULARGE_INTEGER converted{};
+  converted.LowPart=local.dwLowDateTime;converted.HighPart=local.dwHighDateTime;
+  offset=int((int64_t(converted.QuadPart)-int64_t(ticks.QuadPart))/10000000);
+  stamp.year=out.wYear;stamp.month=out.wMonth;stamp.day=out.wDay;
+  stamp.hour=out.wHour;stamp.minute=out.wMinute;stamp.second=out.wSecond;
+  return true;
+}
+
 CityTime LocalTimeFor(const CityEntry& city, int64_t utc_ms) {
   CityTime time;
   time.city_id = city.city_id;
   LocalStamp stamp{};
   int offset_seconds = 0;
-  if (!SplitWith(DefaultZoneRules(), utc_ms, city.windows_zone_key, &stamp,
+  if (!WindowsCityTime(city.windows_zone_key,utc_ms,stamp,offset_seconds) &&
+      !SplitWith(DefaultZoneRules(), utc_ms, city.windows_zone_key, &stamp,
                  &offset_seconds)) {
     int year = 1970;
     int month = 1;

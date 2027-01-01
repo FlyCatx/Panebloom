@@ -1,3 +1,4 @@
+#include "workspace/notes/markdown_rtf.h"
 #include <winsock2.h>
 #include <ws2tcpip.h>
 
@@ -329,4 +330,47 @@ TEST_CASE(AiStreamingAcceptsTruncatedSseWithoutCrash) {
   }
   CHECK(has_a);
   CHECK(service.state().status != ai::ChatStatus::kConnecting);
+}
+
+TEST_CASE(AiHistoryMovesSurviveRestartAndRejectStaleActions) {
+  const auto dir = MakeDataDir("ai-recently-deleted");
+  std::string error;
+  using Action = ai::Service::HistoryAction;
+  ai::Service original;
+  CHECK(original.Load(dir, &error));
+  const auto id = original.NewConversation("offline");
+  original.AppendAssistantForTest(id, "saved");
+  CHECK(original.UpdateHistory(id, Action::Delete, &error));
+  CHECK(!original.FindConversation(id));
+  CHECK(!original.UpdateHistory(id, Action::Delete, &error));
+  ai::Service reopened;
+  CHECK(reopened.Load(dir, &error));
+  CHECK_EQ(reopened.deleted().size(), size_t{1});
+  CHECK(reopened.UpdateHistory(id, Action::Restore, &error));
+  CHECK_EQ(reopened.FindConversation(id)->messages.front().content, std::string("saved"));
+  CHECK(reopened.UpdateHistory(id, Action::Delete, &error));
+  CHECK(reopened.UpdateHistory(id, Action::Purge, &error));
+  CHECK(reopened.deleted().empty());
+}
+
+TEST_CASE(ChatMarkdownEscapesRtfAndPreservesUnicode) {
+  const auto rtf = dw::app::MarkdownRtf("# Hello\n**bold** 你\n{\\object fake}", RGB(1,2,3));
+  CHECK(rtf.find("**") == std::string::npos);
+  CHECK(rtf.find("\\u20320?") != std::string::npos);
+  CHECK(rtf.find("\\{\\\\object fake\\}") != std::string::npos);
+}
+
+TEST_CASE(AiHistoryRollsBackFailedMove) {
+  const auto dir = MakeDataDir("history-write-failure");
+  ai::Service service;
+  std::string error;
+  CHECK(service.Load(dir, &error));
+  const auto id = service.NewConversation("offline");
+  const auto file = dir / "ai-history.json";
+  std::filesystem::rename(file, dir / "saved.json");
+  std::filesystem::create_directory(file);
+  CHECK(!service.UpdateHistory(id, ai::Service::HistoryAction::Delete, &error));
+  CHECK(!error.empty());
+  CHECK(service.FindConversation(id) != nullptr);
+  CHECK(service.deleted().empty());
 }

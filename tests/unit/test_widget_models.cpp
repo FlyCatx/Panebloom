@@ -1,3 +1,5 @@
+#include "workspace/tools/calculator_model.h"
+#include "widget/offline_translation.h"
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
@@ -6,7 +8,8 @@
 #include <string>
 
 #include "ai/ai_service.h"
-#include "app/scene_builder.h"
+#include "widget/scene_builder.h"
+#include "widget/atlas/atlas.h"
 #include "common/path.h"
 #include "common/time_util.h"
 #include "common/json.h"
@@ -22,6 +25,32 @@
 
 using namespace dw;
 using namespace test;
+
+TEST_CASE(CalculatorExpressionAndHistory) {
+  calc::Model m;
+  for(auto k:{"2","+","3","*","4","="})m.press(k);
+  CHECK_EQ(m.entry,"14");CHECK_EQ(m.history.front().first,"2+3*4");
+  CHECK_EQ(calc::Expression{}.evaluate("(2+3)*4"),20.);
+  for(auto k:{"1","/","0","="})m.press(k);
+  CHECK(!m.error.empty());
+  m.press("AC");CHECK(m.error.empty());
+  m.press("3");m.press("0");m.press("sin");
+  CHECK(std::abs(m.value()-.5)<1e-12);
+  for(auto k:{"AC","2","0","0","+","1","0","%","="})m.press(k);
+  CHECK_EQ(m.entry,"220");
+  CHECK_EQ(calc::Convert(0,0,false),32.);
+  CHECK_EQ(calc::Convert(32,0,true),0.);
+}
+TEST_CASE(CalculatorIntegerAndPostfix) {
+  calc::Model m;m.change(2,false,false);
+  m.press("F");m.press("F");m.press("10进制");CHECK_EQ(m.entry,"255");
+  m.press("8进制");CHECK_EQ(m.entry,"377");
+  m.press("16进制");m.press("bit63");CHECK_EQ(m.entry,"80000000000000FF");
+  m.press("XOR");m.press("F");m.press("=");CHECK_EQ(m.entry,"80000000000000F0");
+  m.change(0,true,false);m.press("8");m.press("=");m.press("2");m.press("/");
+  CHECK_EQ(m.entry,"4");m.press("/");CHECK(!m.error.empty());
+  m.change(2,false,false);CHECK_EQ(m.entry,"80000000000000F0");
+}
 
 namespace {
 
@@ -49,6 +78,39 @@ bool LoadBody(const std::filesystem::path& directory, const std::string& body,
 }
 
 }  // namespace
+
+TEST_CASE(AtlasCardsPersistSettingsAndCoverEveryGridSize) {
+  const auto dir = MakeConfigDir("atlas");
+  config::AppConfig cfg;
+  CHECK(LoadBody(dir,R"({"id":"ticker","size":{"width":128,"height":128},"type":"stocks","alternate_style":true,"settings":{}},{"id":"atlas","size":{"width":128,"height":128},"type":"map","settings":{}})",&cfg));
+  CHECK(cfg.widgets.front().alternate_style);
+  auto& state=app::atlas::Model();
+  state.Watch()={"TEST"};
+  auto& q=state.quotes["TEST"];
+  q.price=12; q.base=10; q.prices={10,11,9,12}; q.times={"09","10","11","12"};
+  config::Theme theme;
+  app::SceneContext context;
+  context.theme=&theme;
+  for(auto& card:cfg.widgets) {
+    context.widget=&card;
+    for (auto span:widget::Find(card.type)->spans) for(bool alt:{false,true}) {
+      card.alternate_style=alt;
+      card.width=span.columns*68-8;card.height=span.rows*68-8;
+      card.span_columns=span.columns;card.span_rows=span.rows;
+      std::vector<widget::HitRegion> hits;
+      auto scene=app::BuildWidgetScene(context,&hits);
+      CHECK(!hits.empty());
+      CHECK(hits.front().action==(card.type==config::WidgetType::kMap?"atlas.open":"quote:TEST"));
+      for(auto& cmd:scene.commands) if(cmd.op==scene::Op::kText) {
+        CHECK(cmd.x>=0 && cmd.y>=0 && cmd.x+cmd.width<=card.width+.01 && cmd.y+cmd.height<=card.height+.01);
+      }
+    }
+  }
+  auto place=app::atlas::View{}.place;
+  auto back=app::atlas::Shift(app::atlas::Shift(place,13,130,-45),13,-130,45);
+  CHECK(std::abs(place.lat-back.lat)<1e-7 && std::abs(place.lon-back.lon)<1e-7);
+  state=app::atlas::State{};
+}
 
 TEST_CASE(TimeUtilParsesLocalDateTimeAndDuration) {
   int64_t value = 0;
@@ -80,50 +142,73 @@ TEST_CASE(RegisteredWidgetSpansProduceBoundedScenesAndActions) {
                     {"Gamma", "C:\\Fixture\\Gamma", true, 0}};
   size_t count = 0;
   std::string defects;
-  for (const auto& definition : widget::All()) {
-    for (const auto& span : definition.spans) {
-      ++count;
-      config::Widget card;
-      if (definition.type == config::WidgetType::kSmartStack)
-        card.settings_json = R"({"children":[{"type":"clock"},{"type":"date"}]})";
-      card.id = definition.type_name;
-      card.type = definition.type;
-      card.type_name = definition.type_name;
-      card.span_columns = span.columns;
-      card.span_rows = span.rows;
-      card.width = 68 * span.columns - 8;
-      card.height = 68 * span.rows - 8;
-      card.panel = true;
-      app::SceneContext context;
-      context.widget = &card;
-      context.theme = &theme;
-      context.settings = &settings;
-      context.content = &content;
-      context.data_snapshot = &sample;
-      if (card.type == config::WidgetType::kFolder) {
-        card.settings_json = R"({"path":"C:\\Fixture"})";
-        context.folder_snapshot = &folder;
+  const auto initial_locale = i18n::CurrentLocale();
+  std::string report;
+  for (auto locale : {i18n::Locale::kZhCN, i18n::Locale::kEnUS}) {
+    i18n::SetLocale(locale);
+    for (const auto& definition : widget::All()) {
+      for (const auto& span : definition.spans) {
+        ++count;
+        config::Widget card;
+        if (definition.type == config::WidgetType::kSmartStack)
+          card.settings_json = R"({"children":[{"type":"clock"},{"type":"date"}]})";
+        card.id = definition.type_name;
+        card.type = definition.type;
+        card.type_name = definition.type_name;
+        card.span_columns = span.columns;
+        card.span_rows = span.rows;
+        card.width = 68 * span.columns - 8;
+        card.height = 68 * span.rows - 8;
+        card.panel = true;
+        app::SceneContext context;
+        context.widget = &card;
+        context.theme = &theme;
+        context.settings = &settings;
+        context.content = &content;
+        context.data_snapshot = &sample;
+        if (card.type == config::WidgetType::kFolder) {
+          card.settings_json = R"({"path":"C:\\Fixture"})";
+          context.folder_snapshot = &folder;
+        }
+        context.now_unix_ms = 1796947200000LL;
+        std::vector<widget::HitRegion> hits;
+        const auto rendered = app::BuildWidgetScene(context, &hits);
+        bool valid = !rendered.commands.empty();
+        report += std::string(i18n::LocaleCode(locale)) + "\t" + card.id + "\t" +
+                  layout::SpanName(span) + "\t" + i18n::T(definition.name);
+        auto check_text = [&](const std::string& text) {
+          valid &= text.find("missing-string") == std::string::npos;
+          valid &= text.find("{0}") == std::string::npos;
+          report += "\t" + text;
+        };
+        for (const auto& command : rendered.commands) {
+          if (command.op != scene::Op::kText) continue;
+          check_text(command.text);
+          valid &= command.x >= 0 && command.y >= 0 && command.width > 0 && command.height > 0 &&
+                   command.x + command.width <= card.width + 0.01 &&
+                   command.y + command.height <= card.height + 0.01;
+        }
+        for (const auto& hit : hits) {
+          check_text(hit.label);
+          valid &= !hit.action.empty() && !hit.label.empty() && hit.width > 0 && hit.height > 0 &&
+                   hit.x >= 0 && hit.y >= 0 && hit.x + hit.width <= card.width + 0.01 &&
+                   hit.y + hit.height <= card.height + 0.01;
+        }
+        report += "\n";
+        if (!valid) defects += card.id + " " + layout::SpanName(span) + "\n";
       }
-      context.now_unix_ms = 1796947200000LL;
-      std::vector<widget::HitRegion> hits;
-      const auto rendered = app::BuildWidgetScene(context, &hits);
-      bool valid = !rendered.commands.empty();
-      for (const auto& command : rendered.commands) {
-        if (command.op != scene::Op::kText) continue;
-        valid &= command.x >= 0 && command.y >= 0 && command.width > 0 &&
-                 command.height > 0 && command.x + command.width <= card.width + 0.01 &&
-                 command.y + command.height <= card.height + 0.01;
-      }
-      for (const auto& hit : hits) {
-        valid &= !hit.action.empty() && !hit.label.empty() && hit.width > 0 &&
-                 hit.height > 0 && hit.x >= 0 && hit.y >= 0 &&
-                 hit.x + hit.width <= card.width + 0.01 &&
-                 hit.y + hit.height <= card.height + 0.01;
-      }
-      if (!valid) defects += card.id + " " + layout::SpanName(span) + "\n";
     }
   }
-  CHECK_EQ(count, static_cast<size_t>(196));
+  i18n::SetLocale(initial_locale);
+  CHECK(path::WriteFileAtomic(test::WorkDir() / "widget-locales.tsv", report, nullptr));
+  // 每种注册预设都必须覆盖简体中文和英语。收纳可自由缩放的尺寸不属于预设。
+  size_t expected=0;
+  for(const auto& definition:widget::All()){
+    CHECK(!definition.spans.empty());
+    for(auto span:layout::kSpans)if(widget::Preset(definition.type,span))++expected;
+  }
+  CHECK_EQ(count, expected*2);
+  CHECK_EQ(expected,static_cast<size_t>(211));
   CHECK_EQ(defects, std::string());
 }
 
@@ -176,6 +261,32 @@ TEST_CASE(StackPomodoroExposesAndPersistsOnlyTheActiveChildAction) {
   CHECK_EQ(child.pomodoro_phase, std::string("short"));
   CHECK(!child.pomodoro_running);
   CHECK(!widget::AdvanceContainerTimers(stack, context.now_unix_ms + 602000));
+}
+
+TEST_CASE(MiddleFlagChangesOnlyTheChosenCell) {
+  config::Widget game;
+  game.type=config::WidgetType::kMinesweeper;
+  game.settings_json="{}";
+  for(int expected:{1,0}){
+    CHECK(widget::ApplyStateAction(&game,"mine.flag:0,0",nullptr));
+    json::Document state;
+    CHECK(json::Document::Parse(game.settings_json,json::Limits{},&state,nullptr));
+    CHECK_EQ(cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(state.root(),"flags"),0)->valueint,expected);
+    CHECK_EQ(cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(state.root(),"revealed"),0)->valueint,0);
+    CHECK(!cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(state.root(),"flag_mode")));
+  }
+}
+TEST_CASE(TicTacToeDefendsOppositeCornerFork) {
+  config::Widget game;
+  game.type=config::WidgetType::kTicTacToe;
+  game.settings_json=R"({"board":[1,0,0,0,2,0,0,0,0],"turn":1,"vs_ai":true})";
+  CHECK(widget::ApplyStateAction(&game,"ttt.cell:8",nullptr));
+  json::Document state;
+  CHECK(json::Document::Parse(game.settings_json,json::Limits{},&state,nullptr));
+  auto board=cJSON_GetObjectItemCaseSensitive(state.root(),"board");
+  int edges=0;
+  for(int i:{1,3,5,7}) edges+=cJSON_GetArrayItem(board,i)->valueint;
+  CHECK_EQ(edges,2);
 }
 
 TEST_CASE(Game2048MovesRightInsteadOfReversingTheDirectionTwice) {
@@ -378,6 +489,9 @@ TEST_CASE(NewWidgetBuildDrawsPanelBeforeContent) {
     }
   }
   CHECK(has_icon_or_input);
+  for(auto action:{"ai.rotate","ai.fresh"}) {
+    CHECK(std::any_of(built.hits.begin(),built.hits.end(),[&](const auto& hit){return hit.action==action;}));
+  }
 }
 
 TEST_CASE(SearchDisplaysRegisteredLabelsAndPreservesOpenTargets) {
@@ -423,9 +537,10 @@ TEST_CASE(AutomaticMaterialHonorsWidgetOverrideAndOldGlobalSettings) {
   for (const auto& def : widget::All()) {
     if (!config::UsesNativeSurface(def.type)) continue;
     w.type = def.type;
-    for (const auto* mode : {"follow", "auto", "tinted", "glass", "plain"}) {
+    for (const auto* mode : {"follow", "auto", "tinted", "glass", "plain", "solid"}) {
       w.material = mode;
       CHECK(config::ResolveMaterial(w, "glass") == "solid");
+      CHECK(config::ResolveMaterial(w, "auto") == "solid");
     }
   }
   w.material = "follow";
@@ -736,6 +851,27 @@ TEST_CASE(CompactMediaShowsOnlyTheCurrentTrackAndPlaybackAction) {
     return item.text == "Current";
   }));
 }
+TEST_CASE(NeutralGlassUsesOneThemeWash) {
+  config::Widget card;
+  card.type = config::WidgetType::kGlass;
+  card.width = card.height = 128;
+  card.panel = true;
+  config::Theme theme;
+  app::SceneContext context;
+  context.widget = &card;
+  context.theme = &theme;
+  context.wallpaper_backdrop = true;
+  for (bool light : {false, true}) {
+    context.widget_light_mode = light;
+    const auto frame = app::BuildWidgetScene(context);
+    CHECK(!frame.commands.empty());
+    const auto& panel = frame.commands.front();
+    CHECK(!panel.gradient);
+    CHECK(panel.color.r == panel.color.g && panel.color.g == panel.color.b);
+    CHECK_NEAR(panel.color.a, light ? .22 : .30, .001);
+  }
+}
+
 TEST_CASE(GlassTintLeavesRoomForTheFilteredWallpaper) {
   config::Widget widget;
   widget.type = config::WidgetType::kGlass;
@@ -799,6 +935,62 @@ TEST_CASE(GroupTodoExposesOnlyTheVisibleTasksAndRoutesByChildId) {
   CHECK_EQ(child_action, "todo.toggle:" + task_id);
   CHECK(!widget::ResolveContainerChild(group, "group.child:0:clock-child:todo.toggle:" + task_id,
                                        &child, &child_action, nullptr));
+}
+
+// 两个清单同时存在时，子项动作必须保留可见页的身份，编辑只指向本清单的任务。
+TEST_CASE(TodoCardRoutesSecondListInEveryContainer) {
+  config::Theme theme;
+  content::Store store({}, {{"a","Personal"}, {"b","Work"}},
+                       {{"t1","a","Call"}, {"t2","b","Read"}});
+  config::Widget host;
+  host.id = "parent";
+  host.width = host.height = 264;
+  host.span_columns = host.span_rows = 4;
+  host.settings_json = R"({"index":1,"pinned":true,"children":[
+    {"id":"one","type":"todo","column":0,"row":0,"columns":2,"rows":4,"settings":{"list_id":"a"}},
+    {"id":"two","type":"todo","column":2,"row":0,"columns":2,"rows":4,"settings":{"list_id":"b"}}]})";
+  app::SceneContext ctx;
+  ctx.theme = &theme;
+  ctx.content = &store;
+  ctx.widget = &host;
+  for (auto type : {config::WidgetType::kGroup, config::WidgetType::kStack, config::WidgetType::kSmartStack}) {
+    host.type = type;
+    std::vector<widget::HitRegion> hits;
+    app::BuildWidgetScene(ctx, &hits);
+    const std::string prefix = config::IsStack(type) ? "stack.child:1:two:" : "group.child:1:two:";
+    for (auto action : {"todo.open","todo.details","todo.add","todo.edit:t2","todo.toggle:t2"}) {
+      auto hit = std::find_if(hits.begin(), hits.end(), [&](const auto& h) { return h.action == prefix + action; });
+      CHECK(hit != hits.end());
+      CHECK(config::IsStack(type) ? hit->y >= 24 : hit->x >= host.width / 2);
+      config::Widget child;
+      std::string resolved;
+      CHECK(widget::ResolveContainerChild(host, hit->action, &child, &resolved, nullptr));
+      CHECK_EQ(child.list_id, "b");
+      CHECK_EQ(resolved, action);
+    }
+  }
+}
+
+TEST_CASE(Build032SolidWeatherGradient) {
+  config::Widget weather;
+  weather.type=config::WidgetType::kWeather;
+  weather.panel=true;
+  weather.width=260;
+  weather.height=128;
+  config::Theme theme;
+  data::WeatherSnapshot snapshot;
+  snapshot.status=data::WeatherStatus::kReady;
+  app::SceneContext context;
+  context.widget=&weather;
+  context.theme=&theme;
+  context.weather=&snapshot;
+  for(int daylight : {0,1}) {
+    snapshot.daylight=daylight;
+    const auto scene=app::BuildWidgetScene(context);
+    CHECK(!scene.commands.empty());
+    const auto& panel=scene.commands.front();
+    CHECK(panel.gradient && panel.color.a==1 && panel.gradient_end.a==1);
+  }
 }
 
 TEST_CASE(WeatherUsesDifferentContentForSquareWideAndTallCards) {
@@ -897,6 +1089,13 @@ TEST_CASE(DateUsesSnapshotAndKeepsTheDayAsThePrimaryValue) {
   CHECK_EQ(app::NextWidgetDeadlineMs(date, context.now_unix_ms), 0);
 }
 
+TEST_CASE(OfflineTranslationHandlesBothDirectionsAndUnknownWords) {
+  CHECK_EQ(widget::OfflineTranslation("Harbor",true),"港口");
+  CHECK_EQ(widget::OfflineTranslation("I love music!",false),"我爱音乐！");
+  CHECK_EQ(widget::OfflineTranslation("我喜欢咖啡",false),"i like coffee");
+  CHECK_EQ(widget::OfflineTranslation("qzxv",true),"本地词典未收录");
+}
+
 TEST_CASE(TranslateCardsUseLocalExampleUntilUserInputAndKeepActionStates) {
   config::Widget card;
   card.type = config::WidgetType::kTranslate;
@@ -914,9 +1113,9 @@ TEST_CASE(TranslateCardsUseLocalExampleUntilUserInputAndKeepActionStates) {
     view = {};
     const auto sample = widget::Build(ctx);
     CHECK(sample.next_update_ms > 0);
-    CHECK_EQ(sample.hits.back().action, "translate.settings");
+    CHECK_EQ(sample.hits.back().action, "translate.send");
     CHECK_EQ(sample.hits.front().action, "translate.open");
-    card.settings_json = R"({"input":"lake","output":"湖","conversation":"t1"})";
+    card.settings_json = R"({"engine":"model","input":"lake","output":"湖","conversation":"t1"})";
     view.configured = true;
     const auto translated = widget::Build(ctx);
     CHECK_EQ(translated.hits.back().action, "translate.send");
@@ -1006,7 +1205,7 @@ TEST_CASE(Widget081TrendsCalendarAndPaper) {
   context.data_snapshot = &sample;
   std::vector<widget::HitRegion> hits;
   const auto cold = app::BuildWidgetScene(context, &hits);
-  CHECK(!hits.empty() && hits.front().action == "metric:cpu.usage");
+  CHECK(hits.size()==2 && hits.front().action=="monitor.refresh" && hits.back().action=="metric:cpu.usage");
   sample.history[data::Key::kCpuUsage] = {20, 80, 42};
   const auto chart = app::BuildWidgetScene(context);
   CHECK(chart.commands.size() > cold.commands.size());
@@ -1022,6 +1221,65 @@ TEST_CASE(Widget081TrendsCalendarAndPaper) {
   CHECK(std::any_of(calendar.commands.begin(), calendar.commands.end(), [](const auto& cmd) {
     return cmd.op == scene::Op::kCircle && cmd.color.r > cmd.color.g;
   }));
+}
+
+TEST_CASE(MonitorOrderedMetricsTemperatureAndPages) {
+  config::Theme theme;
+  config::Widget card;
+  card.type=config::WidgetType::kData;
+  card.span_columns=4;card.span_rows=2;card.width=264;card.height=128;
+  card.rows=card.MonitorDefaults();
+  CHECK(card.rows.size()==4 && card.rows[1]=="gpu.usage" && card.rows[3]=="net.rx");
+  app::SceneContext ctx;ctx.widget=&card;ctx.theme=&theme;
+  data::Snapshot sample;
+  sample.values[data::Key::kGpu]={true,23,"%",0,"ok"};
+  sample.cpu_celsius=47;sample.gpu_celsius=52;ctx.data_snapshot=&sample;
+  auto has=[&](const std::string& text){
+    const auto scene=app::BuildWidgetScene(ctx);
+    return std::any_of(scene.commands.begin(),scene.commands.end(),[&](const auto& cmd){return cmd.text==text;});
+  };
+  CHECK(has("47 °C") && has("52 °C") && has("23%") && !has("0 秒前") && !has("0s ago"));
+  card.rows={"battery.percent","gpu.usage"};
+  CHECK(!has("CPU") && has("GPU"));
+  card.span_columns=2;card.width=128;
+  CHECK(!has("GPU"));card.monitor_page=1;CHECK(has("GPU") && has("52 °C"));
+  card.span_columns=4;card.span_rows=4;card.width=card.height=264;
+  card.rows=card.MonitorDefaults();
+  CHECK(card.rows.size()==5 && card.rows.back()=="disk.read");
+  data::ProcessRow proc{11,1,"test.exe"};proc.cpu=4;proc.working=1024;proc.disk_rate=2048;proc.network_rate=4096;
+  sample.processes.push_back(proc);sample.gpu_by_pid[11]=18;
+  CHECK(has("18.0%"));
+  for(size_t i=0;i<5;++i){card.monitor_page=i;CHECK(has("test.exe"));}
+}
+
+TEST_CASE(MonitorGlassFollowsAccentAndSharedTextOverrides) {
+  config::Theme theme;
+  theme.accent={.9f,.3f,.1f,1};
+  config::Widget card;
+  card.type=config::WidgetType::kData;
+  card.span_columns=4;card.span_rows=4;card.width=card.height=264;
+  card.font_family="Georgia";card.text_color="#336699";
+  CHECK(config::ResolveMaterial(card,"auto")=="glass");
+  app::SceneContext context;context.widget=&card;context.theme=&theme;
+  data::Snapshot sample;
+  sample.values[data::Key::kCpuUsage]={true,35,"%",0,"ok"};
+  sample.values[data::Key::kGpu]={true,60,"%",0,"ok"};
+  context.data_snapshot=&sample;
+  for(bool light:{false,true}){
+    context.widget_light_mode=light;
+    std::vector<widget::HitRegion> hits;
+    auto scene=app::BuildWidgetScene(context,&hits);
+    CHECK(!hits.empty() && hits.front().action=="monitor.refresh");
+    bool cpu=false,gpu=false;
+    for(const auto& cmd:scene.commands){
+      if(cmd.op==scene::Op::kText)CHECK(cmd.font_family=="Georgia");
+      if(cmd.op!=scene::Op::kCircle || cmd.ring_fraction<=0 || cmd.ring_fraction>=1)continue;
+      CHECK_NEAR(cmd.color.r,.9f,.001);
+      cpu|=std::abs(cmd.ring_fraction-.35)<.001;
+      gpu|=std::abs(cmd.ring_fraction-.60)<.001;
+    }
+    CHECK(cpu && gpu);
+  }
 }
 
 TEST_CASE(Widget080AllSizesAndCalendarBoundary) {
@@ -1047,7 +1305,8 @@ TEST_CASE(Widget080AllSizesAndCalendarBoundary) {
   for (const auto kind : {config::WidgetType::kSchedule, config::WidgetType::kData,
                           config::WidgetType::kWeather}) {
     card.type = kind;
-    for (const auto& span : layout::kSpans) {
+    CHECK(widget::Find(kind)->spans.size()==(kind==config::WidgetType::kData?3u:7u));
+    for (const auto& span : widget::Find(kind)->spans) {
       CHECK(widget::Supports(kind, span));
       card.span_columns = span.columns;
       card.span_rows = span.rows;
@@ -1084,6 +1343,80 @@ TEST_CASE(Widget080AllSizesAndCalendarBoundary) {
   }
 }
 
+// 在全部尺寸扫描任务行边界，防止标题吞掉展开按钮、满行遮挡添加或筛选挤占任务。
+TEST_CASE(TodoCardHitRegionsDoNotOverlap) {
+  config::Theme theme;
+  config::Widget card;
+  card.type = config::WidgetType::kTodo;
+  card.list_id = "second";
+  app::SceneContext ctx;
+  ctx.theme = &theme;
+  ctx.widget = &card;
+  const auto& spans = widget::Find(card.type)->spans;
+  CHECK_EQ(spans.size(), 7u);
+  for (const auto& span : spans) {
+    card.span_columns = span.columns;
+    card.span_rows = span.rows;
+    for (const int pitch : {48, 68, 84}) {
+      card.width = pitch * span.columns - 8;
+      card.height = pitch * span.rows - 8;
+      for (int count = 0; count <= 14; ++count) {
+        card.hide_done = count == 13;
+        std::vector<content::Task> tasks{{"other", "first", "Other"}};
+        for (int i = 0; i < count; ++i)
+          tasks.push_back({std::to_string(i), "second", "Task", card.hide_done || (count == 14 && i == 1)});
+        content::Store store({}, {{"first","One"}, {"second","Two"}}, tasks);
+        ctx.content = &store;
+        std::vector<widget::HitRegion> hits;
+        const auto scene = app::BuildWidgetScene(ctx, &hits);
+        auto has_text = [&](const std::string& text) {
+          return std::any_of(scene.commands.begin(), scene.commands.end(),
+                             [&](const auto& c) { return c.text == text; });
+        };
+        auto region = [&](const std::string& action) {
+          return std::find_if(hits.begin(), hits.end(), [&](const auto& h) { return h.action == action; });
+        };
+        const auto open = region("todo.open"), title = region("todo.details"), add = region("todo.add");
+        CHECK(open != hits.end() && title != hits.end() && add != hits.end());
+        CHECK(!has_text("+") && region("todo.toggle:other") == hits.end());
+        CHECK(add->height >= 14);
+        if (span.columns == 4 && span.rows == 2) CHECK(open->x + open->width <= add->x + .01);
+        else CHECK(open->x > title->x && add->y >= title->y + title->height - .01);
+        for (auto a = hits.begin(); a != hits.end(); ++a) {
+          CHECK(a->x >= 0 && a->y >= 0 && a->width > 0 && a->height > 0);
+          CHECK(a->x + a->width <= card.width + .01 && a->y + a->height <= card.height + .01);
+          for (auto b = a + 1; b != hits.end(); ++b) {
+            CHECK(a->action != b->action);
+            CHECK(a->x + a->width <= b->x + .01 || b->x + b->width <= a->x + .01 ||
+                  a->y + a->height <= b->y + .01 || b->y + b->height <= a->y + .01);
+          }
+        }
+        if (count == 0 || card.hide_done) {
+          CHECK_EQ(add->label, "还没有待办，点击开始");
+          CHECK(has_text(add->label));
+          if (span.columns==1 && span.rows==1) {
+            for (const auto& c:scene.commands) if (c.text==add->label) {
+              // 首行容纳“还没有待办，”六个全角字，第二行保留完整字高。
+              CHECK(c.wrap);
+              CHECK(c.font_size*6 <= c.width);
+              CHECK(c.font_size*3 <= c.height);
+            }
+          }
+          CHECK(region("todo.toggle:0") == hits.end());
+        } else {
+          CHECK_EQ(add->label, "添加待办");
+          const auto visible = std::count_if(hits.begin(), hits.end(),
+              [](const auto& h) { return h.action.starts_with("todo.toggle:"); });
+          CHECK_EQ(has_text("添加待办"), visible < count);
+          if (count == 1 && card.height >= 128) CHECK_EQ(visible, 1);
+        }
+        if (count >= 13 && span.columns == 4 && span.rows == 4)
+          CHECK(region("todo.toggle_hide") != hits.end());
+      }
+    }
+  }
+}
+
 TEST_CASE(DesktopCardMaterialAndHitTargets093) {
   CHECK(window::UseFocusGlass(true,true,false,false,false));
   CHECK(!window::UseFocusGlass(true,true,false,true,false));
@@ -1108,8 +1441,9 @@ TEST_CASE(DesktopCardMaterialAndHitTargets093) {
   auto scene = app::BuildWidgetScene(ctx,&hits);
   auto toggle = std::find_if(hits.begin(),hits.end(),[](const auto& h){return h.action=="todo.toggle:t";});
   CHECK(toggle != hits.end());
+  CHECK(std::any_of(hits.begin(),hits.end(),[](const auto& h){return h.action=="todo.details";}));
   CHECK(std::any_of(hits.begin(),hits.end(),[&](const auto& h){
-    return h.action=="todo.details" && h.y==toggle->y && h.x>=toggle->x+toggle->width;
+    return h.action=="todo.edit:t" && h.y==toggle->y && h.x>=toggle->x+toggle->width;
   }));
   for (bool light : {false,true}) {
     auto glass = scene;
@@ -1127,4 +1461,38 @@ TEST_CASE(DesktopCardMaterialAndHitTargets093) {
   hits.clear();
   app::BuildWidgetScene(ctx,&hits);
   CHECK(hits.size()==4 && hits.back().action=="habit.toggle:3");
+}
+
+TEST_CASE(SmartStackManualDeadlineAndFocusPreemptPlayback) {
+  config::Widget stack;
+  stack.type=config::WidgetType::kSmartStack;
+  stack.type_name="smart-stack";
+  stack.stack_media_playing=true;
+  const int64_t start=1893456000000LL;
+  stack.settings_json=R"({"index":0,"last_rotate_ms":1893456000000,"children":[{"type":"clock"},{"type":"media"},{"type":"pomodoro","settings":{"running":true}}]})";
+  const auto page=[&](int seconds) {
+    const auto cards=widget::VisibleContainerChildren(stack,start+seconds*1000LL);
+    return cards.empty()?config::WidgetType::kUnknown:cards[0].type;
+  };
+  CHECK(page(899)==config::WidgetType::kClock);
+  CHECK(page(900)==config::WidgetType::kPomodoro);
+  stack.settings_json.replace(stack.settings_json.find("true"),4,"false");
+  CHECK(page(901)==config::WidgetType::kMedia);
+  stack.settings_json.insert(1,R"("pinned":true,)");
+  CHECK(page(902)==config::WidgetType::kClock);
+}
+
+TEST_CASE(WidgetSettingsKeepSnapshotsAcrossEditsAndShareSlideFilter) {
+  config::Widget card;
+  card.settings_json = R"({"offset":1})";
+  const widget::Settings before(card);
+  card.settings_json = R"({"offset":2})";
+  CHECK_EQ(widget::Settings(card).GetInt("offset",0,0,2), 2);
+  CHECK_EQ(before.GetInt("offset",0,0,2), 1);
+  card.settings_json = "[]";
+  CHECK(!widget::Settings(card).valid());
+  CHECK(widget::IsSlideImage("Picture.WeBP"));
+  CHECK(widget::IsSlideImage("file.JPEG"));
+  CHECK(!widget::IsSlideImage("notjpeg"));
+  CHECK(!widget::IsSlideImage("file.jpg.tmp"));
 }

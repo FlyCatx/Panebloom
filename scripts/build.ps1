@@ -4,6 +4,7 @@ param(
     [string]$BuildDir = '',
     [ValidateRange(1, 32)][int]$Parallelism = 4,
     [switch]$Clean,
+    [switch]$ReleaseOnly,
     [bool]$StrictWarnings = $true,
     [switch]$WithTestPlugins
 )
@@ -44,8 +45,8 @@ $configureArguments = @(
     '-G', 'Visual Studio 18 2026',
     '-A', 'x64',
     "-DDW_STRICT_WARNINGS=$(if ($StrictWarnings) { 'ON' } else { 'OFF' })",
-    '-DDW_BUILD_TESTS=ON',
-    '-DDW_BUILD_TEST_PLUGINS=ON'
+    "-DDW_BUILD_TESTS=$(if ($ReleaseOnly) { 'OFF' } else { 'ON' })",
+    "-DDW_BUILD_TEST_PLUGINS=$(if ($ReleaseOnly) { 'OFF' } else { 'ON' })"
 )
 $buildArguments = @('--build', $BuildDir, '--config', $Configuration, '--parallel', $Parallelism)
 

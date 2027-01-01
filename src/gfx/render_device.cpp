@@ -1,3 +1,4 @@
+// Direct3D 与 Direct2D 设备初始化和恢复。主要接口为 RenderDevice::Initialize、RenderDevice::Rebuild、RenderDevice::CreateDevice。
 #include "gfx/render_device.h"
 
 #include <d3d11.h>

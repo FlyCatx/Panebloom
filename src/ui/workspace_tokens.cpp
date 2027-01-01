@@ -1,3 +1,4 @@
+#include "i18n/localization.h"
 #include "ui/workspace_tokens.h"
 
 #include <algorithm>
@@ -25,7 +26,7 @@ bool ReadFloat(const cJSON* object, const char* key, float min_value, float max_
   if (!json::GetNumber(object, key, path, &value, error)) return false;
   if (!std::isfinite(value) || value < min_value || value > max_value) {
     if (error) {
-      *error = json::ChildPath(path, key) + " 超出允许范围 [" + std::to_string(min_value) + ", " +
+      *error = json::ChildPath(path, key) + i18n::T(i18n::S::kTokenRange) + std::to_string(min_value) + ", " +
                std::to_string(max_value) + "]";
     }
     return false;
@@ -43,7 +44,7 @@ bool ReadColor(const cJSON* object, const char* key, Color* output, const std::s
   Color parsed;
   if (!ParseColor(text, &parsed)) {
     if (error) {
-      *error = json::ChildPath(path, key) + " 不是 #RRGGBB 或 #RRGGBBAA 颜色: " + text;
+      *error = json::ChildPath(path, key) + i18n::T(i18n::S::kTokenColor) + text;
     }
     return false;
   }
@@ -92,15 +93,15 @@ WorkspaceTokens WorkspaceTokens::Defaults() {
   tokens.dark.card_surface = Hex(0x323232);
   tokens.dark.dial_face = Hex(0x000000);
 
-  tokens.light.rail_top = Hex(0xEAF1F6);
-  tokens.light.rail_bottom = Hex(0xEEF3F1);
+  tokens.light.rail_top = Hex(0xDEF7FF);
+  tokens.light.rail_bottom = Hex(0xE6F8F5);
   tokens.light.rail_selected = Hex(0xD8E5EF);
   tokens.light.row_hover = Hex(0xE3EAEF);
   tokens.light.segment_track = Hex(0xE9E9ED);
   tokens.light.segment_thumb = Hex(0xFFFFFF);
   tokens.light.today = Hex(0xD93036);
   tokens.light.event_accent = Hex(0x7A3C84);
-  tokens.light.note_selected = Hex(0xFFE49A);
+  tokens.light.note_selected = Hex(0xFFE583);
   tokens.light.map_ocean = Hex(0xC9D6E2);
   tokens.light.map_land_dark = Hex(0x9AA7B2);
   tokens.light.map_land_light = Hex(0xF2F5F8);
@@ -125,7 +126,7 @@ bool ParseWorkspaceTokens(const std::string& json_text, WorkspaceTokens* tokens,
   if (!json::Document::Parse(json_text, limits, &document, error)) return false;
   const cJSON* root = document.root();
   if (!cJSON_IsObject(root)) {
-    if (error) *error = "design_tokens 根节点必须是对象";
+    if (error) *error = i18n::T(i18n::S::kWorkspaceTokensInvalidDesignTokenRoot);
     return false;
   }
 
@@ -134,7 +135,7 @@ bool ParseWorkspaceTokens(const std::string& json_text, WorkspaceTokens* tokens,
   const cJSON* workspace = cJSON_GetObjectItemCaseSensitive(root, "workspace");
   if (workspace) {
     if (!cJSON_IsObject(workspace)) {
-      if (error) *error = "workspace 必须是对象";
+      if (error) *error = i18n::T(i18n::S::kWorkspaceTokensInvalidWorkspace);
       return false;
     }
     const std::string path = "workspace";
@@ -182,11 +183,11 @@ bool ParseWorkspaceTokens(const std::string& json_text, WorkspaceTokens* tokens,
     if (!ok) return false;
 
     if (candidate.list_min > candidate.list_width || candidate.list_width > candidate.list_max) {
-      if (error) *error = "workspace.list_min / list_width / list_max 顺序必须递增";
+      if (error) *error = i18n::T(i18n::S::kWorkspaceTokensListWidthsMustIncrease);
       return false;
     }
     if (candidate.segment_selected > candidate.segment_height - candidate.segment_inset * 2.0f) {
-      if (error) *error = "workspace.segment_selected 超出轨道内缩后的可用高度";
+      if (error) *error = i18n::T(i18n::S::kWorkspaceTokensSelectedSegmentExceedsTrack);
       return false;
     }
 
@@ -218,29 +219,29 @@ bool LoadWorkspaceTokens(const std::filesystem::path& tokens_path, WorkspaceToke
     return true;
   }
   if (!std::filesystem::is_regular_file(status)) {
-    if (error) *error = "tokens 路径不是常规文件";
+    if (error) *error = i18n::T(i18n::S::kWorkspaceTokensInvalidTokenFile);
     return false;
   }
   const auto size = std::filesystem::file_size(tokens_path, ec);
   if (ec) {
-    if (error) *error = "无法读取 tokens 文件大小";
+    if (error) *error = i18n::T(i18n::S::kWorkspaceTokensCannotReadTokenFileSize);
     return false;
   }
   constexpr uint64_t kMaxTokensBytes = 256ull * 1024ull;
   if (size > kMaxTokensBytes) {
-    if (error) *error = "tokens 文件超过 256 KiB 上限";
+    if (error) *error = i18n::T(i18n::S::kWorkspaceTokensTokenFileExceeds256Kib);
     return false;
   }
 
   std::ifstream stream(tokens_path, std::ios::binary);
   if (!stream) {
-    if (error) *error = "无法打开 tokens 文件";
+    if (error) *error = i18n::T(i18n::S::kWorkspaceTokensCannotOpenTokens);
     return false;
   }
   std::ostringstream buffer;
   buffer << stream.rdbuf();
   if (stream.bad()) {
-    if (error) *error = "读取 tokens 文件失败";
+    if (error) *error = i18n::T(i18n::S::kWorkspaceTokensCannotReadTokens);
     return false;
   }
 

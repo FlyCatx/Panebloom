@@ -1,3 +1,4 @@
+// 场景指令到 Direct2D 图元的绘制。主要接口为 Draw、DrawWithBackground、DrawWithMaskedBackground。
 #pragma once
 
 #include <windows.h>
@@ -13,8 +14,9 @@
 #include <unordered_map>
 
 #include "scene/scene.h"
-#include "ui/geometry.h"
-#include "ui/svg_icons.h"
+#include "geometry/geometry.h"
+#include "geometry/text_cache.h"
+#include "geometry/svg_icons.h"
 
 namespace dw::gfx {
 
@@ -67,8 +69,10 @@ class ScenePainter {
   std::map<uint32_t, Microsoft::WRL::ComPtr<ID2D1SolidColorBrush>> brushes_;
   ui::GeometryCache geometry_cache_;
   ui::SvgIconCache svg_icons_;
-  std::map<std::string, Microsoft::WRL::ComPtr<IDWriteTextFormat>> formats_;
-  std::map<std::string, Microsoft::WRL::ComPtr<IDWriteTextLayout>> layouts_;
+  using FormatKey = std::tuple<std::string, float, int>;
+  using LayoutKey = std::tuple<FormatKey, double, double, std::string, bool, bool, bool, std::string>;
+  std::map<FormatKey, Microsoft::WRL::ComPtr<IDWriteTextFormat>> formats_;
+  ui::TextCache<LayoutKey, 256> layouts_;
   std::map<std::string, Microsoft::WRL::ComPtr<ID2D1Bitmap>> images_;
   std::unordered_map<uint64_t, Microsoft::WRL::ComPtr<ID2D1Bitmap>> host_images_;
   Microsoft::WRL::ComPtr<ID2D1Layer> mask_layer_;

@@ -1,3 +1,4 @@
+// 桌面宿主查找与组件挂接。主要接口为 EnumDesktopWindows、DesktopLayer::FindDesktopHost、DesktopLayer::IconsVisible。
 #include "desktop/desktop_layer.h"
 
 #include <ole2.h>

@@ -38,6 +38,7 @@ struct WidgetDefinition {
 const std::vector<WidgetDefinition>& All();
 const WidgetDefinition* Find(config::WidgetType type);
 const WidgetDefinition* FindByName(const std::string& type_name);
+bool Preset(config::WidgetType type, const layout::Span& span);
 bool Supports(config::WidgetType type, const layout::Span& span);
 layout::Span DefaultSpan(config::WidgetType type);
 const char* CategoryName(Category category);

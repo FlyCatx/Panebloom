@@ -1,3 +1,4 @@
+// 路径校验和文件原子写入。主要接口为 FinalPathForExisting、Components、IsReservedName。
 #include "common/path.h"
 
 #include <windows.h>
@@ -251,10 +252,10 @@ bool WriteFileAtomic(const std::filesystem::path& path, const std::string& conte
   }
   const std::filesystem::path temporary =
       path.parent_path() /
-      (path.filename().wstring() + L".tmp." + std::to_wstring(GetCurrentProcessId()) +
+      (std::wstring(L".dw.tmp.") + std::to_wstring(GetCurrentProcessId()) +
        L"." + std::to_wstring(RandomUint64()));
   FILE* file = nullptr;
-  if (_wfopen_s(&file, temporary.c_str(), L"wb") != 0 || !file) {
+  if (_wfopen_s(&file, temporary.c_str(), L"wbx") != 0 || !file) {
     if (error) *error = "cannot create temporary file";
     return false;
   }

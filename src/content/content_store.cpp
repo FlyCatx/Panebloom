@@ -1,3 +1,5 @@
+// 笔记、清单和日程的统一存储。主要接口为 Opt、ReadString、ReadInt64。
+#include "i18n/localization.h"
 #include "content/content_store.h"
 
 #include <algorithm>
@@ -149,6 +151,7 @@ bool ParseNote(const cJSON* item, Note* note, std::string* error) {
   if (!ReadString(item, "folder_id", &note->folder_id, false, error) ||
       (!note->folder_id.empty() && !ValidId(note->folder_id))) return false;
   if (Opt(item, "pinned") && !ReadBool(item, "pinned", &note->pinned, error)) return false;
+  if (!ReadString(item, "rich_text", &note->rich_text, false, error) || note->rich_text.size() > 524288) return false;
   if (!ReadString(item, "line_styles", &note->line_styles, false, error) || !ValidStyles(note->line_styles)) return false;
   if (!ValidText(note->title, Store::kMaxNoteTitleBytes, true, error)) return false;
   if (!ValidText(note->body, Store::kMaxNoteBodyBytes, true, error)) return false;
@@ -171,6 +174,12 @@ bool ParseList(const cJSON* item, TaskList* list, std::string* error) {
   }
   if (!ReadString(item, "name", &list->name, true, error)) return false;
   if (!ValidText(list->name, Store::kMaxListNameBytes, false, error)) return false;
+  if (const auto* color=Opt(item,"color")) {
+    if (!cJSON_IsNumber(color) || color->valueint<0 || color->valueint>=12) return false;
+    list->style.color=color->valueint;
+  }
+  if (!ReadString(item,"icon",&list->style.icon,false,error) || list->style.icon.size()>64) return false;
+  list->style.shopping=cJSON_IsTrue(Opt(item,"shopping"));
   if (!ReadInt64(item, "created_at", &list->created_at, error) ||
       !ReadInt64(item, "updated_at", &list->updated_at, error) ||
       !ReadUInt64(item, "revision", &list->revision, error)) {
@@ -180,7 +189,10 @@ bool ParseList(const cJSON* item, TaskList* list, std::string* error) {
 }
 
 bool ValidDetails(const TaskDetails& details, std::string* error) {
+  calendar::Recurrence recurrence;
+  if(details.repeat.size()>128 || !calendar::ParseRecurrenceText(details.repeat,&recurrence))return false;
   return details.priority >= 0 && details.priority <= 3 &&
+         ValidText(details.tags,1024,true,error) && ValidText(details.location,512,true,error) &&
          ValidText(details.notes, 16384, true, error);
 }
 
@@ -211,7 +223,11 @@ bool ParseTask(const cJSON* item, Task* task, std::string* error) {
     if (!cJSON_IsNumber(priority) || priority->valuedouble != priority->valueint) return false;
     task->details.priority = priority->valueint;
   }
-  if (!ReadString(item, "notes", &task->details.notes, false, error) ||
+  task->details.flagged=cJSON_IsTrue(Opt(item,"flagged"));
+  if (!ReadString(item,"repeat",&task->details.repeat,false,error) ||
+      !ReadString(item,"tags",&task->details.tags,false,error) ||
+      !ReadString(item,"location",&task->details.location,false,error) ||
+      !ReadString(item, "notes", &task->details.notes, false, error) ||
       !ValidDetails(task->details, error)) return false;
   if (const auto* reminder = Opt(item, "reminder_minutes")) {
     if (!cJSON_IsNumber(reminder) || !std::isfinite(reminder->valuedouble) ||
@@ -263,7 +279,7 @@ bool ParseTrash(const cJSON* item, TrashEntry* entry, std::string* error) {
 
 std::string SerializeNote(const Note& note) {
   std::string out = "{\"id\":\"" + JsonEscape(note.id) + "\",\"title\":\"" +
-                    JsonEscape(note.title) + "\",\"body\":\"" + JsonEscape(note.body) + "\",\"line_styles\":\"" + note.line_styles +
+                    JsonEscape(note.title) + "\",\"rich_text\":\"" + JsonEscape(note.rich_text) + "\",\"body\":\"" + JsonEscape(note.body) + "\",\"line_styles\":\"" + note.line_styles +
                     "\",\"pinned\":" + (note.pinned ? "true" : "false") +
                     ",\"folder_id\":\"" + JsonEscape(note.folder_id) +
                     "\",\"created_at\":" + std::to_string(note.created_at) +
@@ -282,6 +298,9 @@ std::string SerializeNote(const Note& note) {
 
 std::string SerializeList(const TaskList& list) {
   return "{\"id\":\"" + JsonEscape(list.id) + "\",\"name\":\"" + JsonEscape(list.name) +
+         "\",\"color\":" + std::to_string(list.style.color) +
+         ",\"shopping\":" + (list.style.shopping?"true":"false") +
+         ",\"icon\":\"" + JsonEscape(list.style.icon) +
          "\",\"created_at\":" + std::to_string(list.created_at) +
          ",\"updated_at\":" + std::to_string(list.updated_at) +
          ",\"revision\":" + std::to_string(list.revision) + "}";
@@ -293,7 +312,11 @@ std::string SerializeTask(const Task& task) {
          "\",\"done\":" + (task.done ? "true" : "false") +
          ",\"sort\":" + std::to_string(task.sort) + ",\"due_date\":\"" +
          JsonEscape(task.due_date) + "\",\"priority\":" + std::to_string(task.details.priority) +
-         ",\"notes\":\"" + JsonEscape(task.details.notes) + "\",\"reminder_minutes\":" + std::to_string(task.reminder_minutes) + ",\"due_time\":\"" + task.due_time + "\",\"created_at\":" + std::to_string(task.created_at) +
+         ",\"flagged\":" + (task.details.flagged?"true":"false") +
+         ",\"repeat\":\"" + JsonEscape(task.details.repeat) +
+         "\",\"location\":\"" + JsonEscape(task.details.location) +
+         "\",\"tags\":\"" + JsonEscape(task.details.tags) +
+         "\",\"notes\":\"" + JsonEscape(task.details.notes) + "\",\"reminder_minutes\":" + std::to_string(task.reminder_minutes) + ",\"due_time\":\"" + task.due_time + "\",\"created_at\":" + std::to_string(task.created_at) +
          ",\"updated_at\":" + std::to_string(task.updated_at) +
          ",\"revision\":" + std::to_string(task.revision) + "}";
 }
@@ -688,7 +711,7 @@ Result Store::AttachFile(const std::string& id, uint64_t expected, const std::fi
   if (!loaded_ || read_only_) return Fail(ResultCode::kInvalid, "read-only");
   auto it = std::find_if(notes_.begin(), notes_.end(), [&](const auto& n) { return n.id == id; });
   if (it == notes_.end() || it->revision != expected) return Fail(ResultCode::kConflict, "note changed");
-  if (it->assets.size() >= 128) return Fail(ResultCode::kLimit, "附件数量已达上限");
+  if (it->assets.size() >= 128) return Fail(ResultCode::kLimit, i18n::T(i18n::S::kContentStoreAttachmentLimitReached));
   const auto root = path_.parent_path() / L"assets";
   std::string error;
   if (!path::EnsureDirectory(root, &error)) return Fail(ResultCode::kSaveFailed,error);
@@ -725,8 +748,8 @@ Result Store::AttachFile(const std::string& id, uint64_t expected, const std::fi
 Result Store::CreateFolder(const std::string& name, std::string* id) {
   std::string error;
   if (!loaded_ || read_only_ || folders_.size() >= 256 ||
-      !ValidText(name, kMaxListNameBytes, false, &error)) return Fail(ResultCode::kInvalid, "无效的文件夹");
-  for (const auto& folder : folders_) if (folder.name == name) return Fail(ResultCode::kConflict, "名称已存在");
+      !ValidText(name, kMaxListNameBytes, false, &error)) return Fail(ResultCode::kInvalid, i18n::T(i18n::S::kContentStoreInvalidFolder));
+  for (const auto& folder : folders_) if (folder.name == name) return Fail(ResultCode::kConflict, i18n::T(i18n::S::kContentStoreNameTaken));
   TaskList folder;
   folder.name = name;
   folder.id = NewId("folder-");
@@ -754,7 +777,8 @@ Result Store::OrganizeNote(const std::string& id, uint64_t expected, const std::
 }
 
 Result Store::CreateNote(const std::string& title, const std::string& body,
-                         std::string* id, const std::string& styles, const std::string& folder) {
+                         std::string* id, const std::string& styles, const std::string& folder, const std::string& rich) {
+  if (rich.size()>524288) return Fail(ResultCode::kInvalid,"rich text too large");
   if (!folder.empty() && std::none_of(folders_.begin(), folders_.end(),
       [&](const auto& f) {return f.id == folder;})) return Fail(ResultCode::kInvalid, "missing folder");
   if (!ValidStyles(styles)) return Fail(ResultCode::kInvalid, "invalid styles");
@@ -769,6 +793,7 @@ Result Store::CreateNote(const std::string& title, const std::string& body,
   note.title = title;
   note.body = body;
   note.line_styles = styles;
+  note.rich_text = rich;
   note.folder_id = folder;
   const int64_t now = NowUnixMs();
   note.created_at = now;
@@ -780,7 +805,8 @@ Result Store::CreateNote(const std::string& title, const std::string& body,
 }
 
 Result Store::UpdateNote(const std::string& id, uint64_t expected_revision,
-                         const std::string& title, const std::string& body, const std::string* styles) {
+                         const std::string& title, const std::string& body, const std::string* styles, const std::string* rich) {
+  if (rich && rich->size()>524288) return Fail(ResultCode::kInvalid,"rich text too large");
   if (styles && !ValidStyles(*styles)) return Fail(ResultCode::kInvalid, "invalid styles");
   if (!loaded_ || read_only_) return Fail(ResultCode::kInvalid, "content store is read-only");
   Note* note = nullptr;
@@ -797,6 +823,8 @@ Result Store::UpdateNote(const std::string& id, uint64_t expected_revision,
     return Fail(ResultCode::kLimit, error);
   }
   note->title = title;
+  if (rich) note->rich_text = *rich;
+  else if (body != note->body) note->rich_text.clear();
   note->body = body;
   if (styles) note->line_styles = *styles;
   note->updated_at = NowUnixMs();
@@ -822,7 +850,8 @@ Result Store::DeleteNote(const std::string& id) {
   return Fail(ResultCode::kNotFound, "note not found");
 }
 
-Result Store::CreateList(const std::string& name, std::string* id) {
+Result Store::CreateList(const std::string& name, std::string* id, const ListStyle& style) {
+  if (style.color<0 || style.color>=12 || style.icon.size()>64) return Fail(ResultCode::kInvalid,i18n::T(i18n::S::kContentStoreInvalidListStyle));
   if (!loaded_ || read_only_) return Fail(ResultCode::kInvalid, "content store is read-only");
   std::string error;
   if (!ValidText(name, kMaxListNameBytes, false, &error)) {
@@ -830,6 +859,7 @@ Result Store::CreateList(const std::string& name, std::string* id) {
   }
   TaskList list;
   list.id = NewId("list-");
+  list.style=style;
   list.name = name;
   const int64_t now = NowUnixMs();
   list.created_at = now;
@@ -894,7 +924,7 @@ Result Store::DeleteList(const std::string& id) {
 Result Store::CreateTask(const std::string& list_id, const std::string& title,
                          const std::string& due_date, std::string* id, const std::string& time, int reminder,
                          const TaskDetails& details) {
-  if (!ValidDetails(details, nullptr)) return Fail(ResultCode::kInvalid, "优先级无效或备注过长");
+  if (!ValidDetails(details, nullptr)) return Fail(ResultCode::kInvalid, i18n::T(i18n::S::kContentStoreInvalidPriorityOrNotesToo));
   if (reminder < -1 || reminder > 1440 || !ValidTime(due_date, time)) return Fail(ResultCode::kInvalid, "HH:MM");
   if (!loaded_ || read_only_) return Fail(ResultCode::kInvalid, "content store is read-only");
   if (!FindList(list_id)) return Fail(ResultCode::kNotFound, "list not found");
@@ -933,8 +963,8 @@ Result Store::CreateTask(const std::string& list_id, const std::string& title,
 Result Store::UpdateTask(const std::string& id, uint64_t expected_revision,
                          const std::string& title, const std::string& due_date, bool done, const std::string* time, int reminder,
                          const TaskDetails* details, const std::string* destination) {
-  if (destination && !FindList(*destination)) return Fail(ResultCode::kNotFound, "清单已删除");
-  if (details && !ValidDetails(*details, nullptr)) return Fail(ResultCode::kInvalid, "优先级无效或备注过长");
+  if (destination && !FindList(*destination)) return Fail(ResultCode::kNotFound, i18n::T(i18n::S::kContentStoreListDeleted));
+  if (details && !ValidDetails(*details, nullptr)) return Fail(ResultCode::kInvalid, i18n::T(i18n::S::kContentStoreInvalidPriorityOrNotesToo));
   if (reminder < -2 || reminder > 1440) return Fail(ResultCode::kInvalid, "invalid reminder");
   if (time && !ValidTime(due_date, *time)) return Fail(ResultCode::kInvalid, "HH:MM");
   if (!loaded_ || read_only_) return Fail(ResultCode::kInvalid, "content store is read-only");
@@ -978,6 +1008,19 @@ Result Store::SetTaskDone(const std::string& id, bool done) {
     if (candidate.id == id) task = &candidate;
   }
   if (!task) return Fail(ResultCode::kNotFound, "task not found");
+  // 单次完成推进到下一到期日；同一事务保留撤销记录，截止后正常完成。
+  if(done && !task->done && !task->details.repeat.empty()){
+    calendar::Date start{},next{};
+    calendar::Recurrence rule;
+    if(calendar::ParseDate(task->due_date,&start) &&
+       calendar::ParseRecurrenceText(task->details.repeat,&rule) &&
+       !rule.none() && calendar::NextOccurrence(rule,start,start,&next)){
+      auto details=task->details;
+      if(rule.count>0)--rule.count;
+      details.repeat=calendar::FormatRecurrenceText(rule);
+      return UpdateTask(id,task->revision,task->title,calendar::FormatDate(next),false,nullptr,-2,&details);
+    }
+  }
   return UpdateTask(id, task->revision, task->title, task->due_date, done);
 }
 
@@ -999,7 +1042,7 @@ Result Store::UndoTaskChange() {
       return Commit();
     }
   }
-  return Fail(ResultCode::kNotFound, "没有可撤销的任务操作");
+  return Fail(ResultCode::kNotFound, i18n::T(i18n::S::kContentStoreNothingToUndo));
 }
 
 Result Store::MoveTask(const std::string& id, int direction) {

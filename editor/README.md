@@ -5,7 +5,7 @@ separate process from the host:
 
 - It edits `widget.json` with an atomic temporary-file replacement and keeps a
   `.bak` copy.
-- It calls the real host (`desktop_widget.exe --validate`) for schema and
+- It calls the real host (`panebloom.exe --validate`) for schema and
   semantic validation, so editor and host cannot disagree silently.
 - It never writes `runtime-state.json`; the host's drag positions are stored
   separately and use revision-checked updates.

@@ -2,6 +2,7 @@
 // Poll 排空事件；停止通过原子标志与 generation 拒绝迟到回调。
 // 依赖：WinHTTP（TLS 校验默认开启）、Windows Credential Manager、严格 JSON。
 
+#include "i18n/localization.h"
 #include "ai/ai_service.h"
 
 #include <windows.h>
@@ -25,9 +26,17 @@ namespace {
 
 constexpr size_t kMaxBodyBytes = 8ull * 1024ull * 1024ull;
 constexpr size_t kMaxDeltaBytes = 4ull * 1024ull * 1024ull;
-constexpr size_t kMaxHistoryBytes = 4ull * 1024ull * 1024ull;
+// 回收站与活跃会话共用上限。读取和写入必须接受同样长度的流式回复。
+constexpr size_t kMaxHistoryBytes = 16ull * 1024ull * 1024ull;
 constexpr int kMaxConversations = 50;
 constexpr int kMaxMessages = 200;
+
+// JSON 字符串有字节上限，截断位置不能落在 UTF-8 续字节之间。
+std::string Utf8Prefix(const std::string& value, size_t limit) {
+  auto end = std::min(limit, value.size());
+  while (end && end < value.size() && (value[end] & 0xc0) == 0x80) --end;
+  return value.substr(0, end);
+}
 
 int64_t NowMs() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -192,27 +201,27 @@ std::string JsonString(const cJSON* object, const char* key) {
 
 bool ValidateConnection(const Connection& connection, std::string* error) {
   if (connection.id.empty() || connection.id.size() > 64) {
-    if (error) *error = "连接 ID 必须为 1..64 字节";
+    if (error) *error = i18n::T(i18n::S::kAiServiceConnectionIdMustBe1);
     return false;
   }
   for (char c : connection.id) {
     const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
                     (c >= '0' && c <= '9') || c == '-' || c == '_';
     if (!ok) {
-      if (error) *error = "连接 ID 只能包含字母、数字、下划线和连字符";
+      if (error) *error = i18n::T(i18n::S::kAiServiceUseLettersDigitsUnderscoresAnd);
       return false;
     }
   }
   if (connection.name.empty() || connection.name.size() > 96) {
-    if (error) *error = "连接名称必须为 1..96 字节";
+    if (error) *error = i18n::T(i18n::S::kAiServiceNameMustBe196);
     return false;
   }
   if (connection.protocol != "deepseek" && connection.protocol != "openai") {
-    if (error) *error = "协议适配器必须是 deepseek 或 openai";
+    if (error) *error = i18n::T(i18n::S::kAiServiceChooseDeepseekOrOpenai);
     return false;
   }
   if (connection.base_url.empty() || connection.base_url.size() > 2048) {
-    if (error) *error = "Base URL 必须为 1..2048 字节";
+    if (error) *error = i18n::T(i18n::S::kAiServiceBaseUrlMustBe1);
     return false;
   }
   std::wstring host;
@@ -222,28 +231,28 @@ bool ValidateConnection(const Connection& connection, std::string* error) {
   std::string url;
   if (!ResolveChatUrl(connection, &url, error)) return false;
   if (!ParseUrl(url, &host, &port, &path, &secure)) {
-    if (error) *error = "无法解析请求地址";
+    if (error) *error = i18n::T(i18n::S::kAiServiceInvalidRequestUrl);
     return false;
   }
   if (!secure && !IsLoopback(url)) {
-    if (error) *error = "远程连接必须使用 HTTPS；仅本机回环允许 HTTP";
+    if (error) *error = i18n::T(i18n::S::kAiServiceHttpsRequiredExceptForLocalhost);
     return false;
   }
   if (HasUserInfo(url)) {
-    if (error) *error = "URL 不能包含用户信息（user:pass@）";
+    if (error) *error = i18n::T(i18n::S::kAiServiceRemoveCredentialsFromUrl);
     return false;
   }
   if (!connection.chat_url.empty() && connection.chat_url.size() > 2048) {
-    if (error) *error = "Chat URL 过长";
+    if (error) *error = i18n::T(i18n::S::kAiServiceChatUrlTooLong);
     return false;
   }
   if (connection.model.size() > 200) {
-    if (error) *error = "模型 ID 过长";
+    if (error) *error = i18n::T(i18n::S::kAiServiceModelIdTooLong);
     return false;
   }
   if (connection.reasoning_effort != "" && connection.reasoning_effort != "low" &&
       connection.reasoning_effort != "medium" && connection.reasoning_effort != "high") {
-    if (error) *error = "思考强度必须是 low/medium/high 或留空";
+    if (error) *error = i18n::T(i18n::S::kAiServiceUseLowMediumHighOr);
     return false;
   }
   return true;
@@ -295,13 +304,13 @@ bool ResolveChatUrl(const Connection& connection, std::string* url, std::string*
   } else {
     while (!base.empty() && base.back() == '/') base.pop_back();
     if (base.empty()) {
-      if (error) *error = "Base URL 为空";
+      if (error) *error = i18n::T(i18n::S::kAiServiceMissingBaseUrl);
       return false;
     }
     *url = base + "/chat/completions";
   }
   if (url->empty()) {
-    if (error) *error = "请求地址为空";
+    if (error) *error = i18n::T(i18n::S::kAiServiceMissingUrl);
     return false;
   }
   return true;
@@ -320,14 +329,14 @@ bool ResolveModelsUrl(const Connection& connection, std::string* url, std::strin
     } else {
       while (!base.empty() && base.back() == '/') base.pop_back();
       if (base.empty()) {
-        if (error) *error = "Base URL 为空";
+        if (error) *error = i18n::T(i18n::S::kAiServiceMissingBaseUrl);
         return false;
       }
       *url = base + "/models";
     }
   }
   if (url->empty()) {
-    if (error) *error = "模型列表地址为空";
+    if (error) *error = i18n::T(i18n::S::kAiServiceMissingModelListUrl);
     return false;
   }
   return true;
@@ -358,12 +367,12 @@ bool ConfigStore::Load(const std::filesystem::path& data_dir, std::string* error
   if (!json::Document::Parse(text, json::Limits{}, &document, error)) return false;
   const cJSON* root = document.root();
   if (!cJSON_IsObject(root)) {
-    if (error) *error = "ai.json 必须是对象";
+    if (error) *error = i18n::T(i18n::S::kAiServiceInvalidAiJson);
     return false;
   }
   const cJSON* version = cJSON_GetObjectItemCaseSensitive(root, "version");
   if (!cJSON_IsNumber(version) || static_cast<int>(version->valuedouble) != 1) {
-    if (error) *error = "不支持的 AI 配置版本";
+    if (error) *error = i18n::T(i18n::S::kAiServiceUnsupportedAiConfigVersion);
     return false;
   }
   config_.default_connection = JsonString(root, "default_connection");
@@ -394,7 +403,7 @@ bool ConfigStore::Load(const std::filesystem::path& data_dir, std::string* error
       connection.revision = cJSON_IsNumber(rev) ? static_cast<uint64_t>(rev->valuedouble) : 1;
       std::string validation;
       if (!ValidateConnection(connection, &validation)) {
-        if (error) *error = "连接 " + connection.id + ": " + validation;
+        if (error) *error = i18n::T(i18n::S::kAiServiceConnection) + connection.id + ": " + validation;
         return false;
       }
       config_.connections.push_back(std::move(connection));
@@ -411,7 +420,7 @@ bool ConfigStore::Load(const std::filesystem::path& data_dir, std::string* error
 bool ConfigStore::Save(std::string* error) {
   cJSON* root = cJSON_CreateObject();
   if (!root) {
-    if (error) *error = "无法分配 AI 配置";
+    if (error) *error = i18n::T(i18n::S::kAiServiceCannotAllocateAiConfig);
     return false;
   }
   cJSON_AddNumberToObject(root, "version", 1);
@@ -463,15 +472,15 @@ bool ConfigStore::SetCredential(const Connection& connection, const std::string&
                                 std::string* error) {
   const std::string origin = ChatOrigin(connection);
   if (connection.id.empty() || origin.empty()) {
-    if (error) *error = "连接地址无效，无法绑定密钥";
+    if (error) *error = i18n::T(i18n::S::kAiServiceInvalidConnectionUrl);
     return false;
   }
   if (key.empty()) {
-    if (error) *error = "密钥为空";
+    if (error) *error = i18n::T(i18n::S::kAiServiceMissingKey);
     return false;
   }
   if (key.size() > 8192) {
-    if (error) *error = "密钥过长";
+    if (error) *error = i18n::T(i18n::S::kAiServiceKeyTooLong);
     return false;
   }
   const std::wstring target = CredentialTarget(origin, connection.id);
@@ -484,7 +493,7 @@ bool ConfigStore::SetCredential(const Connection& connection, const std::string&
   credential.Persist = CRED_PERSIST_LOCAL_MACHINE;
   credential.UserName = const_cast<LPWSTR>(L"DesktopWidget");
   if (!CredWriteW(&credential, 0)) {
-    if (error) *error = "无法写入 Windows 凭据管理器";
+    if (error) *error = i18n::T(i18n::S::kAiServiceCouldNotSaveToWindows);
     return false;
   }
   return true;
@@ -579,19 +588,19 @@ ProbeHttpResult PerformModelsProbe(const std::string& url, const std::string& ap
   INTERNET_PORT port = 0;
   bool secure = false;
   if (!ParseUrl(url, &host, &port, &path, &secure)) {
-    result.error = "无法解析模型地址";
+    result.error = i18n::T(i18n::S::kAiServiceInvalidModelUrl);
     return result;
   }
   HINTERNET session = WinHttpOpen(L"DesktopWidget/0.2", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
   if (!session) {
-    result.error = "无法初始化网络会话";
+    result.error = i18n::T(i18n::S::kAiServiceCannotStartNetworkSession);
     return result;
   }
   WinHttpSetTimeouts(session, 8000, 8000, 15000, 15000);
   HINTERNET connect = WinHttpConnect(session, host.c_str(), port, 0);
   if (!connect) {
-    result.error = "无法连接服务器";
+    result.error = i18n::T(i18n::S::kAiServiceCannotConnectToServer);
     WinHttpCloseHandle(session);
     return result;
   }
@@ -600,7 +609,7 @@ ProbeHttpResult PerformModelsProbe(const std::string& url, const std::string& ap
                                         WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
                                         flags);
   if (!handle) {
-    result.error = "无法创建请求";
+    result.error = i18n::T(i18n::S::kAiServiceCannotCreateRequest);
     WinHttpCloseHandle(connect);
     WinHttpCloseHandle(session);
     return result;
@@ -612,7 +621,7 @@ ProbeHttpResult PerformModelsProbe(const std::string& url, const std::string& ap
   }
   if (!WinHttpSendRequest(handle, headers.c_str(), static_cast<DWORD>(-1), nullptr, 0, 0, 0) ||
       !WinHttpReceiveResponse(handle, nullptr)) {
-    result.error = "网络请求失败 (" + std::to_string(GetLastError()) + ")";
+    result.error = i18n::T(i18n::S::kAiServiceNetworkRequestFailed) + std::to_string(GetLastError()) + ")";
     WinHttpCloseHandle(handle);
     WinHttpCloseHandle(connect);
     WinHttpCloseHandle(session);
@@ -629,7 +638,7 @@ ProbeHttpResult PerformModelsProbe(const std::string& url, const std::string& ap
     DWORD available = 0;
     if (!WinHttpQueryDataAvailable(handle, &available) || available == 0) break;
     if (body.size() + available > 1024 * 1024) {
-      result.error = "模型响应超过大小上限";
+      result.error = i18n::T(i18n::S::kAiServiceModelResponseTooLarge);
       break;
     }
     std::string chunk(available, '\0');
@@ -643,9 +652,9 @@ ProbeHttpResult PerformModelsProbe(const std::string& url, const std::string& ap
   if (!result.error.empty()) return result;
   if (status < 200 || status >= 300) {
     if (status == 401) {
-      result.error = "认证失败 (401)";
+      result.error = i18n::T(i18n::S::kAiServiceAuthenticationFailed401);
     } else if (status == 403) {
-      result.error = "无权限 (403)";
+      result.error = i18n::T(i18n::S::kAiServiceAccessDenied403);
     } else {
       result.error = "HTTP " + std::to_string(status);
     }
@@ -654,7 +663,7 @@ ProbeHttpResult PerformModelsProbe(const std::string& url, const std::string& ap
   json::Document document;
   std::string parse_error;
   if (!json::Document::Parse(body, json::Limits{}, &document, &parse_error)) {
-    result.error = "模型响应不是合法 JSON";
+    result.error = i18n::T(i18n::S::kAiServiceInvalidModelJson);
     return result;
   }
   const cJSON* data =
@@ -682,19 +691,19 @@ HttpResult PerformStreaming(const HttpRequest& request, const std::shared_ptr<Se
   INTERNET_PORT port = 0;
   bool secure = false;
   if (!ParseUrl(request.url, &host, &port, &path, &secure)) {
-    result.error = "无法解析请求地址";
+    result.error = i18n::T(i18n::S::kAiServiceInvalidRequestUrl);
     return result;
   }
   HINTERNET session = WinHttpOpen(L"DesktopWidget/0.2", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
   if (!session) {
-    result.error = "无法初始化网络会话";
+    result.error = i18n::T(i18n::S::kAiServiceCannotStartNetworkSession);
     return result;
   }
   WinHttpSetTimeouts(session, 10000, 10000, 30000, 30000);
   HINTERNET connect = WinHttpConnect(session, host.c_str(), port, 0);
   if (!connect) {
-    result.error = "无法连接服务器";
+    result.error = i18n::T(i18n::S::kAiServiceCannotConnectToServer);
     WinHttpCloseHandle(session);
     return result;
   }
@@ -702,7 +711,7 @@ HttpResult PerformStreaming(const HttpRequest& request, const std::shared_ptr<Se
   HINTERNET handle = WinHttpOpenRequest(connect, L"POST", path.c_str(), nullptr,
                                         WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
   if (!handle) {
-    result.error = "无法创建请求";
+    result.error = i18n::T(i18n::S::kAiServiceCannotCreateRequest);
     WinHttpCloseHandle(connect);
     WinHttpCloseHandle(session);
     return result;
@@ -718,7 +727,7 @@ HttpResult PerformStreaming(const HttpRequest& request, const std::shared_ptr<Se
                           static_cast<DWORD>(request.body.size()), 0) ||
       !WinHttpReceiveResponse(handle, nullptr)) {
     const DWORD error = GetLastError();
-    result.error = "网络请求失败 (" + std::to_string(error) + ")";
+    result.error = i18n::T(i18n::S::kAiServiceNetworkRequestFailed) + std::to_string(error) + ")";
     WinHttpCloseHandle(handle);
     WinHttpCloseHandle(connect);
     WinHttpCloseHandle(session);
@@ -743,9 +752,9 @@ HttpResult PerformStreaming(const HttpRequest& request, const std::shared_ptr<Se
     WinHttpCloseHandle(connect);
     WinHttpCloseHandle(session);
     if (status == 401) {
-      result.error = "认证失败 (401)";
+      result.error = i18n::T(i18n::S::kAiServiceAuthenticationFailed401);
     } else if (status == 403) {
-      result.error = "无权限 (403)";
+      result.error = i18n::T(i18n::S::kAiServiceAccessDenied403);
     } else {
       result.error = "HTTP " + std::to_string(status);
     }
@@ -763,7 +772,7 @@ HttpResult PerformStreaming(const HttpRequest& request, const std::shared_ptr<Se
       if (!WinHttpQueryDataAvailable(handle, &available)) break;
       if (available == 0) break;
       if (body.size() + available > kMaxBodyBytes) {
-        result.error = "响应超过大小上限";
+        result.error = i18n::T(i18n::S::kAiServiceResponseTooLarge);
         break;
       }
       std::string chunk(available, '\0');
@@ -779,7 +788,7 @@ HttpResult PerformStreaming(const HttpRequest& request, const std::shared_ptr<Se
     json::Document document;
     std::string parse_error;
     if (!json::Document::Parse(body, json::Limits{}, &document, &parse_error)) {
-      result.error = "响应不是有效 JSON: " + parse_error;
+      result.error = i18n::T(i18n::S::kAiServiceInvalidJsonResponse) + parse_error;
       return result;
     }
     const cJSON* choices = cJSON_GetObjectItemCaseSensitive(document.root(), "choices");
@@ -801,7 +810,7 @@ HttpResult PerformStreaming(const HttpRequest& request, const std::shared_ptr<Se
           error ? cJSON_GetObjectItemCaseSensitive(error, "message") : nullptr;
       result.error = cJSON_IsString(message_text) && message_text->valuestring
                          ? message_text->valuestring
-                         : "响应缺少回答内容";
+                         : i18n::T(i18n::S::kAiServiceMissingResponseText);
       return result;
     }
     result.ok = true;
@@ -827,7 +836,7 @@ HttpResult PerformStreaming(const HttpRequest& request, const std::shared_ptr<Se
       if (cJSON_IsString(message) && message->valuestring) {
         parse_error = message->valuestring;
       } else {
-        parse_error = "服务返回错误";
+        parse_error = i18n::T(i18n::S::kAiServiceServiceError);
       }
       return;
     }
@@ -858,24 +867,24 @@ HttpResult PerformStreaming(const HttpRequest& request, const std::shared_ptr<Se
     if (std::chrono::duration_cast<std::chrono::seconds>(
             std::chrono::steady_clock::now() - started)
             .count() > 180) {
-      result.error = "响应超时";
+      result.error = i18n::T(i18n::S::kAiServiceResponseTimedOut);
       break;
     }
     DWORD available = 0;
     if (!WinHttpQueryDataAvailable(handle, &available)) {
-      result.error = "读取响应失败 (" + std::to_string(GetLastError()) + ")";
+      result.error = i18n::T(i18n::S::kAiServiceReadFailed) + std::to_string(GetLastError()) + ")";
       break;
     }
     if (available == 0) break;
     std::string chunk(available, '\0');
     DWORD read = 0;
     if (!WinHttpReadData(handle, chunk.data(), available, &read)) {
-      result.error = "读取响应失败 (" + std::to_string(GetLastError()) + ")";
+      result.error = i18n::T(i18n::S::kAiServiceReadFailed) + std::to_string(GetLastError()) + ")";
       break;
     }
     if (read == 0) break;
     if (!framer.Feed(chunk.data(), read)) {
-      result.error = "SSE 帧超过大小上限";
+      result.error = i18n::T(i18n::S::kAiServiceSseFrameTooLarge);
       break;
     }
     if (finished) break;
@@ -888,7 +897,7 @@ HttpResult PerformStreaming(const HttpRequest& request, const std::shared_ptr<Se
   if (result.cancelled) return result;
   if (!result.error.empty()) return result;
   if (!finished) {
-    result.error = "流在完成标记前中断";
+    result.error = i18n::T(i18n::S::kAiServiceStreamEndedPrematurely);
     return result;
   }
   result.ok = true;
@@ -947,11 +956,11 @@ ProbeHttpResult PerformChatProbe(const HttpRequest& request, int64_t* duration_m
   }
   result.status = http.status;
   if (!http.ok) {
-    result.error = http.error.empty() ? "真实响应测试失败" : http.error;
+    result.error = http.error.empty() ? i18n::T(i18n::S::kAiServiceResponseTestFailed) : http.error;
     return result;
   }
   if (answer.empty()) {
-    result.error = "响应测试成功建立连接，但回答为空";
+    result.error = i18n::T(i18n::S::kAiServiceConnectedButReceivedNoText);
     return result;
   }
   result.ok = true;
@@ -983,53 +992,60 @@ bool Service::Load(const std::filesystem::path& data_dir, std::string* error) {
 
 bool Service::LoadHistory(std::string* error) {
   conversations_.clear();
+  deleted_.clear();
   if (!std::filesystem::exists(history_path_)) return true;
   std::string text;
   if (!path::ReadFileToString(history_path_, kMaxHistoryBytes, &text, error)) return false;
   json::Document document;
-  if (!json::Document::Parse(text, json::Limits{}, &document, error)) return false;
+  json::Limits limits;
+  limits.max_bytes = kMaxHistoryBytes;
+  limits.max_string_bytes = kMaxDeltaBytes;
+  if (!json::Document::Parse(text, limits, &document, error)) return false;
   const cJSON* root = document.root();
   if (!cJSON_IsObject(root)) {
-    if (error) *error = "ai-history.json 必须是对象";
+    if (error) *error = i18n::T(i18n::S::kAiServiceInvalidAiHistoryJson);
     return false;
   }
-  const cJSON* conversations = cJSON_GetObjectItemCaseSensitive(root, "conversations");
-  if (!conversations || !cJSON_IsArray(conversations)) return true;
-  const int count = std::min(cJSON_GetArraySize(conversations), kMaxConversations);
-  for (int i = 0; i < count; ++i) {
-    const cJSON* item = cJSON_GetArrayItem(conversations, i);
-    Conversation conversation;
-    conversation.id = JsonString(item, "id");
-    conversation.title = JsonString(item, "title");
-    conversation.connection_id = JsonString(item, "connection_id");
-    conversation.model = JsonString(item, "model");
-    conversation.draft = JsonString(item, "draft");
-    const cJSON* updated = cJSON_GetObjectItemCaseSensitive(item, "updated_ms");
-    conversation.updated_ms = cJSON_IsNumber(updated) ? static_cast<int64_t>(updated->valuedouble) : 0;
-    if (conversation.id.empty()) continue;
-    const cJSON* messages = cJSON_GetObjectItemCaseSensitive(item, "messages");
-    if (messages && cJSON_IsArray(messages)) {
-      const int message_count = std::min(cJSON_GetArraySize(messages), kMaxMessages);
-      for (int m = 0; m < message_count; ++m) {
-        const cJSON* message_item = cJSON_GetArrayItem(messages, m);
-        Message message;
-        message.id = JsonString(message_item, "id");
-        message.role = JsonString(message_item, "role");
-        message.content = JsonString(message_item, "content");
-        const cJSON* created = cJSON_GetObjectItemCaseSensitive(message_item, "created_ms");
-        message.created_ms = cJSON_IsNumber(created) ? static_cast<int64_t>(created->valuedouble) : 0;
-        const cJSON* is_error = cJSON_GetObjectItemCaseSensitive(message_item, "error");
-        message.error = is_error && cJSON_IsTrue(is_error);
-        if (message.content.size() > 256 * 1024) message.content.resize(256 * 1024);
-        conversation.messages.push_back(std::move(message));
+  auto read = [&](const char* key, std::vector<Conversation>& destination) {
+    const cJSON* conversations = cJSON_GetObjectItemCaseSensitive(root, key);
+    if (!conversations || !cJSON_IsArray(conversations)) return;
+    for (auto* item = conversations->child; item; item = item->next) {
+      Conversation conversation;
+      conversation.id = JsonString(item, "id");
+      conversation.title = JsonString(item, "title");
+      conversation.connection_id = JsonString(item, "connection_id");
+      conversation.model = JsonString(item, "model");
+      conversation.draft = JsonString(item, "draft");
+      const cJSON* updated = cJSON_GetObjectItemCaseSensitive(item, "updated_ms");
+      conversation.updated_ms =
+          cJSON_IsNumber(updated) ? static_cast<int64_t>(updated->valuedouble) : 0;
+      if (conversation.id.empty()) continue;
+      const cJSON* messages = cJSON_GetObjectItemCaseSensitive(item, "messages");
+      if (messages && cJSON_IsArray(messages)) {
+        const int message_count = std::min(cJSON_GetArraySize(messages), kMaxMessages);
+        for (int m = 0; m < message_count; ++m) {
+          const cJSON* message_item = cJSON_GetArrayItem(messages, m);
+          Message message;
+          message.id = JsonString(message_item, "id");
+          message.role = JsonString(message_item, "role");
+          message.content = JsonString(message_item, "content");
+          const cJSON* created = cJSON_GetObjectItemCaseSensitive(message_item, "created_ms");
+          message.created_ms =
+              cJSON_IsNumber(created) ? static_cast<int64_t>(created->valuedouble) : 0;
+          const cJSON* is_error = cJSON_GetObjectItemCaseSensitive(message_item, "error");
+          message.error = is_error && cJSON_IsTrue(is_error);
+          conversation.messages.push_back(std::move(message));
+        }
       }
+      destination.push_back(std::move(conversation));
     }
-    conversations_.push_back(std::move(conversation));
-  }
+  };
+  read("conversations", conversations_);
+  read("deleted", deleted_);
   return true;
 }
 
-void Service::CommitHistory() {
+bool Service::CommitHistory() {
   while (static_cast<int>(conversations_.size()) > kMaxConversations) {
     conversations_.erase(conversations_.begin());
   }
@@ -1039,33 +1055,38 @@ void Service::CommitHistory() {
     }
   }
   cJSON* root = cJSON_CreateObject();
-  if (!root) return;
+  if (!root) return false;
   cJSON_AddNumberToObject(root, "version", 1);
-  cJSON* conversations = cJSON_AddArrayToObject(root, "conversations");
-  for (const Conversation& conversation : conversations_) {
-    cJSON* item = cJSON_CreateObject();
-    cJSON_AddStringToObject(item, "id", conversation.id.c_str());
-    cJSON_AddStringToObject(item, "title", conversation.title.c_str());
-    cJSON_AddStringToObject(item, "connection_id", conversation.connection_id.c_str());
-    cJSON_AddStringToObject(item, "model", conversation.model.c_str());
-    cJSON_AddStringToObject(item, "draft", conversation.draft.c_str());
-    cJSON_AddNumberToObject(item, "updated_ms", static_cast<double>(conversation.updated_ms));
-    cJSON* messages = cJSON_AddArrayToObject(item, "messages");
-    for (const Message& message : conversation.messages) {
-      cJSON* message_item = cJSON_CreateObject();
-      cJSON_AddStringToObject(message_item, "id", message.id.c_str());
-      cJSON_AddStringToObject(message_item, "role", message.role.c_str());
-      cJSON_AddStringToObject(message_item, "content", message.content.c_str());
-      cJSON_AddNumberToObject(message_item, "created_ms",
-                              static_cast<double>(message.created_ms));
-      cJSON_AddBoolToObject(message_item, "error", message.error);
-      cJSON_AddItemToArray(messages, message_item);
+  auto write = [&](const char* key, const std::vector<Conversation>& chats) {
+    cJSON* conversations = cJSON_AddArrayToObject(root, key);
+    for (const Conversation& conversation : chats) {
+      cJSON* item = cJSON_CreateObject();
+      cJSON_AddStringToObject(item, "id", conversation.id.c_str());
+      cJSON_AddStringToObject(item, "title", conversation.title.c_str());
+      cJSON_AddStringToObject(item, "connection_id", conversation.connection_id.c_str());
+      cJSON_AddStringToObject(item, "model", conversation.model.c_str());
+      cJSON_AddStringToObject(item, "draft", conversation.draft.c_str());
+      cJSON_AddNumberToObject(item, "updated_ms", static_cast<double>(conversation.updated_ms));
+      cJSON* messages = cJSON_AddArrayToObject(item, "messages");
+      for (const Message& message : conversation.messages) {
+        cJSON* message_item = cJSON_CreateObject();
+        cJSON_AddStringToObject(message_item, "id", message.id.c_str());
+        cJSON_AddStringToObject(message_item, "role", message.role.c_str());
+        cJSON_AddStringToObject(message_item, "content", message.content.c_str());
+        cJSON_AddNumberToObject(message_item, "created_ms",
+                                static_cast<double>(message.created_ms));
+        cJSON_AddBoolToObject(message_item, "error", message.error);
+        cJSON_AddItemToArray(messages, message_item);
+      }
+      cJSON_AddItemToArray(conversations, item);
     }
-    cJSON_AddItemToArray(conversations, item);
-  }
+  };
+  write("conversations", conversations_);
+  write("deleted", deleted_);
   const std::string text = json::PrintUnformatted(root);
   cJSON_Delete(root);
-  path::WriteFileAtomic(history_path_, text, nullptr);
+  return !text.empty() && text.size() <= kMaxHistoryBytes &&
+         path::WriteFileAtomic(history_path_, text, nullptr);
 }
 
 Conversation* Service::FindConversation(const std::string& id) {
@@ -1098,19 +1119,47 @@ std::string Service::NewConversation(const std::string& connection_id) {
   return conversations_.back().id;
 }
 
-void Service::DeleteConversation(const std::string& id) {
-  conversations_.erase(
-      std::remove_if(conversations_.begin(), conversations_.end(),
-                     [&](const Conversation& conversation) { return conversation.id == id; }),
-      conversations_.end());
-  CommitHistory();
+// 两个列表共用一个原子文件。写入失败时恢复原顺序，取消的请求不能复活。
+bool Service::UpdateHistory(const std::string& id, HistoryAction action, std::string* error) {
+  if (error) *error = i18n::T(i18n::S::kChatMoveFailed);
+  if (action == HistoryAction::Restore && conversations_.size() >= kMaxConversations) {
+    if (error) *error = i18n::T(i18n::S::kChatRestoreFull);
+    return false;
+  }
+  auto& from = action == HistoryAction::Delete ? conversations_ : deleted_;
+  auto& to = action == HistoryAction::Delete ? deleted_ : conversations_;
+  auto it = std::find_if(from.begin(), from.end(),
+                         [&](const Conversation& chat) { return chat.id == id; });
+  if (it == from.end()) return false;
+  const auto key = it->id;
+  if (action == HistoryAction::Delete) StopConversation(key);
+  const auto index = it - from.begin();
+  Conversation chat = std::move(*it);
+  from.erase(it);
+  const bool moving = action != HistoryAction::Purge;
+  if (moving) to.push_back(std::move(chat));
+  if (!CommitHistory()) {
+    if (moving) {
+      chat = std::move(to.back());
+      to.pop_back();
+    }
+    from.insert(from.begin() + index, std::move(chat));
+    return false;
+  }
+  if (action == HistoryAction::Delete && state_.conversation_id == key) {
+    if (worker_.joinable() && state_.status == ChatStatus::kCancelled) worker_.detach();
+    active_request_id_.clear();
+    state_ = {};
+  }
+  if (error) error->clear();
   if (on_change_) on_change_();
+  return true;
 }
 
 void Service::SetDraft(const std::string& id, const std::string& draft) {
   Conversation* conversation = FindConversation(id);
   if (!conversation) return;
-  conversation->draft = draft.substr(0, 32 * 1024);
+  conversation->draft = Utf8Prefix(draft, 32 * 1024);
 }
 
 bool Service::busy() const {
@@ -1127,7 +1176,7 @@ bool Service::StartProbe(const std::string& connection_id, std::string* error,
   {
     std::lock_guard<std::mutex> lock(probe_mutex_);
     if (probe_.running) {
-      if (error) *error = "连接测试正在进行";
+      if (error) *error = i18n::T(i18n::S::kAiServiceTestingConnection);
       return false;
     }
   }
@@ -1137,7 +1186,7 @@ bool Service::StartProbe(const std::string& connection_id, std::string* error,
     if (candidate.id == connection_id) connection = &candidate;
   }
   if (!connection) {
-    if (error) *error = "连接不存在";
+    if (error) *error = i18n::T(i18n::S::kAiServiceConnectionNotFound);
     return false;
   }
   const uint64_t profile_revision = connection->revision;
@@ -1146,7 +1195,7 @@ bool Service::StartProbe(const std::string& connection_id, std::string* error,
   bool auth = connection->auth;
   std::string key = auth ? config_store_.ReadCredential(*connection) : std::string();
   if (auth && key.empty()) {
-    if (error) *error = "该连接尚未配置 API 密钥";
+    if (error) *error = i18n::T(i18n::S::kAiServiceSetAnApiKeyFirst);
     return false;
   }
   std::string body;
@@ -1162,7 +1211,7 @@ bool Service::StartProbe(const std::string& connection_id, std::string* error,
     }
   } else {
     if (connection->model.empty()) {
-      if (error) *error = "请先填写模型 ID";
+      if (error) *error = i18n::T(i18n::S::kAiServiceEnterAModelId);
       return false;
     }
     if (!ResolveChatUrl(*connection, &url, error)) return false;
@@ -1216,13 +1265,13 @@ bool Service::StartProbe(const std::string& connection_id, std::string* error,
         probe_.models = result.models;
         if (result.ok) {
           if (kind == ProbeState::Kind::kModels) {
-            probe_.message = "模型列表成功，" + std::to_string(result.models.size()) + " 个模型";
+            probe_.message = i18n::T(i18n::S::kAiServiceFound) + std::to_string(result.models.size()) + i18n::T(i18n::S::kAiServiceModels);
           } else {
-            probe_.message = "真实响应成功，" + std::to_string(duration_ms) + " ms" +
+            probe_.message = i18n::T(i18n::S::kAiServiceResponseReceived) + std::to_string(duration_ms) + " ms" +
                              (result.answer.empty() ? std::string() : " · " + result.answer);
           }
         } else {
-          probe_.message = result.error.empty() ? "连接失败" : result.error;
+          probe_.message = result.error.empty() ? i18n::T(i18n::S::kAiServiceConnectionFailed) : result.error;
         }
       }
       if (on_change_) on_change_();
@@ -1230,7 +1279,7 @@ bool Service::StartProbe(const std::string& connection_id, std::string* error,
   } catch (...) {
     std::lock_guard<std::mutex> lock(probe_mutex_);
     probe_.running = false;
-    probe_.message = "无法启动连接测试线程";
+    probe_.message = i18n::T(i18n::S::kAiServiceCannotStartTestThread);
     if (error) *error = probe_.message;
     return false;
   }
@@ -1241,17 +1290,17 @@ bool Service::StartProbe(const std::string& connection_id, std::string* error,
 bool Service::Send(const std::string& conversation_id, const std::string& text,
                    std::string* error) {
   if (busy()) {
-    if (error) *error = "已有回答正在生成";
+    if (error) *error = i18n::T(i18n::S::kAiServiceAlreadyGenerating);
     return false;
   }
   Conversation* conversation = FindConversation(conversation_id);
   if (!conversation) {
-    if (error) *error = "会话不存在";
+    if (error) *error = i18n::T(i18n::S::kAiServiceChatNotFound);
     return false;
   }
   const std::string trimmed = Trim(text);
   if (trimmed.empty()) {
-    if (error) *error = "消息为空";
+    if (error) *error = i18n::T(i18n::S::kAiServiceEmptyMessage);
     return false;
   }
   const Connection* connection = nullptr;
@@ -1259,18 +1308,18 @@ bool Service::Send(const std::string& conversation_id, const std::string& text,
     if (item.id == conversation->connection_id) connection = &item;
   }
   if (!connection) {
-    if (error) *error = "会话没有有效的模型连接";
+    if (error) *error = i18n::T(i18n::S::kAiServiceInvalidModelConnection);
     return false;
   }
   const std::string key =
       connection->auth ? config_store_.ReadCredential(*connection) : std::string();
   if (connection->auth && key.empty()) {
-    if (error) *error = "未配置 API 密钥";
+    if (error) *error = i18n::T(i18n::S::kAiServiceMissingApiKey);
     return false;
   }
   if (conversation->model.empty()) conversation->model = connection->model;
   if (conversation->model.empty()) {
-    if (error) *error = "未选择模型";
+    if (error) *error = i18n::T(i18n::S::kAiServiceNoModelSelected);
     return false;
   }
   std::string url;
@@ -1282,7 +1331,7 @@ bool Service::Send(const std::string& conversation_id, const std::string& text,
     else worker_.join();
   }
   if (conversation->title.empty()) {
-    conversation->title = trimmed.substr(0, 80);
+    conversation->title = Utf8Prefix(trimmed, 80);
   }
   Message user;
   user.id = "msg-" + std::to_string(NowMs()) + "-u";
@@ -1328,10 +1377,10 @@ bool Service::Send(const std::string& conversation_id, const std::string& text,
     event.request_id = request_id;
     if (result.cancelled || stop->load()) {
       event.type = Events::Type::kFailed;
-      event.error = "已停止";
+      event.error = i18n::T(i18n::S::kAiStateCancelled);
     } else if (!result.ok) {
       event.type = Events::Type::kFailed;
-      event.error = result.error.empty() ? "请求失败" : result.error;
+      event.error = result.error.empty() ? i18n::T(i18n::S::kAiServiceRequestFailed) : result.error;
     } else {
       event.type = Events::Type::kComplete;
     }
@@ -1350,7 +1399,7 @@ void Service::Stop() {
   if (conversation && !conversation->messages.empty()) {
     Message& last = conversation->messages.back();
     if (last.role == "assistant" && last.content.empty()) {
-      last.content = "（已停止，未收到内容）";
+      last.content = i18n::T(i18n::S::kAiServiceStoppedWithoutResponse);
     }
   }
   CommitHistory();
@@ -1375,8 +1424,12 @@ void Service::Poll() {
     if (event.type == Events::Type::kDelta) {
       if (last.content.size() + event.text.size() > kMaxDeltaBytes) {
         state_.status = ChatStatus::kFailed;
-        state_.error = "回答超过大小上限";
+        state_.error = i18n::T(i18n::S::kAiServiceResponseTooLarge2);
         last.error = true;
+        if (request_stop_) request_stop_->store(true);
+        active_request_id_.clear();
+        if (worker_.joinable()) worker_.detach();
+        changed = true;
         break;
       }
       last.content += event.text;
@@ -1386,7 +1439,7 @@ void Service::Poll() {
       state_.status = ChatStatus::kCompleted;
       if (last.content.empty()) {
         state_.status = ChatStatus::kFailed;
-        state_.error = "服务返回空回答";
+        state_.error = i18n::T(i18n::S::kAiServiceEmptyResponse);
         last.error = true;
       }
       conversation->updated_ms = NowMs();
@@ -1396,7 +1449,7 @@ void Service::Poll() {
     } else if (event.type == Events::Type::kFailed) {
       state_.status = ChatStatus::kFailed;
       state_.error = event.error;
-      if (event.error == "已停止") state_.status = ChatStatus::kCancelled;
+      if (event.error == i18n::T(i18n::S::kAiStateCancelled)) state_.status = ChatStatus::kCancelled;
       if (last.content.empty()) last.error = true;
       CommitHistory();
       changed = true;

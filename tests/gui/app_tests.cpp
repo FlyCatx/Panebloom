@@ -107,7 +107,7 @@ void WriteTheme(const std::filesystem::path& directory) {
                         nullptr);
 }
 
-void WriteConfig(const std::filesystem::path& directory, int widget_count) {
+void WriteConfig(const std::filesystem::path& directory, int widget_count, bool fixed_style = false) {
   std::string json = "{\"schema_version\":1,\"theme\":\"theme.json\",\"widgets\":[";
   for (int i = 0; i < widget_count; ++i) {
     if (i) json += ",";
@@ -116,6 +116,7 @@ void WriteConfig(const std::filesystem::path& directory, int widget_count) {
             "\"offset\":{\"x\":" + std::to_string(100 + i * 20) + ",\"y\":120}," +
             "\"size\":{\"width\":240,\"height\":100},\"layer\":\"overlay\"," +
             "\"topmost\":true,\"input\":\"drag\",\"draggable\":true,\"max_fps\":1," +
+            (fixed_style ? "\"card_style\":\"color\"," : "") +
             "\"settings\":{\"text\":\"app test " + std::to_string(i) +
             "\",\"font_size\":16}}";
   }
@@ -154,7 +155,7 @@ int DiagnosticsPresents(const std::filesystem::path& path, const char* widget_id
 std::string ReadLog(const std::filesystem::path& data_dir) {
   std::string content;
   std::string error;
-  path::ReadFileToString(data_dir / L"logs" / L"desktop_widget.log", 4 * 1024 * 1024, &content,
+  path::ReadFileToString(data_dir / L"logs" / L"panebloom.log", 4 * 1024 * 1024, &content,
                          &error);
   return content;
 }
@@ -212,7 +213,8 @@ TEST_CASE(AppStartsRendersStaticWidgetOnceAndExits) {
   std::filesystem::remove_all(work, ec);
   path::EnsureDirectory(work / L"config", nullptr);
   WriteTheme(work / L"config");
-  WriteConfig(work / L"config", 1);
+  // 固定全彩样式，避免外部窗口切换造成自动样式的合法重绘。其他场景仍测默认值。
+  WriteConfig(work / L"config", 1, true);
   const std::filesystem::path diagnostics = work / L"diagnostics.json";
   std::vector<std::wstring> arguments = AppArguments(work / L"config", work / L"data", diagnostics);
   arguments.push_back(L"--exit-after");
@@ -220,7 +222,7 @@ TEST_CASE(AppStartsRendersStaticWidgetOnceAndExits) {
   arguments.push_back(L"--no-live-wallpaper");
   Child child;
   std::string error;
-  CHECK(Spawn(BinDir() / L"desktop_widget.exe", arguments, &child, &error));
+  CHECK(Spawn(BinDir() / L"panebloom.exe", arguments, &child, &error));
   const int exit_code = WaitChild(&child, 15000, &error);
   CHECK_EQ(exit_code, 0);
   CHECK_EQ(DiagnosticsWindowCount(diagnostics), 1);
@@ -244,7 +246,7 @@ TEST_CASE(AppUiSelfTestEditsLinksList) {
   arguments.push_back(L"--ui-self-test");
   Child child;
   std::string error;
-  CHECK(Spawn(BinDir() / L"desktop_widget.exe", arguments, &child, &error));
+  CHECK(Spawn(BinDir() / L"dw_acceptance_host.exe", arguments, &child, &error));
   const int exit_code = WaitChild(&child, 25000, &error);
   CHECK_EQ(exit_code, 0);
   const std::string log = ReadLog(work / L"data");
@@ -275,7 +277,7 @@ TEST_CASE(AppDisplayChangeReflowKeepsWindows) {
   arguments.push_back(L"7000");
   Child child;
   std::string error;
-  CHECK(Spawn(BinDir() / L"desktop_widget.exe", arguments, &child, &error));
+  CHECK(Spawn(BinDir() / L"panebloom.exe", arguments, &child, &error));
   std::this_thread::sleep_for(std::chrono::milliseconds(2200));
   HWND host = FindAppHostWindow(child.info.dwProcessId);
   CHECK(host != nullptr);
@@ -305,7 +307,7 @@ TEST_CASE(AppSessionLockAndUnlockPauseRendering) {
   arguments.push_back(L"7000");
   Child child;
   std::string error;
-  CHECK(Spawn(BinDir() / L"desktop_widget.exe", arguments, &child, &error));
+  CHECK(Spawn(BinDir() / L"panebloom.exe", arguments, &child, &error));
   std::this_thread::sleep_for(std::chrono::milliseconds(2000));
   HWND host = FindAppHostWindow(child.info.dwProcessId);
   CHECK(host != nullptr);
@@ -335,7 +337,7 @@ TEST_CASE(AppReloadsValidConfigAndRejectsInvalidCandidate) {
   arguments.push_back(L"8000");
   Child child;
   std::string error;
-  CHECK(Spawn(BinDir() / L"desktop_widget.exe", arguments, &child, &error));
+  CHECK(Spawn(BinDir() / L"panebloom.exe", arguments, &child, &error));
   std::this_thread::sleep_for(std::chrono::milliseconds(1800));
   WriteConfig(work / L"config", 2);
   std::this_thread::sleep_for(std::chrono::milliseconds(2200));
@@ -364,7 +366,7 @@ TEST_CASE(AppControlledGpuRebuildRestoresWindows) {
   arguments.push_back(L"5000");
   Child child;
   std::string error;
-  CHECK(Spawn(BinDir() / L"desktop_widget.exe", arguments, &child, &error));
+  CHECK(Spawn(BinDir() / L"panebloom.exe", arguments, &child, &error));
   CHECK_EQ(WaitChild(&child, 15000, &error), 0);
   const std::string log = ReadLog(work / L"data");
   CHECK(log.find("gfx.rebuild.controlled") != std::string::npos);
@@ -393,7 +395,7 @@ TEST_CASE(AppBindsDesktopLayerWhenAvailable) {
   arguments.push_back(L"5000");
   Child child;
   std::string error;
-  CHECK(Spawn(BinDir() / L"desktop_widget.exe", arguments, &child, &error));
+  CHECK(Spawn(BinDir() / L"panebloom.exe", arguments, &child, &error));
   HWND window = WaitForAppWindow(child.info.dwProcessId);
   CHECK(window != nullptr);
   std::this_thread::sleep_for(std::chrono::milliseconds(1500));
@@ -428,7 +430,7 @@ TEST_CASE(AppNewDefaultWidgetsAndManagementCenterStart) {
   arguments.push_back(L"5000");
   Child child;
   std::string error;
-  CHECK(Spawn(BinDir() / L"desktop_widget.exe", arguments, &child, &error));
+  CHECK(Spawn(BinDir() / L"panebloom.exe", arguments, &child, &error));
   CHECK_EQ(WaitChild(&child, 20000, &error), 0);
   CHECK_EQ(DiagnosticsWindowCount(diagnostics), 7);
   const std::string log = ReadLog(work / L"data");
@@ -459,7 +461,7 @@ TEST_CASE(AppCapturesManagementAndEditorShellSamples) {
   arguments.push_back(shots.wstring());
   Child child;
   std::string error;
-  CHECK(Spawn(BinDir() / L"desktop_widget.exe", arguments, &child, &error));
+  CHECK(Spawn(BinDir() / L"panebloom.exe", arguments, &child, &error));
   CHECK_EQ(WaitChild(&child, 120000, &error), 0);
   int png_count = 0;
   for (const auto& entry : std::filesystem::directory_iterator(shots, ec)) {
@@ -501,15 +503,63 @@ TEST_CASE(AppValidateRejectsInvalidConfiguration) {  const std::filesystem::path
 
   Child child;
   std::string error;
-  CHECK(Spawn(BinDir() / L"desktop_widget.exe",
+  CHECK(Spawn(BinDir() / L"panebloom.exe",
               {L"--validate", L"--config", (work / L"valid").wstring(), L"--schemas",
                (SourceDir() / L"schemas").wstring(), L"--data-dir", (work / L"data-valid").wstring()},
               &child, &error));
   CHECK_EQ(WaitChild(&child, 10000, &error), 0);
 
-  CHECK(Spawn(BinDir() / L"desktop_widget.exe",
+  CHECK(Spawn(BinDir() / L"panebloom.exe",
               {L"--validate", L"--config", (work / L"invalid").wstring(), L"--schemas",
                (SourceDir() / L"schemas").wstring(), L"--data-dir", (work / L"data-invalid").wstring()},
               &child, &error));
   CHECK_EQ(WaitChild(&child, 10000, &error), 2);
+}
+
+// 使用隔离数据启动日历，核对实际客户区与最大化状态，并覆盖停靠区变更通知。
+TEST_CASE(CalendarMaximizeTracksWorkAreaAndRestores) {
+  const auto work = WorkDir() / ("calendar-" + RandomHex(4));
+  path::EnsureDirectory(work / L"config", nullptr);
+  WriteTheme(work / L"config");
+  WriteConfig(work / L"config", 1);
+  auto args = AppArguments(work / L"config", work / L"data", work / L"diagnostics.json");
+  args.insert(args.end(), {L"--calendar", L"--exit-after", L"4500", L"--no-live-wallpaper"});
+  Child child;
+  std::string error;
+  CHECK(Spawn(BinDir() / L"panebloom.exe", args, &child, &error));
+  HWND calendar = nullptr;
+  for (int i = 0; i < 60 && !calendar; ++i) {
+    HWND h = nullptr;
+    while ((h = FindWindowExW(nullptr, h, L"DesktopWidgetCalendarWindow", nullptr))) {
+      DWORD pid = 0;
+      GetWindowThreadProcessId(h, &pid);
+      if (pid == child.info.dwProcessId && IsWindowVisible(h)) { calendar = h; break; }
+    }
+    if (!calendar) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  bool maximized = false, restored = false;
+  if (calendar && !(GetWindowLongPtrW(calendar, GWL_STYLE) & WS_POPUP)) {
+    const auto old = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    PostMessageW(calendar, WM_SYSCOMMAND, SC_MAXIMIZE, 0);
+    PostMessageW(calendar, WM_SETTINGCHANGE, SPI_SETWORKAREA, 0);
+    for (int i = 0; i < 30; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      MONITORINFO monitor{};
+      monitor.cbSize = sizeof(monitor);
+      RECT client{};
+      if (!IsZoomed(calendar) || !GetClientRect(calendar, &client) ||
+          !GetMonitorInfoW(MonitorFromWindow(calendar, MONITOR_DEFAULTTONEAREST), &monitor)) continue;
+      MapWindowPoints(calendar, nullptr, reinterpret_cast<POINT*>(&client), 2);
+      if (EqualRect(&client, &monitor.rcWork)) { maximized = true; break; }
+    }
+    PostMessageW(calendar, WM_SYSCOMMAND, SC_RESTORE, 0);
+    for (int i = 0; i < 20; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      if (IsWindowVisible(calendar) && !IsZoomed(calendar)) { restored = true; break; }
+    }
+    if (old) SetThreadDpiAwarenessContext(old);
+  }
+  CHECK_EQ(WaitChild(&child, 15000, &error), 0);
+  CHECK(maximized);
+  CHECK(restored);
 }

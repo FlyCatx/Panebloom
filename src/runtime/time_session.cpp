@@ -1,3 +1,5 @@
+// 秒表、计时与专注会话状态。主要接口为 SystemNowMs、SteadyNowMs、FiniteNumber。
+#include "i18n/localization.h"
 #include "runtime/time_session.h"
 
 #include <algorithm>
@@ -781,6 +783,17 @@ bool TimeSession::AddAlarm(const Alarm& alarm, std::string* error) {
   return true;
 }
 
+// 更新前先核验下一次触发，取消或校验失败不改变原排期。
+bool TimeSession::UpdateAlarm(const Alarm& alarm, std::string* error) {
+  auto* target=FindAlarm(alarm.id);
+  if(!target || !ValidateAlarm(alarm,error)) return false;
+  auto next=alarm.enabled?ComputeNextTrigger(alarm,NowUnixMs()):0;
+  if(alarm.enabled && next<=0) {if(error) *error=i18n::T(i18n::S::kTimeSessionCannotCalculateNextAlarm);return false;}
+  *target=alarm;
+  target->next_trigger_unix_ms=next;
+  return true;
+}
+
 bool TimeSession::RemoveAlarm(const std::string& id, std::string* error) {
   for (auto it = alarms_.begin(); it != alarms_.end(); ++it) {
     if (it->id == id) {
@@ -1073,6 +1086,7 @@ bool TimeSession::ValidateAlarm(const Alarm& alarm, std::string* error) const {
       !ValidText(alarm.zone_id, kMaxZoneIdBytes, false, error, "alarm.zone_id")) {
     return false;
   }
+  if (alarm.sound < 0 || alarm.sound>2) return false;
   if (alarm.snooze_minutes < 0 || alarm.snooze_minutes > kMaxAlarmSnoozeMinutes) {
     if (error) *error = "alarm snooze minutes are out of range";
     return false;
@@ -1116,6 +1130,15 @@ bool TimeSession::SetCities(std::vector<CityEntry> cities, std::string* error) {
 // ---------------------------------------------------------------------------
 // 持久化
 
+void TimeSession::RememberTimer(int64_t duration,int sound) {
+  if(duration<=0 || duration>kMaxTimerDurationMs || sound<0 || sound>3) return;
+  std::erase_if(recent_,[=](auto item){return item.duration_ms==duration && item.sound==sound;});
+  recent_.insert(recent_.begin(),RecentTimer{duration,sound});
+  if(recent_.size()>5) recent_.pop_back();
+}
+void TimeSession::ForgetTimer(size_t index) {
+  if(index<recent_.size()) recent_.erase(recent_.begin()+index);
+}
 std::string TimeSession::Serialize() const {
   cJSON* root = cJSON_CreateObject();
   if (!root) return std::string();
@@ -1131,6 +1154,14 @@ std::string TimeSession::Serialize() const {
     cJSON_AddItemToObject(root, "focus", focus);
   }
 
+  if(auto* recent=cJSON_AddArrayToObject(root,"recent_timers")){
+    for(auto entry:recent_){
+      auto* item=cJSON_CreateObject();
+      cJSON_AddNumberToObject(item,"duration_ms",double(entry.duration_ms));
+      cJSON_AddNumberToObject(item,"sound",entry.sound);
+      cJSON_AddItemToArray(recent,item);
+    }
+  }
   cJSON* cities = cJSON_CreateArray();
   if (cities) {
     for (const CityEntry& city : cities_) {
@@ -1155,6 +1186,7 @@ std::string TimeSession::Serialize() const {
       cJSON_AddStringToObject(item, "id", session.id.c_str());
       cJSON_AddStringToObject(item, "kind", KindName(session.kind));
       cJSON_AddStringToObject(item, "state", StateName(session.state));
+      cJSON_AddNumberToObject(item,"sound",session.sound);
       cJSON_AddNumberToObject(item, "duration_ms",
                               static_cast<double>(session.duration_ms));
       cJSON_AddNumberToObject(item, "accumulated_ms",
@@ -1198,6 +1230,7 @@ std::string TimeSession::Serialize() const {
       cJSON_AddStringToObject(item, "zone_id", alarm.zone_id.c_str());
       cJSON_AddBoolToObject(item, "enabled", alarm.enabled);
       cJSON_AddStringToObject(item, "label", alarm.label.c_str());
+      cJSON_AddNumberToObject(item, "sound", alarm.sound);
       cJSON_AddNumberToObject(item, "snooze_minutes", alarm.snooze_minutes);
       cJSON_AddNumberToObject(item, "next_trigger_unix_ms",
                               static_cast<double>(alarm.next_trigger_unix_ms));
@@ -1322,6 +1355,8 @@ bool TimeSession::LoadFromJson(const std::string& json, std::string* error) {
         return false;
       }
       TimerSession session;
+      if (Member(item,"sound") && (!ReadInt(item,"sound",&session.sound,true,error,path) ||
+          session.sound<0 || session.sound>3)) return false;
       std::string kind_text;
       std::string state_text;
       int64_t round = 0;
@@ -1416,6 +1451,7 @@ bool TimeSession::LoadFromJson(const std::string& json, std::string* error) {
       }
       if ((Member(item, "enabled") &&
            !ReadBool(item, "enabled", &alarm.enabled, true, error, path)) ||
+          (Member(item,"sound") && !ReadInt(item,"sound",&alarm.sound,true,error,path)) ||
           (Member(item, "snooze_minutes") &&
            !ReadInt(item, "snooze_minutes", &alarm.snooze_minutes, true, error, path))) {
         return false;
@@ -1456,6 +1492,17 @@ bool TimeSession::LoadFromJson(const std::string& json, std::string* error) {
     }
   }
 
+  recent_.clear();
+  if(auto* list=Member(root,"recent_timers");cJSON_IsArray(list)){
+    for(int i=std::min(5,cJSON_GetArraySize(list))-1;i>=0;--i){
+      auto* item=cJSON_GetArrayItem(list,i);
+      auto* duration=Member(item,"duration_ms");
+      auto* sound=Member(item,"sound");
+      if(cJSON_IsNumber(duration) && duration->valuedouble>0 &&
+         duration->valuedouble<=kMaxTimerDurationMs && cJSON_IsNumber(sound))
+        RememberTimer(int64_t(duration->valuedouble),sound->valueint);
+    }
+  }
   cities_ = std::move(next.cities);
   sessions_ = std::move(next.sessions);
   alarms_ = std::move(next.alarms);

@@ -1,3 +1,4 @@
+// StageAsset 暂存并校验附件，CommitAsset 提交，CollectGarbage 清理失去引用的资源。
 #include "content/note_assets.h"
 #include "content/note_model.h"
 

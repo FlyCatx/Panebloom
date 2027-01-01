@@ -88,7 +88,9 @@ class CompositionSurface final : public Surface {
     }
     if (!CreateTargetBitmap(error)) return false;
     painter_ = std::make_unique<ScenePainter>(device_, context_.Get(), device_.asset_root(), dpi_);
-    hr = device_.dcomp_device()->CreateTargetForHwnd(hwnd_, TRUE, &dcomp_target_);
+    // 带原生编辑控件的工作区将合成树置于子窗口下方。
+    const BOOL above_children=(GetWindowLongPtrW(hwnd_,GWL_STYLE)&WS_CLIPCHILDREN)==0;
+    hr = device_.dcomp_device()->CreateTargetForHwnd(hwnd_, above_children, &dcomp_target_);
     if (FAILED(hr)) {
       if (error) *error = "CreateTargetForHwnd failed: " + HresultText(static_cast<long>(hr));
       return false;

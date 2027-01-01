@@ -86,3 +86,16 @@ TEST_CASE(PhysicalDipRoundTrip) {
   CHECK_NEAR(240.0 * scale, 360.0, 0.001);
   CHECK_NEAR(360.0 / scale, 240.0, 0.001);
 }
+
+// 备份路径合法但追加完整目标名称及临时后缀会越过 MAX_PATH。
+TEST_CASE(AtomicWriteInDeepBackupDirectory) {
+  const auto base=WorkDir();
+  CHECK(base.wstring().size()<192);
+  auto folder=base/std::wstring(192-base.wstring().size()-1,L'd');
+  auto file=folder/L"widget-1798282154761-17210983210420193150.json";
+  std::string error,content;
+  CHECK(path::WriteFileAtomic(file,"before",&error));
+  CHECK(path::WriteFileAtomic(file,"after",&error));
+  CHECK(path::ReadFileToString(file,1024,&content,&error));
+  CHECK_EQ(content,std::string("after"));
+}

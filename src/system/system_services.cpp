@@ -1,3 +1,5 @@
+// 音频、媒体、亮度和剪贴板服务。主要接口为 ToWide、ToUtf8、Trim。
+#include "i18n/localization.h"
 #include "system/system_services.h"
 
 #include <endpointvolume.h>
@@ -60,6 +62,24 @@ struct AudioService::Impl {
   ComPtr<IMMDeviceEnumerator> enumerator;
   ComPtr<IMMDevice> device;
   ComPtr<IAudioEndpointVolume> volume;
+  std::wstring endpoint;
+  bool Bind() {
+    if(!enumerator) return false;
+    ComPtr<IMMDevice> next;
+    LPWSTR id=nullptr;
+    if(FAILED(enumerator->GetDefaultAudioEndpoint(eRender,eMultimedia,&next)) ||
+       !next || FAILED(next->GetId(&id)) || !id) {
+      volume.Reset(); device.Reset(); endpoint.clear(); return false;
+    }
+    std::wstring name(id);
+    CoTaskMemFree(id);
+    if(name==endpoint && volume) return true;
+    volume.Reset();
+    device=next;
+    endpoint=name;
+    return SUCCEEDED(device->Activate(__uuidof(IAudioEndpointVolume),CLSCTX_ALL,nullptr,
+        reinterpret_cast<void**>(volume.GetAddressOf())));
+  }
 };
 
 AudioService::AudioService() = default;
@@ -75,25 +95,25 @@ bool AudioService::Initialize(std::string* error) {
   if (SUCCEEDED(com)) {
     com_initialized_ = true;
   } else if (com != RPC_E_CHANGED_MODE) {
-    if (error) *error = "无法初始化 Core Audio COM";
+    if (error) *error = i18n::T(i18n::S::kSystemServicesCoreAudioComUnavailable);
     return false;
   }
   HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
                                 IID_PPV_ARGS(impl_->enumerator.GetAddressOf()));
   if (FAILED(hr)) {
-    if (error) *error = "无法创建音频设备枚举器";
+    if (error) *error = i18n::T(i18n::S::kSystemServicesAudioEnumeratorUnavailable);
     return false;
   }
   hr = impl_->enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia,
                                                   impl_->device.GetAddressOf());
   if (FAILED(hr)) {
-    if (error) *error = "没有默认音频输出设备";
+    if (error) *error = i18n::T(i18n::S::kSystemServicesNoDefaultAudioDevice);
     return false;
   }
   hr = impl_->device->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr,
                                reinterpret_cast<void**>(impl_->volume.GetAddressOf()));
   if (FAILED(hr)) {
-    if (error) *error = "无法访问默认音频端点音量";
+    if (error) *error = i18n::T(i18n::S::kSystemServicesVolumeUnavailable);
     return false;
   }
   supported_ = true;
@@ -102,7 +122,8 @@ bool AudioService::Initialize(std::string* error) {
 }
 
 void AudioService::Refresh() {
-  if (!impl_ || !impl_->volume) {
+  supported_=impl_ && impl_->Bind();
+  if (!supported_) {
     std::lock_guard<std::mutex> lock(mutex_);
     snapshot_ = std::make_shared<AudioSnapshot>();
     return;
@@ -112,21 +133,24 @@ void AudioService::Refresh() {
   const HRESULT mute_hr = impl_->volume->GetMute(&muted);
   const HRESULT volume_hr = impl_->volume->GetMasterVolumeLevelScalar(&volume);
   auto snapshot = std::make_shared<AudioSnapshot>();
+  snapshot->device=Utf16ToUtf8(impl_->endpoint);
   snapshot->valid = SUCCEEDED(mute_hr) && SUCCEEDED(volume_hr);
   snapshot->muted = muted != FALSE;
   snapshot->volume = std::clamp(volume, 0.0f, 1.0f);
-  if (!snapshot->valid) snapshot->error = "音频状态不可用";
+  if (!snapshot->valid) snapshot->error = i18n::T(i18n::S::kSystemServicesAudioStatusUnavailable);
   std::lock_guard<std::mutex> lock(mutex_);
   snapshot_ = std::move(snapshot);
 }
 
 bool AudioService::SetMuted(bool muted, std::string* error) {
-  if (!impl_ || !impl_->volume) {
-    if (error) *error = "音频服务不可用";
+  const auto before=Snapshot();
+  Refresh();
+  if (!before->valid || !supported_ || before->device!=Snapshot()->device) {
+    if (error) *error = i18n::T(i18n::S::kSystemServicesAudioDeviceChangedRetry);
     return false;
   }
   if (FAILED(impl_->volume->SetMute(muted ? TRUE : FALSE, nullptr))) {
-    if (error) *error = "设置静音失败";
+    if (error) *error = i18n::T(i18n::S::kSystemServicesCannotMute);
     return false;
   }
   Refresh();
@@ -139,16 +163,18 @@ bool AudioService::ToggleMute(std::string* error) {
 }
 
 bool AudioService::SetVolume(float volume, std::string* error) {
-  if (!impl_ || !impl_->volume) {
-    if (error) *error = "音频服务不可用";
+  const auto before=Snapshot();
+  Refresh();
+  if (!before->valid || !supported_ || before->device!=Snapshot()->device) {
+    if (error) *error = i18n::T(i18n::S::kSystemServicesAudioDeviceChangedRetry);
     return false;
   }
   if (!std::isfinite(volume) || volume < 0.0f || volume > 1.0f) {
-    if (error) *error = "音量必须在 0..1";
+    if (error) *error = i18n::T(i18n::S::kSystemServicesVolumeMustBe01);
     return false;
   }
   if (FAILED(impl_->volume->SetMasterVolumeLevelScalar(volume, nullptr))) {
-    if (error) *error = "设置音量失败";
+    if (error) *error = i18n::T(i18n::S::kSystemServicesCannotSetVolume);
     return false;
   }
   Refresh();
@@ -189,7 +215,7 @@ bool QueryBrightness(IWbemServices* services, int* percent) {
   if (!services || !percent) return false;
   IEnumWbemClassObject* enumerator = nullptr;
   BSTR language = SysAllocString(L"WQL");
-  BSTR query = SysAllocString(L"SELECT * FROM WmiMonitorBrightness");
+  BSTR query = SysAllocString(L"SELECT * FROM WmiMonitorBrightness WHERE Active=TRUE");
   const HRESULT hr = services->ExecQuery(
       language, query, WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, nullptr,
       &enumerator);
@@ -219,7 +245,7 @@ bool QueryMethodsPath(IWbemServices* services, std::wstring* path) {
   if (!services || !path) return false;
   IEnumWbemClassObject* enumerator = nullptr;
   BSTR language = SysAllocString(L"WQL");
-  BSTR query = SysAllocString(L"SELECT * FROM WmiMonitorBrightnessMethods");
+  BSTR query = SysAllocString(L"SELECT * FROM WmiMonitorBrightnessMethods WHERE Active=TRUE");
   const HRESULT hr = services->ExecQuery(
       language, query, WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, nullptr,
       &enumerator);
@@ -262,13 +288,13 @@ bool BrightnessService::Initialize(std::string* error) {
   if (SUCCEEDED(com)) {
     com_initialized_ = true;
   } else if (com != RPC_E_CHANGED_MODE) {
-    if (error) *error = "无法初始化 WMI COM";
+    if (error) *error = i18n::T(i18n::S::kSystemServicesWmiComUnavailable);
     return false;
   }
   HRESULT hr = CoCreateInstance(CLSID_WbemLocator, nullptr, CLSCTX_INPROC_SERVER,
                                 IID_PPV_ARGS(impl_->locator.GetAddressOf()));
   if (FAILED(hr)) {
-    if (error) *error = "无法创建 WMI Locator";
+    if (error) *error = i18n::T(i18n::S::kSystemServicesCannotCreateWmiLocator);
     return false;
   }
   BSTR namespaces = SysAllocString(L"ROOT\\WMI");
@@ -276,7 +302,7 @@ bool BrightnessService::Initialize(std::string* error) {
                                      nullptr, impl_->services.GetAddressOf());
   SysFreeString(namespaces);
   if (FAILED(hr) || !impl_->services) {
-    if (error) *error = "无法连接 ROOT\\WMI";
+    if (error) *error = i18n::T(i18n::S::kSystemServicesCannotConnectToWmi);
     return false;
   }
   CoSetProxyBlanket(impl_->services.Get(), RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, nullptr,
@@ -284,7 +310,7 @@ bool BrightnessService::Initialize(std::string* error) {
   int percent = 0;
   if (!QueryBrightness(impl_->services.Get(), &percent) ||
       !QueryMethodsPath(impl_->services.Get(), &impl_->methods_path)) {
-    if (error) *error = "当前显示器不支持 WMI 亮度控制";
+    if (error) *error = i18n::T(i18n::S::kSystemServicesWmiBrightnessUnavailable);
     return false;
   }
   supported_ = true;
@@ -298,15 +324,22 @@ bool BrightnessService::Initialize(std::string* error) {
 }
 
 bool BrightnessService::Refresh(std::string* error) {
-  if (!supported_ || !impl_ || !impl_->services) {
-    if (error) *error = "当前显示器不支持亮度控制";
+  if (!impl_ || !impl_->services) {
+    if (error) *error = i18n::T(i18n::S::kSystemServicesBrightnessUnavailable);
     return false;
   }
   int percent = 0;
-  if (!QueryBrightness(impl_->services.Get(), &percent)) {
-    if (error) *error = "读取亮度失败";
+  std::wstring path;
+  if (!QueryBrightness(impl_->services.Get(), &percent) || !QueryMethodsPath(impl_->services.Get(),&path)) {
+    supported_=false;
+    impl_->methods_path.clear();
+    std::lock_guard lock(mutex_);
+    snapshot_=std::make_shared<BrightnessSnapshot>();
+    if (error) *error = i18n::T(i18n::S::kSystemServicesCannotReadBrightness);
     return false;
   }
+  impl_->methods_path=path;
+  supported_=true;
   auto snapshot = std::make_shared<BrightnessSnapshot>();
   snapshot->valid = true;
   snapshot->percent = percent;
@@ -320,41 +353,55 @@ bool BrightnessService::Refresh(std::string* error) {
 
 bool BrightnessService::SetPercent(int percent, std::string* error) {
   if (!supported_ || !impl_ || !impl_->services || impl_->methods_path.empty()) {
-    if (error) *error = "当前显示器不支持亮度控制";
+    if (error) *error = i18n::T(i18n::S::kSystemServicesBrightnessUnavailable);
+    return false;
+  }
+  const auto target=impl_->methods_path;
+  if(!Refresh(error) || target!=impl_->methods_path) {
+    if(error) *error=i18n::T(i18n::S::kSystemServicesDisplayChangedRetry);
     return false;
   }
   percent = std::clamp(percent, 0, 100);
   BSTR path = SysAllocString(impl_->methods_path.c_str());
   ComPtr<IWbemClassObject> cls;
-  HRESULT hr = impl_->services->GetObject(path, 0, nullptr, cls.GetAddressOf(), nullptr);
+  // 从类定义获取方法签名，在选中的实例路径上执行。
+  BSTR definition=SysAllocString(L"WmiMonitorBrightnessMethods");
+  HRESULT hr = impl_->services->GetObject(definition, 0, nullptr, cls.GetAddressOf(), nullptr);
+  SysFreeString(definition);
   if (FAILED(hr) || !cls) {
     SysFreeString(path);
-    if (error) *error = "无法读取亮度方法对象";
+    if (error) *error = i18n::T(i18n::S::kSystemServicesBrightnessMethodUnavailable);
     return false;
   }
   ComPtr<IWbemClassObject> in;
   hr = cls->GetMethod(L"WmiSetBrightness", 0, in.GetAddressOf(), nullptr);
   ComPtr<IWbemClassObject> arguments;
   if (SUCCEEDED(hr) && in) hr = in->SpawnInstance(0, arguments.GetAddressOf());
+  if (SUCCEEDED(hr) && !arguments)hr=E_FAIL;
   if (SUCCEEDED(hr) && arguments) {
     VARIANT timeout;
     VariantInit(&timeout);
     V_VT(&timeout) = VT_I4;
     V_I4(&timeout) = 0;
-    arguments->Put(L"Timeout", 0, &timeout, 0);
+    hr=arguments->Put(L"Timeout", 0, &timeout, 0);
     VARIANT brightness;
     VariantInit(&brightness);
     V_VT(&brightness) = VT_UI1;
     V_UI1(&brightness) = static_cast<BYTE>(percent);
-    arguments->Put(L"Brightness", 0, &brightness, 0);
+    if(SUCCEEDED(hr))hr=arguments->Put(L"Brightness", 0, &brightness, 0);
     BSTR method = SysAllocString(L"WmiSetBrightness");
-    hr = impl_->services->ExecMethod(path, method, 0, nullptr, arguments.Get(), nullptr,
-                                     nullptr);
+    ComPtr<IWbemClassObject> result;
+    if(SUCCEEDED(hr))hr=impl_->services->ExecMethod(path,method,0,nullptr,arguments.Get(),result.GetAddressOf(),nullptr);
+    if(SUCCEEDED(hr) && result){
+      VARIANT status{};
+      if(SUCCEEDED(result->Get(L"ReturnValue",0,&status,nullptr,nullptr)) && VariantToInt(status)>0)hr=E_FAIL;
+      VariantClear(&status);
+    }
     SysFreeString(method);
   }
   SysFreeString(path);
   if (FAILED(hr)) {
-    if (error) *error = "设置亮度失败";
+    if (error) *error = i18n::T(i18n::S::kSystemServicesCannotSetBrightness);
     return false;
   }
   return Refresh(error);
@@ -363,7 +410,7 @@ bool BrightnessService::SetPercent(int percent, std::string* error) {
 bool BrightnessService::Adjust(int delta, std::string* error) {
   const auto snapshot = Snapshot();
   if (!snapshot->valid) {
-    if (error) *error = "亮度快照不可用";
+    if (error) *error = i18n::T(i18n::S::kSystemServicesBrightnessUnavailable2);
     return false;
   }
   return SetPercent(snapshot->percent + delta, error);
@@ -387,7 +434,7 @@ bool FolderService::Start(Callback callback, std::string* error) {
   thread_ = std::thread([this] { Run(); });
   if (!thread_.joinable()) {
     running_ = false;
-    if (error) *error = "无法启动文件夹枚举线程";
+    if (error) *error = i18n::T(i18n::S::kSystemServicesCannotStartFolderWorker);
     return false;
   }
   return true;
@@ -451,13 +498,13 @@ void FolderService::Run() {
     std::error_code ec;
     const std::filesystem::path directory = std::filesystem::path(ToWide(request.path));
     if (!std::filesystem::is_directory(directory, ec)) {
-      result->error = "目录不存在或不可访问";
+      result->error = i18n::T(i18n::S::kSystemServicesFolderInaccessible);
     } else {
       std::vector<FolderEntry> entries;
       for (std::filesystem::directory_iterator it(directory, ec), end; it != end;
            it.increment(ec)) {
         if (ec) {
-          result->error = "读取目录时出错";
+          result->error = i18n::T(i18n::S::kSystemServicesCannotReadFolder);
           break;
         }
         if (static_cast<int>(entries.size()) >= 500) {
@@ -503,13 +550,13 @@ ClipboardService::~ClipboardService() {
 
 bool ClipboardService::SetEnabled(bool enabled, std::string* error) {
   if (!host_) {
-    if (error) *error = "剪贴板宿主窗口未就绪";
+    if (error) *error = i18n::T(i18n::S::kSystemServicesClipboardHostUnavailable);
     return false;
   }
   if (enabled == enabled_) return true;
   if (enabled) {
     if (!AddClipboardFormatListener(host_)) {
-      if (error) *error = "无法监听剪贴板";
+      if (error) *error = i18n::T(i18n::S::kSystemServicesCannotMonitorClipboard);
       return false;
     }
   } else {
@@ -601,6 +648,8 @@ struct MediaService::Impl {
       manager;
   bool com_initialized = false;
   std::filesystem::path cache_dir;
+  winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSession current{nullptr};
+  uint64_t track=0;
   std::string cover_key;
   std::string cover_path;
 };
@@ -671,7 +720,7 @@ bool MediaService::Start(Callback callback, std::string* error) {
   thread_ = std::thread([this] { Run(); });
   if (!thread_.joinable()) {
     running_ = false;
-    if (error) *error = "无法启动媒体会话线程";
+    if (error) *error = i18n::T(i18n::S::kSystemServicesCannotStartMediaWorker);
     return false;
   }
   return true;
@@ -689,18 +738,28 @@ void MediaService::Stop() {
   impl_.reset();
 }
 
-void MediaService::SetActive(bool active) { active_.store(active); }
+void MediaService::SetActive(bool active) {
+  active_.store(active);
+  if(!active) { std::lock_guard lock(mutex_); pending_.clear(); }
+}
 
 void MediaService::SetCacheDir(const std::filesystem::path& cache_dir) {
   if (impl_) impl_->cache_dir = cache_dir;
 }
 
-void MediaService::TogglePlayPause() { command_.store(1); }
-void MediaService::Next() { command_.store(2); }
-void MediaService::Previous() { command_.store(3); }
+// 只接受当前已发布曲目的操作。连续拖动仅保留最新位置，普通命令按序执行。
+void MediaService::Queue(int command,double fraction,uint64_t expected) {
+  std::lock_guard lock(mutex_);
+  if((expected && expected!=snapshot_->track) || !std::isfinite(fraction)) return;
+  if(!active_.load() || !snapshot_->has_session || !snapshot_->track) return;
+  if(command==4 && !pending_.empty() && pending_.back().command==4) pending_.pop_back();
+  if(pending_.size()<16) pending_.push_back({command,snapshot_->track,fraction,++serial_});
+}
+void MediaService::TogglePlayPause() { Queue(1); }
+void MediaService::Next() { Queue(2); }
+void MediaService::Previous() { Queue(3); }
 void MediaService::Seek(double fraction) {
-  if (!std::isfinite(fraction)) return;
-  seek_fraction_.store(std::clamp(fraction, 0.0, 1.0));
+  if(std::isfinite(fraction)) Queue(4,std::clamp(fraction,0.,1.));
 }
 
 std::shared_ptr<const MediaSnapshot> MediaService::Snapshot() const {
@@ -730,12 +789,15 @@ void MediaService::Run() {
     } catch (...) {
       impl_->manager.reset();
     }
-    ExecuteCommand(command_.exchange(0));
-    ExecuteSeek();
+    std::vector<Action> actions;
+    { std::lock_guard lock(mutex_); actions.swap(pending_); }
+    for (const auto& item:actions) ExecuteCommand(item.command,item.track,item.position);
     PollOnce();
     std::this_thread::sleep_for(std::chrono::milliseconds(1000));
   }
   if (impl_ && impl_->com_initialized) {
+    impl_->current=nullptr;
+    impl_->manager.reset();
     try {
       winrt::uninit_apartment();
     } catch (...) {
@@ -743,12 +805,21 @@ void MediaService::Run() {
   }
 }
 
-void MediaService::ExecuteCommand(int command) {
+void MediaService::ExecuteCommand(int command,uint64_t track,double fraction) {
   if (!impl_ || !impl_->manager.has_value() || command == 0) return;
   try {
     const auto session = impl_->manager->GetCurrentSession();
-    if (!session) return;
-    if (command == 1) {
+    if (!session || session!=impl_->current || track!=impl_->track || !active_.load()) return;
+    auto props=session.TryGetMediaPropertiesAsync().get();
+    const auto identity=ToUtf8(props.Title().c_str())+"|"+ToUtf8(props.Artist().c_str())+"|"+
+        ToUtf8(session.SourceAppUserModelId().c_str())+"|"+ToUtf8(props.AlbumTitle().c_str())+"|"+std::to_string(props.TrackNumber());
+    if(identity!=impl_->cover_key || session!=impl_->manager->GetCurrentSession() || !active_.load()) return;
+    if(command==4) {
+      if(!session.GetPlaybackInfo().Controls().IsPlaybackPositionEnabled()) return;
+      const auto timeline=session.GetTimelineProperties();
+      const int64_t start=timeline.StartTime().count(),end=timeline.EndTime().count();
+      if(end>start) session.TryChangePlaybackPositionAsync(start+static_cast<int64_t>((end-start)*fraction)).get();
+    } else if (command == 1) {
       const auto info = session.GetPlaybackInfo();
       const auto controls = info.Controls();
       if (controls.IsPlayPauseToggleEnabled()) {
@@ -759,28 +830,11 @@ void MediaService::ExecuteCommand(int command) {
       } else if (controls.IsPlayEnabled()) {
         session.TryPlayAsync().get();
       }
-    } else if (command == 2) {
+    } else if (command == 2 && session.GetPlaybackInfo().Controls().IsNextEnabled()) {
       session.TrySkipNextAsync().get();
-    } else if (command == 3) {
+    } else if (command == 3 && session.GetPlaybackInfo().Controls().IsPreviousEnabled()) {
       session.TrySkipPreviousAsync().get();
     }
-  } catch (...) {
-  }
-}
-
-void MediaService::ExecuteSeek() {
-  const double fraction = seek_fraction_.exchange(-1.0);
-  if (fraction < 0.0 || !impl_ || !impl_->manager.has_value()) return;
-  try {
-    const auto session = impl_->manager->GetCurrentSession();
-    if (!session || !session.GetPlaybackInfo().Controls().IsPlaybackPositionEnabled()) return;
-    const auto timeline = session.GetTimelineProperties();
-    const int64_t start = timeline.StartTime().count();
-    const int64_t end = timeline.EndTime().count();
-    if (end <= start) return;
-    const int64_t target =
-        start + static_cast<int64_t>((end - start) * std::clamp(fraction, 0.0, 1.0));
-    session.TryChangePlaybackPositionAsync(target).get();
   } catch (...) {
   }
 }
@@ -789,9 +843,13 @@ void MediaService::PollOnce() {
   auto snapshot = std::make_shared<MediaSnapshot>();
   try {
     if (!impl_ || !impl_->manager.has_value()) {
-      snapshot->error = "媒体会话不可用";
+      snapshot->error = i18n::T(i18n::S::kSystemServicesMediaSessionUnavailable);
     } else {
       const auto session = impl_->manager->GetCurrentSession();
+      if (!session || session!=impl_->current) {
+        impl_->current=session;
+        impl_->cover_key.clear();
+      }
       if (session) {
         snapshot->has_session = true;
         const auto properties = session.TryGetMediaPropertiesAsync().get();
@@ -803,6 +861,7 @@ void MediaService::PollOnce() {
               snapshot->title + "|" + snapshot->artist + "|" + snapshot->source_app + "|" +
               ToUtf8(properties.AlbumTitle().c_str()) + "|" + std::to_string(properties.TrackNumber());
           if (cover_key != impl_->cover_key) {
+            ++impl_->track;
             impl_->cover_key = cover_key;
             if (!impl_->cover_path.empty()) {
               std::error_code ec;
@@ -816,6 +875,7 @@ void MediaService::PollOnce() {
             } catch (...) {
             }
           }
+          snapshot->track=impl_->track;
           snapshot->cover_path = impl_->cover_path;
         }
         const auto info = session.GetPlaybackInfo();
@@ -831,22 +891,28 @@ void MediaService::PollOnce() {
         snapshot->can_previous = controls.IsPreviousEnabled();
         const auto timeline = session.GetTimelineProperties();
         snapshot->position_ms =
-            std::chrono::duration_cast<std::chrono::milliseconds>(timeline.Position()).count();
+            std::chrono::duration_cast<std::chrono::milliseconds>(timeline.Position()-timeline.StartTime()).count();
         if (impl_->manager->GetCurrentSession() != session) return;
         snapshot->duration_ms =
             std::chrono::duration_cast<std::chrono::milliseconds>(timeline.EndTime() -
                                                                   timeline.StartTime())
                 .count();
+        snapshot->can_seek &= snapshot->duration_ms>0;
+        const auto confirmed=session.TryGetMediaPropertiesAsync().get();
+        if(confirmed.Title()!=properties.Title() || confirmed.Artist()!=properties.Artist() ||
+           confirmed.TrackNumber()!=properties.TrackNumber() || confirmed.AlbumTitle()!=properties.AlbumTitle() ||
+           session!=impl_->manager->GetCurrentSession()) return;
       }
     }
   } catch (...) {
-    snapshot->error = "媒体会话不可用";
+    *snapshot=MediaSnapshot{};
+    snapshot->error = i18n::T(i18n::S::kSystemServicesMediaSessionUnavailable);
   }
   bool changed = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     const MediaSnapshot& old = *snapshot_;
-    changed = old.has_session != snapshot->has_session || old.playing != snapshot->playing ||
+    changed = old.track!=snapshot->track || old.has_session != snapshot->has_session || old.playing != snapshot->playing ||
               old.title != snapshot->title || old.artist != snapshot->artist ||
               old.source_app != snapshot->source_app || old.cover_path != snapshot->cover_path ||
               old.error != snapshot->error ||

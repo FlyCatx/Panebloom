@@ -1,3 +1,4 @@
+#include "i18n/localization.h"
 #include "layout/grid.h"
 
 #include <algorithm>
@@ -105,29 +106,36 @@ bool ValidateRegion(const Region& region, std::string* error) {
   };
   if (!Finite(region.origin_x) || !Finite(region.origin_y) ||
       !Finite(region.pitch) || !Finite(region.gap)) {
-    return fail("网格参数必须是有限数值");
+    return fail(i18n::T(i18n::S::kGridFinite));
   }
   if (region.origin_x < 0.0 || region.origin_x > 0.95 ||
       region.origin_y < 0.0 || region.origin_y > 0.95) {
-    return fail("网格原点必须在工作区的 0%..95% 之间");
+    return fail(i18n::T(i18n::S::kGridOriginRange));
   }
   if (region.pitch < 0.01 || region.pitch > 0.5) {
-    return fail("网格节距必须在工作区宽度的 1%..50% 之间");
+    return fail(i18n::T(i18n::S::kGridPitchRange));
   }
   if (region.columns < 1 || region.columns > 64 || region.rows < 1 || region.rows > 64) {
-    return fail("网格行列数必须在 1..64 之间");
+    return fail(i18n::T(i18n::S::kGridCountRange));
   }
   if (region.gap < 0.0 || region.gap > 64.0) {
-    return fail("网格间距必须在 0..64 DIP 之间");
+    return fail(i18n::T(i18n::S::kGridGapRange));
   }
   return true;
 }
 
-Region AutoWorkAreaRegion(const WorkArea& work) {
-  const Region previous = MakeAutoRegion(work, false, kAutoTargetPitch, kPreviousMinPitch, 12.0);
-  const double cell = std::max(kPreviousMinPitch - 12.0, previous.pitch * work.width - 12.0);
-  const double gap = 8.0;
-  return MakeAutoRegion(work, false, std::max(kMinPitch, cell * 0.4 + gap), kMinPitch, gap);
+Region AutoWorkAreaRegion(const WorkArea& work,double scale) {
+  // 以 2560×1600、150% 的 67 DIP 方格为基准，屏幕变化只调整容量。
+  Region region;
+  if(!Finite(work.width)||!Finite(work.height)||work.width<1||work.height<1) return region;
+  scale=Finite(scale)?std::clamp(scale,.8,1.25):1.;
+  const double pitch=67.*scale;
+  region.origin_x=region.origin_y=.01;
+  region.gap=8.*scale;
+  region.pitch=std::clamp(pitch/work.width,.01,.5);
+  region.columns=std::clamp(int(std::ceil(work.width/pitch)),1,kMaxCells);
+  region.rows=std::clamp(int(std::floor((work.height*.99+region.gap)/pitch)),1,kMaxCells);
+  return region;
 }
 
 Region LegacyDefaultRegion(const WorkArea& work) {
@@ -164,7 +172,7 @@ Metrics ComputeMetrics(const Region& region, const WorkArea& work) {
 }
 
 bool Inside(const Metrics& metrics, const Placement& placement) {
-  if (!metrics.valid || !LegalSpan(placement.span)) return false;
+  if (!metrics.valid || !GridSpan(placement.span)) return false;
   if (placement.column < 0 || placement.row < 0) return false;
   if (placement.span.columns > metrics.columns || placement.span.rows > metrics.rows) {
     return false;
@@ -174,7 +182,7 @@ bool Inside(const Metrics& metrics, const Placement& placement) {
 }
 
 bool Overlaps(const Placement& a, const Placement& b) {
-  if (!LegalSpan(a.span) || !LegalSpan(b.span)) return false;
+  if (!GridSpan(a.span) || !GridSpan(b.span)) return false;
   return a.column < b.column + b.span.columns &&
          b.column < a.column + a.span.columns &&
          a.row < b.row + b.span.rows && b.row < a.row + a.span.rows;
@@ -192,7 +200,7 @@ RectD CellRect(const Metrics& metrics, const Placement& placement) {
 
 Placement CellAtPoint(const Metrics& metrics, double x, double y, const Span& span) {
   Placement placement;
-  placement.span = LegalSpan(span) ? span : Span{1, 1};
+  placement.span = GridSpan(span) ? span : Span{1, 1};
   if (!metrics.valid) return placement;
   const int max_column = std::max(0, metrics.columns - placement.span.columns);
   const int max_row = std::max(0, metrics.rows - placement.span.rows);
@@ -208,7 +216,7 @@ Placement CellAtPoint(const Metrics& metrics, double x, double y, const Span& sp
 
 Placement SnapOrigin(const Metrics& metrics, double x, double y, const Span& span) {
   Placement placement;
-  placement.span = LegalSpan(span) ? span : Span{1, 1};
+  placement.span = GridSpan(span) ? span : Span{1, 1};
   if (!metrics.valid) return placement;
   const int max_column = std::max(0, metrics.columns - placement.span.columns);
   const int max_row = std::max(0, metrics.rows - placement.span.rows);
@@ -271,7 +279,7 @@ bool CanPlace(const Metrics& metrics, const std::vector<Occupant>& items,
 
 std::optional<Placement> FirstFit(const Metrics& metrics, const std::vector<Occupant>& items,
                                   const Span& span, const std::string& self) {
-  if (!metrics.valid || !LegalSpan(span)) return std::nullopt;
+  if (!metrics.valid || !GridSpan(span)) return std::nullopt;
   if (span.columns > metrics.columns || span.rows > metrics.rows) return std::nullopt;
   const OccupiedCells occupied(metrics, items, self);
   for (int row = 0; row <= metrics.rows - span.rows; ++row) {
@@ -286,7 +294,7 @@ std::optional<Placement> FirstFit(const Metrics& metrics, const std::vector<Occu
 std::optional<Placement> NearestFit(const Metrics& metrics, const std::vector<Occupant>& items,
                                     const Span& span, int preferred_column, int preferred_row,
                                     const std::string& self) {
-  if (!metrics.valid || !LegalSpan(span)) return std::nullopt;
+  if (!metrics.valid || !GridSpan(span)) return std::nullopt;
   if (span.columns > metrics.columns || span.rows > metrics.rows) return std::nullopt;
   const OccupiedCells occupied(metrics, items, self);
   preferred_column = std::clamp(preferred_column, 0, std::max(0, metrics.columns - 1));
@@ -344,7 +352,7 @@ std::optional<Span> BestSpanForSize(const std::vector<Span>& supported, double w
   std::optional<Span> best;
   double best_score = 0.0;
   for (const Span& span : supported) {
-    if (!LegalSpan(span)) continue;
+    if (!GridSpan(span)) continue;
     const double expected_width = std::max(1.0, span.columns * pitch - gap);
     const double expected_height = std::max(1.0, span.rows * pitch - gap);
     const double score = std::fabs(std::log(expected_width / width)) +

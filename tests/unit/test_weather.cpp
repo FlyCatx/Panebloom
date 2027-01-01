@@ -1,18 +1,93 @@
-// 功能：天气服务的共享 key、解析、TTL/强制刷新、失败保留旧值的测试。
+// 功能：天气服务的共享 key、解析、TTL/强制刷新、失败保留旧值及空气质量图例测试。
 #include "support/test_harness.h"
 
 #include <windows.h>
 
 #include <atomic>
 #include <functional>
+#include <cstdio>
 #include <memory>
 #include <string>
 
 #include "common/strings.h"
 #include "data/weather.h"
+#include "widget/atlas/atlas.h"
 
 using namespace dw;
 using namespace test;
+
+TEST_CASE(AirCloudInterpolatesAndPreservesMissingData) {
+  using namespace app::atlas;
+  CHECK(AirCloud({}).empty());
+  CHECK(AirCloud(std::vector<int>(9,-1)).empty());
+  const auto cloud=AirCloud({0,50,100,0,50,100,0,50,100});
+  CHECK_EQ(cloud.size(),size_t(cloudWidth*cloudHeight*4));
+  for (int i=1;i<cloudWidth;++i) {
+    CHECK(std::abs(int(cloud[i*4+2])-int(cloud[i*4-2]))<4);
+    CHECK(cloud[i*4+2]<=cloud[i*4+3]);
+  }
+  const auto sparse=AirCloud({-1,-1,-1,-1,-1,-1,-1,-1,100});
+  CHECK_EQ(int(sparse[3]),0);
+  CHECK(sparse.back()>150);
+}
+
+// 用不同城市的独立快照模拟快速切换，迟到的数据只能影响所属城市。
+TEST_CASE(AirLegendFollowsAvailableData) {
+  using namespace app::atlas;
+  using Kind = AirLegend::Kind;
+  Air beijing, london;
+  CHECK(ResolveAirLegend(beijing).kind == Kind::kLoading);
+  beijing.next = 1;
+  beijing.samples.assign(9, -1);
+  beijing.time = "2027-01-01T02:00";
+  auto legend = ResolveAirLegend(beijing);
+  CHECK(legend.kind == Kind::kNoData && legend.centerAqi < 0 && legend.time.empty());
+
+  // 只有周边网格可用时，保留美标色带，不借用缺测中心点的时间或读数。
+  beijing.samples[0] = 45;
+  beijing.cloud = AirCloud(beijing.samples);
+  legend = ResolveAirLegend(beijing);
+  CHECK(legend.kind == Kind::kUsAqi && legend.centerAqi < 0 && legend.time.empty());
+  beijing.samples[4] = 0;
+  beijing.cloud = AirCloud(beijing.samples);
+  legend = ResolveAirLegend(beijing);
+  CHECK(legend.kind == Kind::kUsAqi && legend.centerAqi == 0);
+  CHECK_EQ(legend.time, "01-01 02:00 UTC");
+
+  CHECK(ResolveAirLegend(london).kind == Kind::kLoading);
+  beijing.city.aqi = 21;
+  beijing.city.time = "2027-01-01 10:00:00";
+  CHECK(ResolveAirLegend(london).kind == Kind::kLoading);
+  legend = ResolveAirLegend(beijing);
+  CHECK(legend.kind == Kind::kCnAqi && legend.centerAqi == 21);
+  CHECK_EQ(legend.time, "01-01 10:00 UTC+8");
+  beijing.city.time.clear();
+  CHECK(ResolveAirLegend(beijing).time.empty());
+
+  london.next = 1;
+  london.samples = {30};
+  CHECK(ResolveAirLegend(london).kind == Kind::kNoData);
+  london.samples.assign(9, 30);
+  london.cloud = AirCloud(london.samples);
+  london.time = "2027-02-30T25:00";
+  legend = ResolveAirLegend(london);
+  CHECK(legend.kind == Kind::kUsAqi && legend.centerAqi == 30 && legend.time.empty());
+  CHECK(ResolveAirLegend(beijing).kind == Kind::kCnAqi);
+}
+
+// 大陆瓦片使用偏移坐标，原始坐标不变，境外地图不偏移。
+TEST_CASE(MapProjectionKeepsSourceCoordinates) {
+  const app::atlas::Place center{"北京","",39.9042,116.4074};
+  const auto projected=app::atlas::ProjectForAmap(center);
+  CHECK_NEAR(projected.lat,39.9056,.0002);
+  CHECK_NEAR(projected.lon,116.4136,.0002);
+  CHECK_EQ(center.lon,116.4074);
+  const app::atlas::Place london{"London","",51.5074,-.1278};
+  const auto other=app::atlas::ProjectForAmap(london);
+  CHECK_EQ(other.lat,london.lat);
+  CHECK_EQ(other.lon,london.lon);
+}
+
 
 namespace {
 
@@ -34,6 +109,68 @@ bool WaitFor(const std::function<bool()>& condition, int timeout_ms) {
 }
 
 }  // namespace
+
+TEST_CASE(Build032MenuForecastDefault) {
+  CHECK_EQ(app::atlas::State{}.forecastDays,10);
+}
+
+TEST_CASE(Build032ForecastRange) {
+  data::WeatherSnapshot snapshot;
+  for(int i=0;i<15;++i) snapshot.daily.emplace_back().slot=i;
+  for(int n : {7,10,15}) {
+    const auto days=snapshot.Forecast(n);
+    CHECK_EQ(int(days.size()),n);
+    CHECK_EQ(days.back().slot,n-1);
+  }
+  snapshot.daily.erase(snapshot.daily.begin()+1);
+  CHECK_EQ(snapshot.Forecast(7).size(),size_t(6));
+  CHECK_EQ(snapshot.Forecast(7).back().slot,6);
+}
+
+TEST_CASE(Build032CityIndex) {
+  using namespace app::atlas;
+  CHECK(!State{}.cnWeather);
+  const std::string index=R"({"localCityAir":{"AQI":22},"airList":[
+    {"CITY_AIR_ID":"3100002027010100","AQI":"42"},
+    {"CITY_AIR_ID":"1100002027010100","AQI":"19","LEVELINDEX":"优",
+     "DATATIME":"2027-01-01 00:00:00","PM25":"6","o3":"18","PM10":"—"},
+    {"CITY_AIR_ID":"3201002027010100","AQI":"—"}]})";
+  CityAir air;
+  CHECK(ParseCityAir(index,"110000",&air));
+  CHECK(air.aqi==19 && air.quality=="优" && air.time=="2027-01-01 00:00:00");
+  CHECK(air.pm25==6 && air.o3==18 && !air.pm10);
+  CHECK(!ParseCityAir(index,"360100",&air));
+  CHECK(!ParseCityAir(index,"320100",&air));
+  CHECK(ParseCityAir(index,"310000",&air) && air.aqi==42);
+
+  // 仅显式启用时通过实际工作线程验证 HTTPS 请求，不依赖用户配置。
+  if (!GetEnvironmentVariableW(L"PANEBLOOM_LIVE_AQI",nullptr,0)) return;
+  const auto dir=WorkDir()/"city-index";
+  std::filesystem::create_directories(dir);
+  const View views[]={{{"北京","",39.90,116.40},9,0},{{"上海","",31.23,121.47},9,0},
+                      {{"南昌","",28.68,115.85},9,0}};
+  Start(nullptr,dir);
+  Model().cnWeather=true;
+  Model().forecastDays=10;
+  Save(false);
+  for(const auto& view:views) AirAt(view,true);
+  const bool finished=WaitFor([&]{
+    Drain();
+    for(const auto& view:views) if(!AirAt(view,false).next) return false;
+    return true;
+  },25000);
+  Stop();
+  Model()=State{};
+  Start(nullptr,dir);
+  Stop();
+  CHECK(finished && Model().cnWeather && Model().forecastDays==10);
+  for(const auto& view:views){
+    const auto& published=AirAt(view,false).city;
+    std::printf("CNEMC %s AQI %d %s\n",CityCode(view.place).c_str(),published.aqi,published.time.c_str());
+    CHECK(published.aqi>=0 && !published.quality.empty() && !published.time.empty());
+  }
+  Model()=State{};
+}
 
 TEST_CASE(WeatherExtendedDataAndCityLookup) {
   data::WeatherProvider provider;
@@ -204,12 +341,12 @@ TEST_CASE(WeatherProviderReportsParseFailureWithoutFakeValues) {
   provider.Stop();
 }
 
-// 缺测日保留空位，第十一天不补进来。
-TEST_CASE(WeatherTenDayWindow) {
+// 十五天预报中缺测日保留原来的位置。
+TEST_CASE(WeatherFifteenDayWindow) {
   data::WeatherProvider provider;
   std::string error;
   provider.SetTransportForTesting([](const std::string& url,std::string* body,std::string*) {
-    if (url.find("forecast_days=10")==std::string::npos) return false;
+    if (url.find("forecast_days=15")==std::string::npos) return false;
     *body=R"({"current":{"temperature_2m":4,"weather_code":1,"wind_direction_10m":270},
       "daily":{"time":["01","02","03","04","05","06","07","08","09","10","11"],
       "weather_code":[1,1,1,1,1,1,1,1,1,1,1],"temperature_2m_min":[1,null,1,1,1,1,1,1,1,1,1],
@@ -222,7 +359,21 @@ TEST_CASE(WeatherTenDayWindow) {
   auto key=data::WeatherProvider::MakeKey(city.latitude,city.longitude,city.unit);
   CHECK(WaitFor([&]{return provider.Get(key)!=nullptr;},2000));
   auto s=provider.Get(key);
-  CHECK(s->daily.size()==9 && s->daily.back().slot==9 && s->daily[1].slot==2);
+  CHECK(s->daily.size()==10 && s->daily.back().slot==10 && s->daily[1].slot==2);
   CHECK(s->direction==270 && s->daily.front().precipitation==0 && !s->daily.back().precipitation);
   provider.Stop();
+}
+
+TEST_CASE(MainlandSourcesParseCityAndPrices) {
+  app::atlas::CityAir air;
+  CHECK(app::atlas::CityCode({"北京","",39.9,116.4})=="110000");
+  CHECK(app::atlas::CityCode({"Shanghai","",31.2,121.4})=="310000");
+  CHECK(!app::atlas::ParseCityAir("{}", "110000", &air));
+  CHECK(!app::atlas::ParseCityAir(R"({"CityCode":310000,"AQI":58})","110000",&air));
+  CHECK(app::atlas::ParseCityAir(R"([{"CityCode":"110000","AQI":"58","PM2_5":"12","PM10":"—"}])","110000",&air));
+  CHECK(air.aqi==58 && air.pm25==12 && !air.pm10);
+  auto quote=app::atlas::ParseTencentQuote(R"({"data":{"sh600519":{
+    "qt":{"sh600519":["1","茅台","600519","1234","1200"]},
+    "data":{"data":["0930 1233 20","0931 1234 50"]}}}})","sh600519",true);
+  CHECK(quote.price==1234 && quote.prices.size()==2 && quote.currency=="CNY");
 }

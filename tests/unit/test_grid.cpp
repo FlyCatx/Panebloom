@@ -3,7 +3,7 @@
 #include <vector>
 
 #include "ai/ai_service.h"
-#include "app/layout_service.h"
+#include "app/desktop/layout_service.h"
 #include "config/config.h"
 #include "gfx/wallpaper.h"
 #include "layout/grid.h"
@@ -13,10 +13,45 @@
 using namespace dw;
 using namespace test;
 
+TEST_CASE(LayoutMonitorChoicesKeepExtendedUsbOutputs) {
+  const auto all=window::EnumerateMonitors();
+  const auto choices=window::LayoutMonitors();
+  CHECK(!choices.empty());
+  for (const auto& screen:all) {
+    bool found=false;
+    for (const auto& option:choices) if (option.device_name==screen.device_name) found=true;
+    if (screen.primary) CHECK(found);
+    DISPLAY_DEVICEW adapter{};
+    adapter.cb=sizeof(adapter);
+    for (DWORD i=0;EnumDisplayDevicesW(nullptr,i,&adapter,0);++i) {
+      if (screen.device_name!=adapter.DeviceName || screen.primary) continue;
+      CHECK(found == ((adapter.StateFlags&DISPLAY_DEVICE_MIRRORING_DRIVER)==0));
+    }
+  }
+}
+
+TEST_CASE(DisplayLabelUsesFullResolutionAndHidesDevicePath) {
+  window::MonitorInfo screen;
+  screen.device_name=LR"(\\.\DISPLAY17)";
+  screen.bounds={-2560,0,0,1440};
+  screen.work={-2560,0,0,1400};
+  auto label=window::DisplayLabel(screen);
+  CHECK(label.find(L"DISPLAY")==std::wstring::npos);
+  CHECK(label.find(L"17")!=std::wstring::npos);
+  CHECK(label.find(L"2560 × 1440")!=std::wstring::npos);
+  screen.primary=true;
+  CHECK(window::DisplayLabel(screen).size()>label.size());
+}
+
 TEST_CASE(GridSpansMetricsAndPlacementAreBounded) {
   CHECK(layout::LegalSpan({1, 1}));
   CHECK(layout::LegalSpan({4, 4}));
-  CHECK(!layout::LegalSpan({3, 3}));
+  CHECK(!layout::LegalSpan({1, 3}));
+  for (auto type : {config::WidgetType::kStocks, config::WidgetType::kMap}) {
+    CHECK(widget::Find(type)->spans.size() == 9u);
+    for (int w=2; w<=4; ++w) for (int h=2; h<=4; ++h)
+      CHECK(widget::Supports(type, {w,h}) && layout::LegalSpan({w,h}));
+  }
   CHECK(!layout::LegalSpan({0, 1}));
   CHECK(!layout::LegalSpan({5, 1}));
 
@@ -178,8 +213,13 @@ TEST_CASE(WidgetRegistryMatchesSerializedTypeNames) {
   std::string error;
   CHECK(widget::ValidateRegistry(&error));
   CHECK(widget::All().size() >= 40);
-  CHECK(widget::Supports(config::WidgetType::kAiChat, {2, 4}));
-  CHECK(widget::Supports(config::WidgetType::kAiChat, {4, 4}));
+  CHECK(widget::Supports(config::WidgetType::kAiChat, {2, 2}));
+  CHECK(widget::Supports(config::WidgetType::kAiChat, {4, 2}));
+  CHECK(!widget::Supports(config::WidgetType::kAiChat, {1, 1}));
+  CHECK(!widget::Supports(config::WidgetType::kAiChat, {1, 2}));
+  CHECK(!widget::Supports(config::WidgetType::kAiChat, {2, 1}));
+  CHECK(!widget::Supports(config::WidgetType::kAiChat, {2, 4}));
+  CHECK(!widget::Supports(config::WidgetType::kAiChat, {4, 4}));
   CHECK(widget::Supports(config::WidgetType::kGlass, {2, 2}));
   CHECK(widget::Supports(config::WidgetType::kGlass, {4, 2}));
   CHECK(widget::Supports(config::WidgetType::kGlass, {4, 4}));
@@ -190,7 +230,7 @@ TEST_CASE(WidgetRegistryMatchesSerializedTypeNames) {
   CHECK(widget::FindByName("does-not-exist") == nullptr);
 }
 
-TEST_CASE(GridAutoWorkAreaFillsEntireWorkspace) {
+TEST_CASE(GridAutoWorkAreaKeepsFixedDipAcrossResolutions) {
   const layout::WorkArea works[] = {
       {0, 0, 1920, 1040}, {0, 0, 2560, 1400}, {0, 0, 3840, 2120},
       {-1080, 0, 1080, 1880}, {0, 0, 1536, 832},
@@ -200,19 +240,19 @@ TEST_CASE(GridAutoWorkAreaFillsEntireWorkspace) {
     layout::Metrics metrics = layout::ComputeMetrics(region, work);
     CHECK(metrics.valid);
     CHECK(metrics.columns >= 4);
-    CHECK(metrics.columns == region.columns);
-    CHECK(metrics.rows == region.rows);
-    CHECK(metrics.pitch >= 40.0);
-    const double used_width = metrics.columns * metrics.pitch - metrics.gap;
-    const double used_height = metrics.rows * metrics.pitch - metrics.gap;
-    CHECK(metrics.origin_x <= 24.0);
-    CHECK(metrics.origin_y <= 24.0);
-    CHECK(metrics.origin_x + used_width >= work.width - 24.0);
-    CHECK(metrics.origin_y + used_height >= work.height - 24.0);
-    CHECK(used_width <= work.width + 0.01);
-    CHECK(used_height <= work.height + 0.01);
-    CHECK_NEAR(work.width - (metrics.origin_x + used_width), metrics.origin_x, 1.0);
-    CHECK_NEAR(work.height - (metrics.origin_y + used_height), metrics.origin_y, 1.0);
+    CHECK(metrics.columns<=region.columns);
+    CHECK_EQ(metrics.rows,region.rows);
+    CHECK_NEAR(metrics.pitch,67.,.001);
+    CHECK_NEAR(metrics.gap,8.,.001);
+    CHECK_NEAR(metrics.origin_x,work.width*.01,.001);
+    CHECK_NEAR(metrics.origin_y,work.height*.01,.001);
+    const double right=metrics.origin_x+metrics.columns*metrics.pitch-metrics.gap;
+    const double bottom=metrics.origin_y+metrics.rows*metrics.pitch-metrics.gap;
+    CHECK(right<=work.width+.01 && right+metrics.pitch>work.width);
+    CHECK(bottom<=work.height+.01 && bottom+metrics.pitch>work.height);
+    auto larger=layout::ComputeMetrics(layout::AutoWorkAreaRegion(work,1.25),work);
+    CHECK_NEAR(larger.pitch,83.75,.001);
+    CHECK_NEAR(larger.gap,10.,.001);
     // 旧默认仍然可识别，但不能再作为新默认使用。
     const layout::Region legacy = layout::LegacyDefaultRegion(work);
     CHECK(!(legacy.columns == region.columns && legacy.rows == region.rows &&
@@ -514,4 +554,26 @@ TEST_CASE(AiConnectionValidationAndUrlResolution) {
   override_url.chat_url = "https://proxy.example.com/chat";
   CHECK(ai::ResolveChatUrl(override_url, &url, &error));
   CHECK_EQ(url, std::string("https://proxy.example.com/chat"));
+}
+
+TEST_CASE(DockWorkAreaDoesNotRewriteGrid) {
+  window::MonitorInfo m;
+  m.handle=reinterpret_cast<HMONITOR>(1);m.device_name=L"Dock-test";m.primary=true;
+  m.work=RECT{0,0,1920,1040};m.bounds=RECT{0,0,1920,1080};
+  config::AppConfig cfg;
+  app::layout_service::EnsureScreens(&cfg,{m});
+  auto initial=cfg.screens.front().region;
+  for(int i:{1080,950,1040,1080}){
+    m.work=RECT{0,32,1920,i};
+    app::layout_service::EnsureScreens(&cfg,{m});
+    auto region=cfg.screens.front().region;
+    CHECK_EQ(region.rows,initial.rows);CHECK_EQ(region.columns,initial.columns);
+    CHECK_EQ(region.pitch,initial.pitch);
+  }
+  cfg.screens.front().mode="custom";cfg.screens.front().region.columns=21;
+  m.work=m.bounds;
+  app::layout_service::EnsureScreens(&cfg,{m});
+  CHECK_EQ(cfg.screens.front().region.columns,21);
+  m.dpi=144;
+  CHECK_EQ(app::layout_service::WorkAreaDip(m).width,1280.);
 }

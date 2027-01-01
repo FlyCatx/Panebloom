@@ -1,3 +1,4 @@
+// 图片资源加载与版本跟踪。主要接口为 Start、Stop、Request。
 #pragma once
 
 #include <windows.h>

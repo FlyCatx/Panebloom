@@ -146,6 +146,7 @@ class MediaService {
   void Stop();
   void SetActive(bool active);
   void SetCacheDir(const std::filesystem::path& cache_dir);
+  void Queue(int command,double fraction=0,uint64_t expected=0);
   void TogglePlayPause();
   void Next();
   void Previous();
@@ -156,15 +157,17 @@ class MediaService {
   struct Impl;
   void Run();
   void PollOnce();
-  void ExecuteCommand(int command);
-  void ExecuteSeek();
+  void ExecuteCommand(int command,uint64_t track,double fraction);
+
+
 
   std::unique_ptr<Impl> impl_;
   std::thread thread_;
   std::atomic<bool> stop_{false};
   std::atomic<bool> active_{false};
-  std::atomic<int> command_{0};
-  std::atomic<double> seek_fraction_{-1.0};
+  struct Action { int command; uint64_t track; double position; uint64_t sequence; };
+  std::vector<Action> pending_;
+  uint64_t serial_=0;
   mutable std::mutex mutex_;
   std::shared_ptr<const MediaSnapshot> snapshot_ = std::make_shared<MediaSnapshot>();
   Callback callback_;

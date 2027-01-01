@@ -1,7 +1,6 @@
 # GlassClone 液态玻璃着色器（克隆工程来源）
 
-本目录保存本地“克隆工程”的原始液态玻璃像素着色器字节码，供
-`src/gfx/liquid_glass_effect.cpp` 通过 D2D 自定义效果加载。
+本目录仅保留早期实验文件。以下迁移记录描述当时的实现。build033 和 build034 使用 [PaneGlass 源码编译路径](../../docs/GLASS_MATERIAL.md)，不嵌入这里的旧字节码。
 
 ## 来源
 
@@ -11,7 +10,7 @@
 - 字节码：`shader_00.cso`，31,687 字节，DXBC 容器（ps_5_0）。
 - SHA-256：`A9AE0A0017BAD9C583671A493A34940142B09EE1BE9A2D912727D9641DD0FC7F`。
 
-## 迁移方式
+## 历史迁移方式
 
 - 效果类、常量缓冲、属性绑定按 `clone_d2d.cpp` 的 `GlassEffect` 重写并迁入
   `src/gfx/liquid_glass_effect.{h,cpp}`；着色器字节码与 96B 常量缓冲字段保持不变。

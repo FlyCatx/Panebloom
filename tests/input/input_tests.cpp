@@ -1,3 +1,4 @@
+#include "content/organizer_store.h"
 #include "support/test_harness.h"
 
 #include <windows.h>
@@ -116,17 +117,19 @@ int ReadCount(const std::filesystem::path& path, const char* key) {
 
 void MoveCursorExact(int x, int y);
 
-void Click(int x, int y) {
+void Click(int x, int y, HWND probe) {
   MoveCursorExact(x, y);
   std::this_thread::sleep_for(std::chrono::milliseconds(80));
+  if (WindowFromPoint(POINT{x, y}) != probe) return;
   mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
   std::this_thread::sleep_for(std::chrono::milliseconds(40));
   mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
 }
 
-void Wheel(int x, int y) {
+void Wheel(int x, int y, HWND probe) {
   MoveCursorExact(x, y);
   std::this_thread::sleep_for(std::chrono::milliseconds(80));
+  if (WindowFromPoint(POINT{x, y}) != probe) return;
   mouse_event(MOUSEEVENTF_WHEEL, 0, 0, WHEEL_DELTA, 0);
 }
 
@@ -156,9 +159,73 @@ void MoveCursorExact(int x, int y) {
 
 }  // namespace
 
+// 在隔离数据中检查真实待办对话框，锁定位置后也必须在同区松手且未拖动时才触发。
+TEST_CASE(TodoBlankReleaseCreatesOnceForSecondList) {
+  SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+  const auto run = WorkDir() / Utf8ToUtf16("todo-" + RandomHex(5));
+  const auto folder = run / L"config", data = run / L"data";
+  std::filesystem::create_directories(data / L"content");
+  std::filesystem::copy(SourceDir() / L"tests/fixtures/drag", folder, std::filesystem::copy_options::recursive);
+  std::string error;
+  CHECK(path::WriteFileAtomic(folder / L"widget.json", R"({
+    "schema_version":1,"theme":"theme.json","widgets":[{"id":"todo-test","type":"todo",
+    "monitor":"primary","anchor":"top-left","offset":{"x":120,"y":120},"size":{"width":264,"height":264},
+    "layer":"overlay","input":"interactive","draggable":false,"settings":{"list_id":"second"}}]})", &error));
+  const auto document = data / L"content/content.json";
+  CHECK(path::WriteFileAtomic(document, R"({"schema_version":1,"revision":2,"tasks":[],"lists":[
+    {"id":"first","name":"One","revision":1,"created_at":1,"updated_at":1},
+    {"id":"second","name":"Two","revision":2,"created_at":2,"updated_at":2}]})", &error));
+  PROCESS_INFORMATION app{};
+  CHECK(Spawn(BinDir() / L"panebloom.exe",
+      {L"--config",folder.wstring(),L"--schemas",(SourceDir()/L"schemas").wstring(),
+       L"--data-dir",data.wstring(),L"--no-tray",L"--no-live-wallpaper",L"--exit-after",L"16000"}, &app, &error));
+  ChildGuard guard{&app};
+  const HWND card = WaitForWindow(app.dwProcessId, L"DesktopWidget.WidgetWindow", 9000);
+  RECT rect{};
+  CHECK(card && GetClientRect(card, &rect));
+  const int revision = ReadCount(document, "revision");
+  CHECK(revision >= 2);
+  const auto blank = MAKELPARAM(rect.right / 2, rect.bottom * 2 / 3);
+  const auto down = [&] { CHECK(PostMessageW(card, WM_LBUTTONDOWN, MK_LBUTTON, blank)); };
+  const auto up = [&] { CHECK(PostMessageW(card, WM_LBUTTONUP, 0, blank)); };
+  const auto dialog = [&](int ms) { return WaitForWindow(app.dwProcessId, L"DesktopWidget.InputDialog", ms); };
+  down();
+  CHECK(PostMessageW(card, WM_CANCELMODE, 0, 0));
+  up();
+  down();
+  CHECK(PostMessageW(card, WM_CAPTURECHANGED, 0, 0));
+  up();
+  down();
+  CHECK(PostMessageW(card, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(rect.right / 3, rect.bottom / 2)));
+  up();
+  down();
+  CHECK(!dialog(300));
+  up();
+  const HWND cancel = dialog(2000);
+  CHECK(cancel && PostMessageW(cancel, WM_COMMAND, IDCANCEL, 0));
+  // 桌面托管的卡片可能始终可用。等待异步取消真正销毁弹窗，再开始下次操作。
+  for (int i = 0; i < 100 && (IsWindow(cancel) || !IsWindowEnabled(card)); ++i) Sleep(20);
+  CHECK(IsWindowEnabled(card) && !IsWindow(cancel));
+  CHECK_EQ(ReadCount(document, "revision"), revision);
+  down();
+  up();
+  const HWND create = dialog(2000);
+  CHECK(create && SendDlgItemMessageW(create, 100, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(L"Second task")));
+  CHECK(PostMessageW(create, WM_COMMAND, IDOK, 0));
+  for (int i = 0; i < 100 && ReadCount(document, "revision") == revision; ++i) Sleep(20);
+  std::string saved;
+  CHECK(path::ReadFileToString(document, 65536, &saved, &error));
+  json::Document parsed;
+  CHECK(json::Document::Parse(saved, json::Limits{}, &parsed, &error));
+  const auto* tasks = cJSON_GetObjectItemCaseSensitive(parsed.root(), "tasks");
+  CHECK_EQ(cJSON_GetArraySize(tasks), 1);
+  const auto* list = cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(tasks, 0), "list_id");
+  CHECK(cJSON_IsString(list) && std::string(list->valuestring) == "second");
+}
+
 TEST_CASE(DragMovesInteractiveWidget) {
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-  const std::filesystem::path app_path = BinDir() / L"desktop_widget.exe";
+  const std::filesystem::path app_path = BinDir() / L"panebloom.exe";
   CHECK(path::PathExists(app_path));
   const std::filesystem::path data_dir = WorkDir() / (L"drag-data-" + Utf8ToUtf16(RandomHex(4)));
   std::error_code ec;
@@ -199,9 +266,28 @@ TEST_CASE(DragMovesInteractiveWidget) {
   CHECK(GetWindowRect(widget, &preview));
   CHECK_EQ(preview.left, before.left + 400);
   CHECK_EQ(preview.top, before.top + 300);
+  HWND outline=FindWindowExW(GetParent(widget),nullptr,L"Static",L"");
+  CHECK(outline!=nullptr);
+  // 同一桌面父窗口中，落位框必须排在实际组件之后。
+  bool underneath=false;
+  for(HWND next=GetWindow(widget,GW_HWNDNEXT);next;next=GetWindow(next,GW_HWNDNEXT))
+    if(next==outline){underneath=true;break;}
+  CHECK(underneath);
+  RECT snap{};CHECK(GetWindowRect(outline,&snap));
+  CHECK(std::abs((snap.right-snap.left)-(before.right-before.left))<=1);
+  CHECK(std::abs((snap.bottom-snap.top)-(before.bottom-before.top))<=1);
+  HRGN ring=CreateRectRgn(0,0,0,0);
+  // 内外沿的覆盖度由分层位图决定，不能再用整数区域裁掉半透明像素。
+  CHECK(ring!=nullptr);
+  const int region=GetWindowRgn(outline,ring);
+  DeleteObject(ring);
+  CHECK_EQ(region,ERROR);
+  constexpr LONG_PTR flags=WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_NOACTIVATE;
+  CHECK_EQ(GetWindowLongPtrW(outline,GWL_EXSTYLE)&flags,flags);
   SendMessageW(widget, WM_KEYDOWN, VK_ESCAPE, 0);
   CHECK(GetWindowRect(widget, &preview));
   CHECK(EqualRect(&preview, &before));
+  CHECK(!IsWindow(outline));
   // 快速松手时没有最后一次 WM_MOUSEMOVE，仍按松手坐标提交。
   MoveCursorExact(center_x, center_y);
   SendMessageW(widget, WM_LBUTTONDOWN, MK_LBUTTON, center_client);
@@ -248,7 +334,7 @@ TEST_CASE(DragMovesInteractiveWidget) {
 TEST_CASE(DesktopWidgetStaysBehindForegroundWindow) {
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
   const std::filesystem::path probe_path = BinDir() / L"input_probe.exe";
-  const std::filesystem::path app_path = BinDir() / L"desktop_widget.exe";
+  const std::filesystem::path app_path = BinDir() / L"panebloom.exe";
   CHECK(path::PathExists(probe_path));
   CHECK(path::PathExists(app_path));
   path::EnsureDirectory(WorkDir(), nullptr);
@@ -301,7 +387,7 @@ TEST_CASE(DesktopWidgetStaysBehindForegroundWindow) {
   const UINT dpi = GetDpiForWindow(widget);
   const double scale = static_cast<double>(dpi) / 96.0;
   const int outside_x = std::max(4, static_cast<int>(rect.left) - static_cast<int>(60 * scale));
-  const int outside_y = std::max(4, static_cast<int>(rect.top) - static_cast<int>(60 * scale));
+  const int outside_y = rect.top + (rect.bottom - rect.top) / 2;
   const int inside_x = rect.left + (rect.right - rect.left) / 2;
   const int inside_y = rect.top + (rect.bottom - rect.top) / 2;
   const int region_x = rect.left + (rect.right - rect.left) * 3 / 4;
@@ -326,43 +412,170 @@ TEST_CASE(DesktopWidgetStaysBehindForegroundWindow) {
   }
   for (int y : {0, bottom / 2, bottom}) CHECK(PtInRegion(shape, right / 2, y));
   DeleteObject(shape);
-  std::this_thread::sleep_for(std::chrono::milliseconds(600));
-
-  Click(outside_x, outside_y);
-  std::this_thread::sleep_for(std::chrono::milliseconds(350));
-  if (ReadCount(counts, "left") <= 0) {
-    // 打包和并行测试期间控制台窗口可能短暂抢走前台；重新声明探针前台后
-    // 再点击一次，避免把环境焦点切换误判为命中失败。
-    SetForegroundWindow(probe_window);
-    std::this_thread::sleep_for(std::chrono::milliseconds(120));
-    Click(outside_x, outside_y);
-    std::this_thread::sleep_for(std::chrono::milliseconds(350));
-  }
-  const int left_after_outside = ReadCount(counts, "left");
-  CHECK(left_after_outside > 0);
-
-  Wheel(outside_x, outside_y);
-  std::this_thread::sleep_for(std::chrono::milliseconds(350));
-  if (ReadCount(counts, "wheel") <= 0) {
-    // Wheel routing follows the foreground queue; a concurrent console or
-    // shell window can steal it between the click and the wheel. Re-assert the
-    // probe once, then require the delivery to succeed.
-    SetForegroundWindow(probe_window);
-    std::this_thread::sleep_for(std::chrono::milliseconds(120));
-    Wheel(outside_x, outside_y);
-    std::this_thread::sleep_for(std::chrono::milliseconds(450));
-  }
-  CHECK(ReadCount(counts, "wheel") > 0);
-
-  Click(inside_x, inside_y);
-  std::this_thread::sleep_for(std::chrono::milliseconds(400));
-  const int left_after_inside = ReadCount(counts, "left");
-  CHECK(left_after_inside > left_after_outside);
-  Click(region_x, region_y);
-  std::this_thread::sleep_for(std::chrono::milliseconds(400));
-  CHECK(ReadCount(counts, "left") > left_after_inside);
+  // 让探针覆盖实际测试区域，焦点被抢时避免误点外部窗口。
+  CHECK(SetWindowPos(probe_window, HWND_TOPMOST, outside_x - 48, outside_y - 64,
+                     region_x - outside_x + 160, region_y - outside_y + 160, SWP_SHOWWINDOW));
+  auto deliver = [&](int x, int y, const char* key, void (*send)(int, int, HWND), int before) {
+    for (int attempt = 1; attempt <= 3; ++attempt) {
+      SetForegroundWindow(probe_window);
+      const HWND target = WindowFromPoint(POINT{x, y});
+      if (target == probe_window) {
+        send(x, y, probe_window);
+        for (int poll = 0; poll < 25; ++poll) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(20));
+          const int now = ReadCount(counts, key);
+          if (now > before) return now;
+        }
+      } else {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      }
+      std::cerr << "probe attempt=" << attempt << " key=" << key << " before=" << before
+                << " left=" << ReadCount(counts, "left") << " wheel=" << ReadCount(counts, "wheel")
+                << " target=" << target << " probe=" << probe_window
+                << " foreground=" << GetForegroundWindow() << " point=" << x << "," << y << std::endl;
+      if (target == widget) break;
+    }
+    return -1;
+  };
+  const int left = deliver(outside_x, outside_y, "left", Click, 0);
+  CHECK(left > 0);
+  CHECK(deliver(outside_x, outside_y, "wheel", Wheel, 0) > 0);
+  const int inside = deliver(inside_x, inside_y, "left", Click, left);
+  CHECK(inside > left);
+  CHECK(deliver(region_x, region_y, "left", Click, inside) > inside);
   CHECK(IsWindow(widget));
 
   StopProcess(&app);
   StopProcess(&probe);
+}
+
+// 真实宿主中验证收纳边框按网格改变大小，保存非预设跨度，关闭不涉及用户文件。
+TEST_CASE(OrganizerBorderSnapsToGrid) {
+  auto run=WorkDir()/Utf8ToUtf16("organizer-"+RandomHex(5));
+  auto folder=run/L"config";
+  std::filesystem::create_directories(run);
+  std::filesystem::copy(SourceDir()/L"tests"/L"fixtures"/L"drag",folder,std::filesystem::copy_options::recursive);
+  std::string source,error;
+  CHECK(path::ReadFileToString(folder/L"widget.json",65536,&source,&error));
+  source.replace(source.find("\"text\""),6,"\"organizer\"");
+  source.erase(source.find("\"text\": \"drag me\","),std::string("\"text\": \"drag me\",").size());
+  CHECK(path::WriteFileAtomic(folder/L"widget.json",source,&error));
+  // 测试宿主将退出还原限制在临时目录。用真实文件让第二排也参与绘制。
+  auto data=run/L"data";
+  std::filesystem::create_directories(data/L"test-desktop");
+  dw::organizer::Store fixture;
+  fixture.Load(data/L"organizer",data/L"test-desktop");
+  for(int i=0;i<12;++i){
+    auto file=fixture.desktop/(std::to_wstring(i)+L".txt");
+    CHECK(path::WriteFileAtomic(file,"fixture",&error));
+    CHECK(fixture.Add("drag-target",file));
+  }
+  PROCESS_INFORMATION app{};
+  CHECK(Spawn(BinDir()/L"dw_acceptance_host.exe",
+      {L"--config",folder.wstring(),L"--schemas",(SourceDir()/L"schemas").wstring(),
+       L"--plugins",(BinDir()/L"plugins").wstring(),L"--worker",(BinDir()/L"plugin_worker.exe").wstring(),
+       L"--data-dir",(run/L"data").wstring(),L"--no-tray",L"--no-live-wallpaper",L"--exit-after",L"12000"},&app,&error));
+  ChildGuard guard{&app};
+  HWND box=WaitForWindow(app.dwProcessId,L"DesktopWidget.WidgetWindow",9000);
+  CHECK(box!=nullptr);
+  // 初始化时系统服务可能泵送消息，等待宿主完成初始化再进行同步输入。
+  const auto ready=run/L"data"/L"environment.json";
+  for(int i=0;i<100&&!std::filesystem::exists(ready);++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  CHECK(std::filesystem::exists(ready));
+  RECT before{},after{};
+  CHECK(GetWindowRect(box,&before));
+  // 标题拖动只改变屏幕位置，取消后按原坐标继续测边框。
+  int mid=(before.right-before.left)/2;
+  int title=MulDiv(14,int(GetDpiForWindow(box)),96);
+  SendMessageW(box,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(mid,title));
+  SendMessageW(box,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(mid+48,title+36));
+  CHECK(GetWindowRect(box,&after));
+  RECT expected=before;
+  OffsetRect(&expected,48,36);
+  CHECK(EqualRect(&expected,&after));
+  SendMessageW(box,WM_CANCELMODE,0,0);
+  CHECK(GetWindowRect(box,&after) && EqualRect(&before,&after));
+  int x=before.right-3,y=(before.top+before.bottom)/2;
+  auto send=[&](UINT msg,int dx){
+    DWORD_PTR result=0;
+    return SendMessageTimeoutW(box,msg,msg==WM_LBUTTONUP?0:MK_LBUTTON,
+      MAKELPARAM(x+dx-before.left,y-before.top),SMTO_ABORTIFHUNG|SMTO_BLOCK,3000,&result);
+  };
+  CHECK(send(WM_LBUTTONDOWN,0));
+  CHECK(send(WM_MOUSEMOVE,80));
+  // 松开前窗口本身应已变宽，取消必须还原且不得写入布局。
+  for(int i=0;i<60;++i){
+    CHECK(GetWindowRect(box,&after));
+    if(after.right>before.right)break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  CHECK(after.right>before.right);
+  CHECK(send(WM_CANCELMODE,0));
+  CHECK(GetWindowRect(box,&after));
+  CHECK(EqualRect(&before,&after));
+  CHECK(send(WM_LBUTTONDOWN,0));
+  CHECK(send(WM_MOUSEMOVE,80));
+  CHECK(send(WM_LBUTTONUP,80));
+  CHECK(GetWindowRect(box,&after));
+  CHECK(after.left==before.left&&after.right>before.right&&after.bottom==before.bottom);
+  before=after;
+  x=(before.left+before.right)/2;y=before.bottom-2;
+  CHECK(send(WM_LBUTTONDOWN,0));
+  SendMessageW(box,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(x-before.left,y-before.top+100));
+  CHECK(GetWindowRect(box,&after) && after.bottom>before.bottom && after.top==before.top);
+  // 使用屏幕固定点回拉，松手时网格未变也必须恢复准确窗口大小。
+  CHECK(send(WM_MOUSEMOVE,0));
+  CHECK(send(WM_LBUTTONUP,0));
+  CHECK(GetWindowRect(box,&after) && EqualRect(&before,&after));
+}
+
+TEST_CASE(LargeClockDragPreviewAndCancel) {
+  for(auto dims:{std::pair{2,4},std::pair{4,2},std::pair{4,4}}){
+    auto run=WorkDir()/Utf8ToUtf16("clock-"+RandomHex(5));
+    auto folder=run/L"config";
+    std::filesystem::create_directories(run);
+    std::filesystem::copy(SourceDir()/L"tests"/L"fixtures"/L"drag",folder,std::filesystem::copy_options::recursive);
+    std::string source,error;
+    CHECK(path::ReadFileToString(folder/L"widget.json",65536,&source,&error));
+    source.replace(source.find("\"text\""),6,"\"clock\"");
+    // 用旧尺寸迁移到当前屏幕网格，读取保存结果确保测到目标规格。
+    source.resize(source.find("\"settings\""));
+    source+="\"settings\":{}}]}";
+    source.replace(source.find("320"),3,std::to_string(dims.first*68-8));
+    source.replace(source.find("160"),3,std::to_string(dims.second*68-8));
+    CHECK(path::WriteFileAtomic(folder/L"widget.json",source,&error));
+    PROCESS_INFORMATION app{};
+    CHECK(Spawn(BinDir()/L"panebloom.exe",
+      {L"--config",folder.wstring(),L"--schemas",(SourceDir()/L"schemas").wstring(),
+       L"--data-dir",(run/L"data").wstring(),L"--no-tray",L"--no-live-wallpaper",L"--exit-after",L"12000"},&app,&error));
+    ChildGuard guard{&app};
+    HWND clock=WaitForWindow(app.dwProcessId,L"DesktopWidget.WidgetWindow",9000);
+    CHECK(clock!=nullptr);
+    for(int i=0;i<100&&!std::filesystem::exists(run/L"data/environment.json");++i)Sleep(25);
+    std::string saved;
+    CHECK(path::ReadFileToString(folder/L"widget.json",65536,&saved,&error));
+    CHECK(saved.find("\"columns\": "+std::to_string(dims.first)+", \"rows\": "+std::to_string(dims.second)+"}")!=saved.npos);
+    RECT before{},moved{};
+    CHECK(GetWindowRect(clock,&before));
+    int x=(before.right-before.left)/2,y=(before.bottom-before.top)/2;
+    SendMessageW(clock,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(x,y));
+    SendMessageW(clock,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(x+48,y+36));
+    CHECK(GetWindowRect(clock,&moved));
+    CHECK_EQ(moved.left,before.left+48);
+    CHECK_EQ(moved.top,before.top+36);
+    HWND outline=FindWindowExW(GetParent(clock),nullptr,L"Static",L"");
+    CHECK(outline!=nullptr);
+    RECT snap{};
+    CHECK(GetWindowRect(outline,&snap));
+    CHECK(std::abs((snap.right-snap.left)-(before.right-before.left))<=1);
+    CHECK(std::abs((snap.bottom-snap.top)-(before.bottom-before.top))<=1);
+    // 重定位后系统可以补发鼠标悬停消息，不应改变刚提交的预览位置。
+    SendMessageW(clock,WM_MOUSEMOVE,0,MAKELPARAM(x+97,y+50));
+    RECT after_hover{};
+    CHECK(GetWindowRect(clock,&after_hover) && EqualRect(&moved,&after_hover));
+    SendMessageW(clock,WM_KEYDOWN,VK_ESCAPE,0);
+    CHECK(GetWindowRect(clock,&moved)&&EqualRect(&moved,&before));
+    CHECK(!IsWindow(outline));
+  }
 }

@@ -8,6 +8,7 @@
  */
 #include "gfx/wallpaper.h"
 
+#include "i18n/localization.h"
 #include "scene/scene.h"
 
 #include <d2d1_1.h>
@@ -30,6 +31,7 @@
 #include "common/path.h"
 #include "common/strings.h"
 #include "gfx/liquid_glass.h"
+#include "geometry/geometry.h"
 #include "gfx/render_device.h"
 #include "gfx/wallpaper_host.h"
 #include "gfx/wallpaper_source.h"
@@ -39,12 +41,11 @@ namespace dw::gfx {
 namespace {
 
 constexpr double kPi = 3.14159265358979323846;
-// 动态壁纸抓取间隔与降采样上限：玻璃只需要低频背景更新，限制 CPU 读回与
-// C# 材质重算的频率，避免与视频壁纸帧率绑定。
-constexpr int64_t kLiveCaptureIntervalMs = 115;
+// UI 仅轮询已经可用的帧，视频抓取线程独立控制节奏。
+constexpr int64_t kLiveCaptureIntervalMs = 12;
 constexpr UINT kLiveMaxWidth = 960;
 constexpr UINT kLiveMaxHeight = 600;
-constexpr int64_t kLiveRetryIntervalMs = 4000;
+constexpr int64_t kLiveRetryIntervalMs = 1000;
 
 }  // namespace
 
@@ -118,19 +119,21 @@ using Microsoft::WRL::ComPtr;
 constexpr float kBlurSigma = 18.0f;
 constexpr float kBackdropScale = 1.0f;
 
-// 功能：把任意来源位图的矩形裁块经高斯模糊与 GlassClone 效果烘焙成一张卡片位图。
-// 参数：crop 使用来源像素坐标；output_* 是裁块像素尺寸；radius_px 是玻璃圆角半径；
-// blur_px 是设备像素下的高斯 sigma。plain 为真时只保留高斯模糊，不跑光学效果。
-// 返回：成功时返回 TARGET 位图；失败写 error。调用方持有返回位图。
-// 线程：拥有 context 的 UI 线程；内部保存并恢复目标，不访问壁纸或文件。
-// 功能：设置页预览的白色大底 + 黑色文字来源。使用 GDI DIB 生成确定性的
-// BGRA 图像，供 GlassClone 折射；不读壁纸、不写文件。
-// 参数：width/height 为预览像素尺寸；输出 bgra 为 width*height*4。
-bool BuildGlassPreviewSource(int width, int height, std::vector<uint8_t>* bgra,
-                             std::string* error) {
-  if (!bgra || width < 2 || height < 2) {
-    if (error) *error = "invalid glass preview source size";
-    return false;
+// 仅在切换样张、语言、DPI 或尺寸时生成底图。条纹穿过上下沿，斜线覆盖转角。
+bool BuildGlassPreviewSource(int width, int height, GlassPreviewPattern pattern, float scale,
+                             std::vector<uint8_t>* bgra, std::string* error) {
+  if (!bgra || width < 2 || height < 2) return false;
+  if (pattern!=GlassPreviewPattern::Text) {
+    bgra->resize(static_cast<size_t>(width)*height*4);
+    constexpr uint32_t colors[]={0x151A39,0x45DCBE,0x6675E8,0xFF777D,0xFFCE67,0x362F76};
+    for(int y=0;y<height;++y) for(int x=0;x<width;++x) {
+      const uint32_t rgb=pattern==GlassPreviewPattern::Stripes ?
+          (int(y/(14*scale))%2 ? 0x15171D : 0xF6F6FA) :
+          colors[int((x+.78f*y)/(24.f*scale))%6];
+      auto* px=bgra->data()+4*(y*width+x);
+      px[0]=uint8_t(rgb); px[1]=uint8_t(rgb>>8); px[2]=uint8_t(rgb>>16); px[3]=255;
+    }
+    return true;
   }
   BITMAPINFO info{};
   info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -171,15 +174,10 @@ bool BuildGlassPreviewSource(int width, int height, std::vector<uint8_t>* bgra,
                                 L"Microsoft YaHei UI");
   HGDIOBJ old_font = SelectObject(dc, title_font);
   RECT title{12, 10, width - 12, 10 + title_height + 4};
-  ::DrawTextW(dc, L"液态玻璃", -1, &title, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+  ::DrawTextW(dc, i18n::TW(i18n::S::kGlassMaterial), -1, &title, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
   SelectObject(dc, body_font);
   RECT body{12, title.bottom + 4, width - 12, height - 8};
-  const wchar_t* text =
-      L"白色打底，黑色文字铺满整张预览。\n"
-      L"较小的液态玻璃叠在正文之上。\n"
-      L"文字在玻璃边缘被折射和模糊。\n"
-      L"拖动模糊与透明度查看差异。\n"
-      L"白色打底，黑色文字铺满整张预览。";
+  const wchar_t* text = i18n::TW(i18n::S::kGlassPreviewBody);
   ::DrawTextW(dc, text, -1, &body, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
   bgra->resize(static_cast<size_t>(width) * height * 4);
   std::memcpy(bgra->data(), bits, bgra->size());
@@ -194,147 +192,68 @@ bool BuildGlassPreviewSource(int width, int height, std::vector<uint8_t>* bgra,
   return true;
 }
 
-// 功能：按圆角矩形覆盖率把玻璃裁块合成到预览底图上；alpha 同时乘透明度。
-// 说明：glass 为预乘 BGRA；底图不透明。只用于设置页的小图，不进入组件绘制路径。
-// 功能：把设置页/组件的 GlassParams 映射为当前调试版 GlassClone 预设。
-// 说明：折射带以 500px 参考玻璃为基准，材质内部按卡片短边再缩放。
-LiquidGlassPreset ToLiquidPreset(const GlassParams& params) {
+// 将用户设置收敛到安全范围。着色留给场景底板，不在着色器里重复叠加。
+LiquidGlassPreset ToLiquidPreset(const GlassParams& input, ui::GlassEdgeStyle edge) {
+  const auto params = ClampGlassParams(input);
   LiquidGlassPreset preset;
+  preset.edge = edge;
+  preset.band_dip = params.band_dip;
   preset.blur = params.blur;
-  preset.refraction = 30.0f + params.refraction * 1.5f;
+  preset.refraction = params.refraction;
   preset.refraction_factor = params.ior;
   preset.dispersion = params.dispersion;
-  preset.fresnel = params.fresnel * 40.0f;
-  preset.glare = params.glare * 80.0f;
+  preset.fresnel = params.fresnel;
+  preset.glare = params.glare;
   preset.glare_angle = params.light_angle;
   preset.plain = params.plain;
   return preset;
 }
 
-void CompositeGlassPreview(uint8_t* base, int base_width, const uint8_t* glass, int glass_width,
-                           int glass_height, int left, int top, float radius, float opacity) {
-  const float half_w = glass_width * 0.5f;
-  const float half_h = glass_height * 0.5f;
-  const float clamped_radius = std::clamp(radius, 0.0f, std::min(half_w, half_h));
-  for (int y = 0; y < glass_height; ++y) {
-    const float py = y + 0.5f - half_h;
-    for (int x = 0; x < glass_width; ++x) {
-      const float px = x + 0.5f - half_w;
-      const float qx = std::fabs(px) - (half_w - clamped_radius);
-      const float qy = std::fabs(py) - (half_h - clamped_radius);
-      const float outside = std::sqrt(std::max(qx, 0.0f) * std::max(qx, 0.0f) +
-                                      std::max(qy, 0.0f) * std::max(qy, 0.0f));
-      const float signed_distance = outside + std::min(std::max(qx, qy), 0.0f) -
-                                    clamped_radius;
-      const float coverage = std::clamp(0.5f - signed_distance, 0.0f, 1.0f);
-      if (coverage <= 0.0f) continue;
-      const size_t src = (static_cast<size_t>(y) * glass_width + x) * 4;
-      const size_t dst = (static_cast<size_t>(top + y) * base_width + left + x) * 4;
-      const float alpha = (glass[src + 3] / 255.0f) * coverage * opacity;
-      if (alpha <= 0.0f) continue;
-      for (int channel = 0; channel < 3; ++channel) {
-        base[dst + channel] = static_cast<uint8_t>(std::clamp(
-            base[dst + channel] * (1.0f - alpha) + glass[src + channel], 0.0f, 255.0f));
-      }
-      base[dst + 3] = 255;
-    }
-  }
-}
-
 }  // namespace
 
-bool WallpaperBackdrop::RenderGlassPreview(int width, int height, float radius,
-                                           const GlassParams& params, scene::HostImage* output,
-                                           std::string* error) const {
-  if (!output || width < 16 || height < 16 || width > 1024 || height > 1024) {
-    if (error) *error = "invalid glass preview size";
-    return false;
+// 样张与组件经过同一材质入口。管理窗口只读设备位图，避免拖动控件时阻塞等待回读。
+bool WallpaperBackdrop::RenderGlassPreview(int width, int height, float radius, float dpi,
+                                           GlassPreviewPattern pattern, const GlassParams& params,
+                                           GlassPreviewFrame* output, std::string* error) const {
+  if (!output || !device_ || !initialized_ || width<16 || height<16 ||
+      width>1536 || height>1536 || !std::isfinite(dpi) || dpi<48 || dpi>384) return false;
+  *output={};
+  const auto key=std::to_wstring(width)+L"x"+std::to_wstring(height)+L"|"+
+      std::to_wstring(dpi)+L"|"+std::to_wstring(device_->generation())+L"|"+
+      std::to_wstring(static_cast<int>(pattern))+L"|"+
+      std::to_wstring(static_cast<int>(i18n::CurrentLocale()));
+  const float scale=dpi/96.f;
+  if (!preview_source_ || key!=glass_preview_key_) {
+    std::vector<uint8_t> pixels;
+    if (!BuildGlassPreviewSource(width,height,pattern,scale,&pixels,error)) return false;
+    Microsoft::WRL::ComPtr<ID2D1DeviceContext> dc;
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1> bitmap;
+    const auto props=D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_PREMULTIPLIED),dpi,dpi);
+    if (FAILED(device_->d2d_device()->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE,&dc)) ||
+        FAILED(dc->CreateBitmap(D2D1::SizeU(width,height),pixels.data(),width*4,props,&bitmap))) return false;
+    preview_source_=std::move(bitmap);
+    glass_preview_bgra_=std::move(pixels);
+    glass_preview_key_=key;
+    ++preview_stamp_;
   }
-  const uint64_t generation = device_ ? device_->generation() : 0;
-  const std::wstring key = std::to_wstring(width) + L"x" + std::to_wstring(height) + L"|" +
-                           std::to_wstring(static_cast<int>(std::lround(radius))) + L"|" +
-                           std::to_wstring(HashGlassParams(params)) + L"|" +
-                           std::to_wstring(generation) + L"|v2";
-  output->id = 1;
-  output->width = static_cast<uint32_t>(width);
-  output->height = static_cast<uint32_t>(height);
-  output->pitch = static_cast<uint32_t>(width * 4);
-  if (key == glass_preview_key_ &&
-      glass_preview_bgra_.size() == static_cast<size_t>(width) * height * 4) {
-    output->bgra = glass_preview_bgra_;
-    return true;
-  }
-
-  std::vector<uint8_t> base;
-  if (!BuildGlassPreviewSource(width, height, &base, error)) return false;
-  // 比白色大底小的玻璃：宽度约 72%，放在标题下方的正文区域，居中；圆角沿用
-  // 组件半径并限制在小图范围内。标题保持清晰，正文在玻璃内被折射。
-  const int glass_width = std::max(32, std::min(width - 24, width * 72 / 100));
-  const int glass_height = std::max(24, std::min(height - 40, height * 60 / 100));
-  const int left = (width - glass_width) / 2;
-  int top = std::max(34, (height - glass_height) / 2 + 10);
-  if (top + glass_height > height - 8) {
-    // 小尺寸下仍保证玻璃完整落在白色大底内。
-    const int adjusted = std::max(8, height - glass_height - 8);
-    top = adjusted;
-  }
-  const float glass_radius =
-      std::clamp(radius, 2.0f, static_cast<float>(std::min(glass_width, glass_height)) * 0.45f);
-  LiquidGlassSource glass_source;
-  glass_source.bgra = base.data();
-  glass_source.bytes = base.size();
-  glass_source.width = static_cast<UINT>(width);
-  glass_source.height = static_cast<UINT>(height);
-  glass_source.pitch = static_cast<UINT>(width * 4);
-  glass_source.draw_x = 0.0f;
-  glass_source.draw_y = 0.0f;
-  glass_source.draw_width = static_cast<float>(width);
-  glass_source.draw_height = static_cast<float>(height);
-  glass_source.tile = false;
-  glass_source.stamp = 1;
-  const RECT monitor_rect{0, 0, width, height};
-  const RECT glass_rect{left, top, left + glass_width, top + glass_height};
-  Microsoft::WRL::ComPtr<ID2D1Bitmap1> baked;
-  float baked_scale = 1.0f;
-  LiquidGlassPreset preview_preset = ToLiquidPreset(params);
-  // 白色底上无 tint 的克隆玻璃几乎只剩边缘；设置页预览加一层很淡的冷色，
-  // 让“较小的玻璃”在白色大底上可辨认。
-  preview_preset.tint_r = 140.0f;
-  preview_preset.tint_g = 155.0f;
-  preview_preset.tint_b = 180.0f;
-  preview_preset.tint_alpha = 0.16f;
-  if (!liquid_glass_.BakeToBitmap(monitor_rect, glass_rect, 96.0f,
-                                  static_cast<float>(glass_width),
-                                  static_cast<float>(glass_height), glass_radius,
-                                  glass_source, preview_preset, &baked,
-                                  &baked_scale, error)) {
-    return false;
-  }
-  if (!baked) {
-    if (error) *error = "glass preview bake failed";
-    return false;
-  }
-  (void)baked_scale;
-
-  // 回读玻璃裁块：材质用自己的设备上下文承接 TARGET 内容，再按预乘 alpha 合成。
-  std::vector<uint8_t> glass_pixels;
-  UINT baked_width = 0;
-  UINT baked_height = 0;
-  if (!liquid_glass_.ReadbackBitmap(baked.Get(), &glass_pixels, &baked_width, &baked_height,
-                                    error)) {
-    return false;
-  }
-  if (baked_width != static_cast<UINT>(glass_width) ||
-      baked_height != static_cast<UINT>(glass_height)) {
-    if (error) *error = "glass preview size mismatch";
-    return false;
-  }
-  CompositeGlassPreview(base.data(), width, glass_pixels.data(), glass_width, glass_height,
-                        left, top, glass_radius,
-                        std::clamp(params.background_opacity, 0.0f, 1.0f));
-  glass_preview_key_ = key;
-  glass_preview_bgra_ = base;
-  output->bgra = std::move(base);
+  // 176 DIP 高的样张保留约 141 DIP 给玻璃，让 16～20 DIP 整段都能显示。
+  const int w=width*76/100,h=height*80/100;
+  const int x=(width-w)/2,y=(height-h)/2;
+  const float r=std::min(radius,.45f*std::min(w,h)/scale);
+  LiquidGlassSource source;
+  source.bgra=glass_preview_bgra_.data();
+  source.bytes=glass_preview_bgra_.size();
+  source.width=width; source.height=height; source.pitch=width*4;
+  source.draw_width=float(width); source.draw_height=float(height);
+  source.stamp=preview_stamp_;
+  const auto preset=ToLiquidPreset(params,glass_edge_);
+  if (!liquid_glass_.BakeToBitmap({0,0,width,height},{x,y,x+w,y+h},dpi,w/scale,h/scale,r,
+      source,preset,std::addressof(output->pane),nullptr,error)) return false;
+  output->backdrop=preview_source_;
+  output->rect={x/scale,y/scale,(x+w)/scale,(y+h)/scale};
+  output->radius=r;
+  output->opacity=std::clamp(params.background_opacity,0.f,1.f);
   return true;
 }
 
@@ -436,6 +355,7 @@ void WallpaperBackdrop::Shutdown() {
   glass_csharp_used_ = false;
   glass_supported_ = false;
   glass_backend_ = "wallpaper";
+  preview_source_.Reset();
   glass_preview_key_.clear();
   glass_preview_bgra_.clear();
   monitors_.clear();
@@ -469,6 +389,7 @@ void WallpaperBackdrop::OnDeviceChanged() {
   glass_csharp_used_ = false;
   glass_native_used_ = false;
   glass_backend_ = "wallpaper";
+  preview_source_.Reset();
   glass_preview_key_.clear();
   glass_preview_bgra_.clear();
   textures_.clear();
@@ -528,9 +449,21 @@ bool WallpaperBackdrop::InjectLiveFrameForTesting(const std::vector<uint8_t>& bg
   return true;
 }
 
-void WallpaperBackdrop::ApplySource(WallpaperSource source) {
+bool WallpaperBackdrop::ApplySource(WallpaperSource source) {
   // request_id 可变化而内容不变；卡片缓存键仍按 monitor.key 复用。
   applied_request_id_ = std::max(applied_request_id_, source.request_id);
+  // 轮询只推进序号。只有全部监视器已就绪且文件、几何、DPI 等内容键
+  // 都不变时才复用快照，避免把 active 反复置为 pending 后重绘全部卡片。
+  if (source_applied_ && source.ok && source_.ok &&
+      (status_ == "active" || status_ == "no_wallpaper") &&
+      active_keys_.size() == CountWallpaperMonitors(monitors_) &&
+      source.monitors.size() == monitors_.size() &&
+      std::equal(monitors_.begin(), monitors_.end(), source.monitors.begin(),
+                 [](const WallpaperMonitor& a, const WallpaperMonitor& b) {
+                   return !a.key.empty() && a.key == b.key && a.device_path == b.device_path;
+                 })) {
+    return false;
+  }
   source_ = std::move(source);
   source_applied_ = true;
   monitors_ = source_.monitors;
@@ -548,9 +481,10 @@ void WallpaperBackdrop::ApplySource(WallpaperSource source) {
              {"with_wallpaper", std::to_string(with_wallpaper)},
              {"images", std::to_string(source_.images.size())}});
   }
+  return true;
 }
 
-bool WallpaperBackdrop::Prepare() {
+bool WallpaperBackdrop::Prepare(const std::vector<RECT>* visible) {
   if (!initialized_ || !device_) return false;
   bool changed = false;
   if (!testing_source_) {
@@ -565,8 +499,7 @@ bool WallpaperBackdrop::Prepare() {
     // 因为完成后只要序号更新就会应用。查询序号不参与内容缓存键。
     if (worker_ && worker_->Take(&incoming) &&
         incoming.request_id > applied_request_id_) {
-      ApplySource(std::move(incoming));
-      changed = true;
+      changed = ApplySource(std::move(incoming));
     }
   }
   if (!source_applied_) return changed;
@@ -584,7 +517,16 @@ bool WallpaperBackdrop::Prepare() {
   bool budget_limited = false;
   for (const auto& monitor : monitors_) {
     if (monitor.wallpaper.empty()) continue;
+    RECT overlap{};
+    if(visible && std::none_of(visible->begin(),visible->end(),[&](const RECT& r){
+      return IntersectRect(&overlap,&monitor.rect,&r)!=FALSE;
+    }))continue;
     ++with_wallpaper;
+    // 视频屏的普通模糊取自同一动态帧，切回静态来源后再建备用纹理。
+    if(live_frames_.contains(LiveMonitorKey(monitor.rect))){
+      ++ready;
+      continue;
+    }
     const std::wstring key = TextureKey(monitor);
     const auto existing = textures_.find(key);
     if (existing != textures_.end()) {
@@ -732,9 +674,10 @@ bool WallpaperBackdrop::PrepareLiveBlur(const WallpaperMonitor& monitor, LiveFra
 void WallpaperBackdrop::CloseLiveCapture() {
   fallback_window_ = nullptr;
   printed_window_ = nullptr;
-  ++capture_generation_;
+  print_stream_.reset();
   live_capture_failures_ = 0;
-  live_frames_.clear();
+  if(polling_rect_) live_frames_.erase(LiveMonitorKey(*polling_rect_));
+  else {sessions_.clear();live_frames_.clear();}
   if (live_capturer_) {
     live_capturer_->Close();
     live_capturer_.reset();
@@ -763,10 +706,13 @@ bool WallpaperBackdrop::OpenLiveCapture() {
     return false;
   }
   for (const WallpaperHost& host : hosts) {
+    if(polling_rect_ && !EqualRect(&host.rect,polling_rect_))continue;
     // 优先尝试壁纸宿主的 WGC 表面，仅在不可用时启用已验证的渲染子窗。
     fallback_window_ = IsWallpaperEngineRenderer(host) ? host.content : nullptr;
     for (HWND candidate : WallpaperCaptureCandidates(host)) {
       if (!capture_supported) break;
+      // 视频宿主只尝试渲染子窗，无法获得 GPU 帧时仍可回退到原有壁纸兼容路径。
+      if (fallback_window_ && host.class_name==L"WPEVideoWallpaper" && candidate!=fallback_window_)continue;
       auto capturer = std::make_unique<WallpaperFrameCapturer>();
       std::string error;
       if (!capturer->Open(candidate, device_->d3d_device(), &error)) {
@@ -788,7 +734,7 @@ bool WallpaperBackdrop::OpenLiveCapture() {
       live_capturer_ = std::move(capturer);
       live_window_ = candidate;
       live_monitor_rect_ = monitor_rect;
-      live_frames_.clear();
+      live_frames_.erase(LiveMonitorKey(monitor_rect));
       live_status_ = "connecting";
       live_error_.clear();
       live_last_logged_error_.clear();
@@ -800,7 +746,7 @@ bool WallpaperBackdrop::OpenLiveCapture() {
                                std::to_string(monitor_rect.bottom - monitor_rect.top)}});
       return true;
     }
-    if (IsWallpaperEngineRenderer(host)) {
+    if (fallback_window_) {
       MONITORINFO info{};
       info.cbSize = sizeof(info);
       if (GetMonitorInfoW(MonitorFromWindow(host.content, MONITOR_DEFAULTTONULL), &info) &&
@@ -811,13 +757,14 @@ bool WallpaperBackdrop::OpenLiveCapture() {
         live_status_ = "connecting";
         live_last_capture_ms_ = 0;
         LogInfo("wallpaper.live.detected", {{"backend", "PrintWindow"},
+                                             {"class", Utf16ToUtf8(host.class_name)},
                                              {"pid", std::to_string(host.process_id)}});
         return true;
       }
     }
   }
   live_status_ = "static";
-  live_next_retry_ms_ = now + 30000;
+  live_next_retry_ms_ = now + kLiveRetryIntervalMs;
   LogLiveError("wallpaper.live.open_failed",
                live_error_.empty() ? std::string("no_usable_host") : live_error_);
   return false;
@@ -848,10 +795,17 @@ bool WallpaperBackdrop::CaptureLiveDiagnostics(const std::filesystem::path& dire
   bool first = true;
   bool captured = false;
   std::string capture_error;
-  if (printed_window_ && !live_frames_.empty()) {
-    const auto& image = live_frames_.begin()->second.image;
-    captured = EncodeBgraPng(image->bgra, image->width, image->height,
-                             (directory / L"wallpaper-engine-frame.png").wstring(), &capture_error);
+  size_t screen=0;
+  for(auto& pair:live_frames_){
+    const auto& image=pair.second.image;
+    if(!image||!pair.second.texture)continue;
+    WallpaperFrameDownsampler reader;
+    std::vector<uint8_t> pixels;
+    UINT width=0,height=0;
+    if(!reader.Capture(device_->d3d_device(),device_->immediate_context(),pair.second.texture.Get(),
+                       image->width,image->height,&pixels,&width,&height,&capture_error))continue;
+    auto name=L"wallpaper-engine-"+std::to_wstring(++screen)+L".png";
+    captured=EncodeBgraPng(pixels,width,height,(directory/name).wstring(),&capture_error)||captured;
   }
   for (const WallpaperHost& host : hosts) {
     if (!first) report += ",";
@@ -950,7 +904,50 @@ bool WallpaperBackdrop::CaptureLiveDiagnostics(const std::filesystem::path& dire
   return true;
 }
 
-bool WallpaperBackdrop::UpdateLiveWallpaper() {
+void WallpaperBackdrop::SwapSession(CaptureSession& s) {
+  std::swap(live_capturer_,s.live_capturer_);
+  std::swap(fallback_window_,s.fallback_window_);
+  std::swap(first_frame_deadline_,s.first_frame_deadline_);
+  std::swap(print_stream_,s.print_stream_);
+  std::swap(printed_window_,s.printed_window_);
+  std::swap(live_capture_failures_,s.live_capture_failures_);
+  std::swap(live_window_,s.live_window_);
+  std::swap(live_monitor_rect_,s.live_monitor_rect_);
+  std::swap(live_last_capture_ms_,s.live_last_capture_ms_);
+  std::swap(live_next_retry_ms_,s.live_next_retry_ms_);
+}
+bool WallpaperBackdrop::UpdateLiveWallpaper(const std::vector<RECT>& visible) {
+  if(!initialized_||!device_)return false;
+  bool changed=false;
+  for(const auto& mon:monitors_){
+    const auto key=LiveMonitorKey(mon.rect);
+    RECT overlap{};
+    if(std::none_of(visible.begin(),visible.end(),[&](const RECT& rect){
+      return IntersectRect(&overlap,&mon.rect,&rect)!=FALSE;
+    })){
+      sessions_.erase(key);
+      changed=(live_frames_.erase(key)!=0)||changed;
+      continue;
+    }
+    auto& session=sessions_[key];
+    polling_rect_=&mon.rect;
+    SwapSession(session);
+    live_active_=live_frames_.contains(key);
+    changed=PollMonitor()||changed;
+    SwapSession(session);
+    polling_rect_=nullptr;
+  }
+  for(auto i=sessions_.begin();i!=sessions_.end();){
+    if(std::none_of(monitors_.begin(),monitors_.end(),[&](const auto& m){return LiveMonitorKey(m.rect)==i->first;})){
+      live_frames_.erase(i->first);i=sessions_.erase(i);changed=true;
+    }else ++i;
+  }
+  live_active_=!live_frames_.empty();
+  if(live_active_ && live_status_=="static")live_status_="live-gpu";
+  return changed;
+}
+
+bool WallpaperBackdrop::PollMonitor() {
   if (!initialized_ || !device_) return false;
   const int64_t now = NowUnixMs();
   RECT current_rect{};
@@ -971,67 +968,57 @@ bool WallpaperBackdrop::UpdateLiveWallpaper() {
     if (!OpenLiveCapture()) return false;
   }
   if (now - live_last_capture_ms_ < kLiveCaptureIntervalMs) return false;
-  live_last_capture_ms_ = now;
   ComPtr<ID3D11Texture2D> texture;
   uint64_t fingerprint = 0;
-  std::vector<uint8_t> pixels;
   UINT width = 0;
   UINT height = 0;
   std::string error;
+  bool dxgi_print=false;
   if (printed_window_) {
-    if (printed_frame_.valid()) {
-      if (printed_frame_.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
-        return false;
-      }
-      auto frame = printed_frame_.get();
-      if (printed_generation_ == capture_generation_) {
-        pixels = std::move(frame.pixels);
-        width = frame.width;
-        height = frame.height;
-        if (pixels.empty()) {
-          LogLiveError("wallpaper.live.print_empty", "wallpaper renderer returned a flat or empty frame");
-          if (++live_capture_failures_ >= 3) {
-            const bool changed = live_active_;
-            CloseLiveCapture();
-            live_active_ = false;
-            live_status_ = "static";
-            live_error_ = "wallpaper_renderer_empty";
-            live_next_retry_ms_ = now + kLiveRetryIntervalMs;
-            return changed;
-          }
-        } else {
-          live_capture_failures_ = 0;
-        }
-      }
+    if(!print_stream_){
+      try{print_stream_=std::make_unique<WallpaperPrintStream>(printed_window_,device_->d3d_device(),completion_);}
+      catch(...){LogLiveError("wallpaper.live.print_worker","cannot start capture worker");}
+      return false;
     }
-    try {
-      std::packaged_task<PrintedWallpaperFrame()> task([hwnd = printed_window_] {
-        try {
-          return PrintWallpaperFrame(hwnd);
-        } catch (...) {
-          return PrintedWallpaperFrame{};
-        }
-      });
-      auto result = task.get_future();
-      std::thread(std::move(task)).detach();
-      printed_frame_ = std::move(result);
-      printed_generation_ = capture_generation_;
-    } catch (...) {
-      LogLiveError("wallpaper.live.print_worker", "cannot start wallpaper capture worker");
+    PrintedWallpaperFrame sample;
+    if(!print_stream_->Poll(&sample))return false;
+    live_last_capture_ms_=now;
+    if(!sample.pixels&&!sample.surface){
+      print_stream_->Request();
+      if(++live_capture_failures_<3)return false;
+      const bool changed=live_active_;
+      CloseLiveCapture();
+      live_active_=false;
+      live_status_="static";
+      live_error_="wallpaper_renderer_empty";
+      live_next_retry_ms_=now+kLiveRetryIntervalMs;
+      LogLiveError("wallpaper.live.print_empty",live_error_);
+      return changed;
     }
-    if (pixels.empty()) return false;
-    fingerprint = FrameFingerprint(pixels,width,height,width*4);
-    const auto old = live_frames_.find(LiveMonitorKey(live_monitor_rect_));
-    if (old!=live_frames_.end() && old->second.fingerprint==fingerprint) return false;
-    // 兼容抓帧仅上传一次，所有卡片随后共享同一张 GPU 源纹理。
-    D3D11_TEXTURE2D_DESC desc{};
-    desc.Width=width;
-    desc.Height=height;
-    desc.MipLevels=desc.ArraySize=desc.SampleDesc.Count=1;
-    desc.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
-    desc.BindFlags=D3D11_BIND_SHADER_RESOURCE;
-    D3D11_SUBRESOURCE_DATA initial{pixels.data(),width*4,0};
-    if (FAILED(device_->d3d_device()->CreateTexture2D(&desc,&initial,&texture))) return false;
+    live_capture_failures_=0;
+    width=sample.width;height=sample.height;fingerprint=sample.fingerprint;
+    const auto old=live_frames_.find(LiveMonitorKey(live_monitor_rect_));
+    if(old!=live_frames_.end() && old->second.image->width==width &&
+       old->second.image->height==height){
+      if(!sample.surface&&old->second.fingerprint==fingerprint){print_stream_->Request();return false;}
+      texture=old->second.texture;
+    }
+    if(!texture){
+      D3D11_TEXTURE2D_DESC desc{};
+      desc.Width=width;desc.Height=height;
+      desc.MipLevels=desc.ArraySize=desc.SampleDesc.Count=1;
+      desc.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
+      desc.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+      device_->d3d_device()->CreateTexture2D(&desc,nullptr,&texture);
+    }
+    dxgi_print=sample.surface!=nullptr;
+    if(texture){
+      auto ctx=device_->immediate_context();
+      if(dxgi_print)ctx->CopyResource(texture.Get(),sample.surface);
+      else ctx->UpdateSubresource(texture.Get(),0,nullptr,sample.pixels,width*4,0);
+    }
+    print_stream_->Request();
+    if(!texture)return false;
   } else {
     bool updated = false;
     const bool ok = live_capturer_->Poll(device_->immediate_context(), &texture, &width, &height,
@@ -1055,11 +1042,12 @@ bool WallpaperBackdrop::UpdateLiveWallpaper() {
       return changed;
     }
     if (!updated || !texture) return false;
+    live_last_capture_ms_=now;
   }
   const auto key = LiveMonitorKey(live_monitor_rect_);
   auto image = std::make_shared<WallpaperImage>();
   image->path = L"live";
-  image->bgra = std::move(pixels);
+  image->pitch = width * 4;
   image->stamp = ++live_stamp_;
   image->width = width;
   image->height = height;
@@ -1067,16 +1055,10 @@ bool WallpaperBackdrop::UpdateLiveWallpaper() {
   frame.image = std::move(image);
   frame.texture = std::move(texture);
   frame.fingerprint = fingerprint;
-  for (const auto& monitor : monitors_) {
-    if (EqualRect(&monitor.rect, &live_monitor_rect_)) {
-      if (!PrepareLiveBlur(monitor, &frame)) return false;
-      break;
-    }
-  }
   live_frames_[key] = std::move(frame);
   ++live_frame_count_;
   live_active_ = true;
-  live_status_ = printed_window_ ? "live-print" : "live-gpu";
+  live_status_ = printed_window_ ? (dxgi_print?"live-dxgi":"live-print") : "live-gpu";
   live_error_.clear();
   if (live_frame_count_ == 1 || live_frame_count_ % 30 == 0) {
     LogInfo("wallpaper.live.frames",
@@ -1275,8 +1257,18 @@ bool WallpaperBackdrop::BuildTexture(const WallpaperMonitor& monitor,
   return true;
 }
 
+void WallpaperBackdrop::PrepareWindowBlur(const RECT& area) {
+  for(const auto& monitor:monitors_) {
+    RECT overlap{};
+    if(!IntersectRect(&overlap,&area,&monitor.rect))continue;
+    auto live=live_frames_.find(LiveMonitorKey(monitor.rect));
+    if(live!=live_frames_.end() && !live->second.blurred)
+      PrepareLiveBlur(monitor,&live->second);
+  }
+}
+
 bool WallpaperBackdrop::Draw(ID2D1RenderTarget* target, const RECT& window_px, float dpi,
-                             std::string* error) const {
+                             std::string* error, float opacity, bool live_only) {
   if (!target) {
     if (error) *error = "no render target";
     return false;
@@ -1290,15 +1282,17 @@ bool WallpaperBackdrop::Draw(ID2D1RenderTarget* target, const RECT& window_px, f
     const auto live = live_frames_.find(LiveMonitorKey(monitor.rect));
     const auto cached = textures_.find(TextureKey(monitor));
     ID2D1Bitmap* bitmap = nullptr;
-    if (live != live_frames_.end()) bitmap = live->second.blurred.Get();
-    if (!bitmap && cached != textures_.end()) bitmap = cached->second->bitmap.Get();
+    if (live != live_frames_.end()) {
+      bitmap=live->second.blurred.Get();
+    }
+    if (!live_only && !bitmap && cached != textures_.end()) bitmap = cached->second->bitmap.Get();
     if (!bitmap) continue;
     const D2D1_RECT_F destination = D2D1::RectF(
         (monitor.rect.left - window_px.left) * scale,
         (monitor.rect.top - window_px.top) * scale,
         (monitor.rect.right - window_px.left) * scale,
         (monitor.rect.bottom - window_px.top) * scale);
-    target->DrawBitmap(bitmap, destination, 1.0f,
+    target->DrawBitmap(bitmap, destination, opacity,
                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     drawn = true;
   }
@@ -1307,16 +1301,7 @@ bool WallpaperBackdrop::Draw(ID2D1RenderTarget* target, const RECT& window_px, f
 
 Microsoft::WRL::ComPtr<ID2D1Bitmap1> WallpaperBackdrop::PrepareGlass(
     const RECT& window_px, float dpi, float radius_dip, const GlassParams& params,
-    std::string* error, scene::HostImage* preview) const {
-  // 编辑器/设置页的离屏预览：使用确定性白底黑字样本，不读壁纸。
-  if (preview) {
-    const int width = window_px.right - window_px.left;
-    const int height = window_px.bottom - window_px.top;
-    if (!RenderGlassPreview(width, height, radius_dip, params, preview, error)) {
-      preview->bgra.clear();
-    }
-    return nullptr;
-  }
+    std::string* error, ui::Color fill) const {
   glass_supported_ = false;
   glass_csharp_used_ = false;
   glass_native_used_ = false;
@@ -1325,7 +1310,7 @@ Microsoft::WRL::ComPtr<ID2D1Bitmap1> WallpaperBackdrop::PrepareGlass(
     if (error) *error = "wallpaper glass inputs unavailable";
     return nullptr;
   }
-  // 唯一组件玻璃路径：当前调试版 GlassClone 材质（裁块 → 高斯 → GlassClone）。
+  // 唯一组件玻璃路径： PaneGlass 材质（裁块 → 高斯 → PaneGlass）。
   const float card_width_dip =
       static_cast<float>(window_px.right - window_px.left) * 96.0f / std::max(48.0f, dpi);
   const float card_height_dip =
@@ -1362,9 +1347,11 @@ Microsoft::WRL::ComPtr<ID2D1Bitmap1> WallpaperBackdrop::PrepareGlass(
     source.stamp = image->stamp;
     Microsoft::WRL::ComPtr<ID2D1Bitmap1> bitmap;
     float scale = 1.0f;
+    auto preset=ToLiquidPreset(params,glass_edge_);
+    preset.fill=fill;
     if (liquid_glass_.BakeToBitmap(monitor.rect, window_px, dpi, card_width_dip,
                                    card_height_dip, radius_dip, source,
-                                   ToLiquidPreset(params), &bitmap, &scale, error)) {
+                                   preset, &bitmap, &scale, error)) {
       glass_supported_ = true;
       glass_native_used_ = true;
       glass_csharp_used_ = false;

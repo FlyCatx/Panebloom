@@ -28,9 +28,9 @@
 
 正常渲染不能解析文件、进行 PDH 采样、阻塞 IPC、等待脚本或 GPU 回读。
 
-## 3. 插件 ABI 草案语义
+## 3. 插件 ABI 1.0
 
-`examples/widget_plugin.h` 仅展示基础表。正式 SDK 需要追加配置、数据订阅、资源、事件和调度接口，完成跨编译器测试后再冻结版本。
+现行 ABI 1.0 已冻结。结构、字段顺序和调用约定以 [C ABI 头文件](../include/desktop_widget/plugin/widget_plugin.h) 为准，加载、进程隔离与兼容规则见 [插件 SDK](PLUGIN_SDK.md)。
 
 - 首版只支持 x64，默认结构对齐；不得随意 `#pragma pack(1)`。
 - `struct_size` 是字节数；输入必须先验证最小前缀大小，尾部按协商版本读取。
@@ -45,7 +45,7 @@
 - fill_rect 的坐标是 DIP；颜色是非预乘 RGBA。宿主负责转换和绘制。
 - ABI 只在同一 worker 地址空间有效，指针绝不可经 IPC 传递。
 
-建议正式 SDK 区分：创建、低频 update、事件、尺寸变化、配置变更、场景生成、销毁。无需为了示例函数命名把所有逻辑都塞到 render。
+`WPluginAPI` 在基础表尾部追加 `update_data`、`on_event` 和 `configure`。调用方应检查表长度和回调指针，兼容只实现基础表的插件。
 
 ## 4. IPC 起始规范
 
@@ -94,12 +94,12 @@ overlay 才接受 topmost；desktop 模式遇到冲突值明确拒绝或规范�
 
 文件修改采用临时文件 + 原子替换。候选版本校验完成后在安全边界一次切换，失败不改变运行配置。宿主拖动位置写 runtime-state.json 或通过 revision 仲裁，避免与编辑器争写。
 
-## 7. 示例与产品的区别
+## 7. 早期示例的历史范围
 
 - 图形示例没有资源恢复调度、设备共享、显示器拓扑、文字/图片或绘制命令解释器。
 - 插件示例没有真实 IPC、资源额度或权限沙箱。
 - 配置示例仅示范尺寸字段，不实现正式 schema，也不是完整不可信输入防护器。
-- 示例不代表部署 SDK 已冻结；扩展接口必须明确版本和兼容性测试。
+- 早期示例只说明当时的实现范围。新插件应按第 3 节的 ABI 1.0 契约接入。
 
 ## 8. 官方参考
 
@@ -133,17 +133,17 @@ overlay 才接受 topmost；desktop 模式遇到冲突值明确拒绝或规范�
   theme resolution, the user bezier geometry cache, D2D/DWrite canvas,
   control state machine, custom window chrome, MSAA provider and the composition
   window host. It owns device-target resources and text/brush/layout caches.
-- `src/app/management_window.*`:` custom-drawn management center. It is a
+- `src/app/manager/management_window.*`: custom-drawn management center. It is a
   view over `ManagementHost`; it never writes files or loads plugins. Native
   top-level EDIT controls carry text/IME and are synchronized with the custom
   input frames. Property changes only leave through `ManagementHost`.
-- `src/app/editor_shell.*`: component/layout editor shell. It has no
+- `src/app/editor/editor_shell.*`: component/layout editor shell. It has no
   project file, save, publish, code editing or drag/drop layout action; disabled
   tools are labelled as unavailable. It is distinct from `note_editor.*`, which
   remains the note content editor.
-- `src/app/note_editor.*`: native multiline EDIT editor with debounced autosave,
+- `src/app/editor/note_editor.*`: native multiline EDIT editor with debounced autosave,
   IME composition guard, save-state text, retry and close protection.
-- `src/app/input_dialog.*`: small modal form for rename/new list/new todo.
+- `src/workspace/shared/input_dialog.*`: small modal form for rename/new list/new todo.
 - Widget scenes for note/todo/calendar are built by `scene_builder` from the
   immutable in-memory content snapshot. Rendering still never parses files or
   samples system data.

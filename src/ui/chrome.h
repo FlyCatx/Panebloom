@@ -1,3 +1,4 @@
+// 标题栏布局、命中测试与系统命令。主要接口为 LayoutChrome、TileBounds、HitTestChrome。
 #pragma once
 
 #include <windows.h>
@@ -47,6 +48,12 @@ void DrawChrome(Canvas& canvas, const Palette& palette, const Tokens& tokens,
 // 返回：HTCLIENT（按钮）、HTCAPTION、边框命中值，供 WM_NCHITTEST 直接返回。
 LRESULT HitTestFrame(HWND hwnd, const ChromeLayout& layout, float x, float y,
                      float height_dip);
+
+// 按目标显示器的实时工作区设置最大化外框，最大位置相对显示器原点。
+inline constexpr UINT_PTR kWorkAreaTimer = 0xD709;
+bool MaximizeBounds(const MONITORINFO& monitor, MINMAXINFO* limits);
+void QueryMaximizeBounds(HWND hwnd, MINMAXINFO* limits);
+void FitMaximizedWindow(HWND hwnd);
 
 // 功能：处理 WM_NCCALCSIZE，把客户区扩展到整个窗口；最大化时贴合工作区。
 LRESULT HandleNcCalcSize(HWND hwnd, WPARAM wparam, LPARAM lparam);

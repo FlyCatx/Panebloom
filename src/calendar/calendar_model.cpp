@@ -1,3 +1,4 @@
+// 公历日期换算和日历布局。主要接口为 IsAsciiDigits、ParseDigits、DaysFromCivil。
 #include "calendar/calendar_model.h"
 
 #include <cmath>

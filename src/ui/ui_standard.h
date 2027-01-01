@@ -5,6 +5,7 @@
 // 不在这里维护第二份竞争参数。
 // 线程：纯函数，只读 Tokens；可在 UI 线程任意调用。
 
+#include "ui/motion.h"
 #include <string>
 
 #include "ui/controls.h"
@@ -12,6 +13,48 @@
 #include "ui/types.h"
 
 namespace dw::ui_standard {
+
+// 二级面板、浮窗共用主窗口色板、圆角和动效。调用方拥有窗口及计时器。
+struct SheetStyle {
+  const ui::Palette& palette;
+  int corner, button, spacing;
+  explicit SheetStyle(const ui::Tokens& t, bool light)
+      : palette(light?t.light:t.dark), corner(int(t.radii.window*2)),
+        button(int(t.sizes.control)), spacing(int(t.spacing[2])) {}
+};
+
+// 可反向的侧栏动画。仅 UI 线程采样，不在静止期间刷新。
+struct SidebarMotion {
+  static constexpr UINT_PTR timer=0x5D15;
+  static double Clock(){
+    LARGE_INTEGER now{},freq{};
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&freq);
+    return 1000.0*static_cast<double>(now.QuadPart)/static_cast<double>(freq.QuadPart);
+  }
+  double start=0;
+  float from=1, target=1;
+  int duration=0;
+  float Value() const {
+    if (!duration) return target;
+    float t=float(Clock()-start)/duration;
+    if (t>=1) return target;
+    return from+(target-from)*t*t*(3-2*t);
+  }
+  void Begin(HWND window,bool open,int ms) {
+    from=Value();
+    target=open?1.f:0.f;
+    start=Clock();
+    duration=ms>0?static_cast<int>(ui::MotionDuration(std::clamp(ms,120,180))):0;
+    if(!duration || !SetTimer(window,timer,10,nullptr)){duration=0;KillTimer(window,timer);}
+  }
+  void Tick(HWND window) {
+    if (Value()==target) {
+      duration=0;
+      KillTimer(window,timer);
+    }
+  }
+};
 
 using ui::Color;
 using ui::Palette;

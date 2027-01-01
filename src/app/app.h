@@ -1,8 +1,11 @@
+// 应用启动、配置协调和窗口生命周期。主要接口为 Run、Shutdown、DiagnosticsJson。
 #pragma once
 
 #include <windows.h>
 
 #include <chrono>
+#include <future>
+#include <thread>
 #include <cstdint>
 #include <filesystem>
 #include <map>
@@ -12,19 +15,21 @@
 #include <string>
 #include <vector>
 
-#include "app/calendar_window.h"
-#include "app/todo_window.h"
-#include "app/notes_window.h"
-#include "app/clock_window.h"
-#include "app/editor_document.h"
-#include "app/editor_shell.h"
-#include "app/inline_note_editor.h"
-#include "app/layout_service.h"
-#include "app/management_host.h"
+#include "workspace/schedule/calendar_window.h"
+#include "workspace/schedule/todo_window.h"
+#include "workspace/notes/notes_window.h"
+#include "workspace/clock/clock_window.h"
+#include "workspace/tools/monitor_window.h"
+#include "workspace/tools/calculator_window.h"
+#include "widget/atlas/atlas.h"
+#include "editor/editor_document.h"
+#include "app/editor/editor_shell.h"
+#include "app/desktop/layout_service.h"
+#include "app/manager/management_host.h"
 #include "ai/ai_service.h"
-#include "app/management_window.h"
-#include "app/note_editor.h"
-#include "app/scene_builder.h"
+#include "app/manager/management_window.h"
+#include "app/editor/note_editor.h"
+#include "widget/scene_builder.h"
 #include "common/log.h"
 #include "config/config.h"
 #include "config/settings.h"
@@ -53,6 +58,8 @@ struct AppOptions {
   std::filesystem::path schema_dir;
   std::filesystem::path plugin_root;
   std::filesystem::path worker_path;
+  std::filesystem::path import_from;
+  bool explicit_data_dir=false;
   std::filesystem::path data_dir;
   std::filesystem::path log_path;
   std::filesystem::path diagnostics_path;
@@ -76,10 +83,8 @@ struct AppOptions {
   // 只回读组件场景（不含桌面合成），用于在窗口被遮挡时核对紧凑排版。
   std::filesystem::path capture_widget_scenes_dir;
   std::filesystem::path capture_live_wallpaper_dir;
-  std::filesystem::path capture_inline_note_dir;
   std::filesystem::path test_editor_dir;
   std::filesystem::path capture_menu_dir;
-  std::filesystem::path test_inline_note_dir;
   std::filesystem::path test_win_d_dir;
   std::filesystem::path test_editor_interaction_dir;
   std::filesystem::path test_todo_panel_dir;
@@ -90,6 +95,7 @@ struct AppOptions {
 };
 
 class App : public ManagementHost {
+  static constexpr UINT_PTR kTimerTranslation=0x5131;
  public:
   App();
   ~App() override;
@@ -110,7 +116,8 @@ class App : public ManagementHost {
   config::UserSettings& Settings() override { return settings_; }
   bool ApplyWidget(const config::Widget& widget, std::string* error) override;
   scene::Scene BuildWidgetPreview(const config::Widget& draft) override;
-  scene::Scene BuildGlassPreview(const config::Widget& style, int width, int height) override;
+  gfx::GlassPreviewFrame BuildGlassPreview(int width, int height, float dpi,
+                                           gfx::GlassPreviewPattern pattern) override;
   void UpdateWidgetPreviewSize(config::Widget* draft) const override;
   bool AddWidget(config::WidgetType type, std::string* error) override;
   // 0.2.0 网格布局入口：所有添加/移动/换尺寸都经过占位校验与配置事务。
@@ -138,6 +145,7 @@ class App : public ManagementHost {
                           std::string* error) override;
   bool ImportLayoutScheme(const std::filesystem::path& path,
                           std::string* error) override;
+  void OnAiChanged() override { RefreshAiViews(); }
   ai::Service* Ai() override { return ai_service_.get(); }
   // 功能：按会话复用独立聊天窗口；同一 conversationId 不创建第二个发送者。
   void OpenAiChat(const std::string& conversation_id);
@@ -160,6 +168,7 @@ class App : public ManagementHost {
   bool RestoreNoteForWidget(const std::string& widget_id, std::string* error) override;
   bool RelinkNoteForWidget(const std::string& widget_id, const std::string& note_id,
                            std::string* error) override;
+  void OpenCourseWindow() override {OpenWorkspace(9);}
   bool CreateListForWidget(const std::string& widget_id, std::string* error) override;
   bool RelinkListForWidget(const std::string& widget_id, const std::string& list_id,
                            std::string* error) override;
@@ -168,8 +177,6 @@ class App : public ManagementHost {
   bool DeployTemplate(const editor::Document& document, std::string* error);
   // 功能：编辑器首期闭环的真实验收：保存、重开、编译、部署、渲染和截图。
   bool RunEditorAcceptance(const std::filesystem::path& directory, std::string* error);
-  // 功能：原位便签保存与 revision 冲突的真实验收；失败保留编辑态。
-  bool RunInlineNoteAcceptance(const std::filesystem::path& directory, std::string* error);
   // 功能：验证 Win+D 后默认 overlay 工具窗口仍可见、未最小化。
   bool RunWinDAcceptance(const std::filesystem::path& directory, std::string* error);
   // 功能：在真实编辑器窗口里执行拖拽/撤销/重做/重开验收。
@@ -196,6 +203,7 @@ class App : public ManagementHost {
   std::string WallpaperStatus() const override;
   void NotifyContentChanged() override;
   void NotifySettingsChanged() override;
+  void RefreshUsageCards() override;
 
  private:
   static LRESULT CALLBACK MessageWindowProc(HWND hwnd, UINT message, WPARAM wparam,
@@ -207,8 +215,11 @@ class App : public ManagementHost {
   void SeedUserContent();
   bool LoadConfiguration(bool initial);
   void LoadTemplates();
+  struct SceneCoordinator;
   bool CreateWindows();
   bool CreateWindowForWidget(const config::Widget& widget);
+  bool CreateWindowForWidget(const config::Widget& widget,
+                             const std::vector<window::MonitorInfo>& monitors);
   void DestroyWindows();
   void DestroyWindowById(const std::string& id);
   void ApplyRuntimePlacement(const config::Widget& widget, RECT* rect,
@@ -224,6 +235,12 @@ class App : public ManagementHost {
   void OnPluginEvent(const plugin::PluginEvent& event);
   void OnTrayCommand(int command);
   void OnWidgetMoved(window::WidgetWindow* window, const RECT& rect);
+  DWORD last_card_click_ = 0;
+  POINT last_card_position_{};
+  std::string last_card_target_;
+  void OpenCalculator(const config::Widget& card);
+  std::map<std::string,std::unique_ptr<CalculatorWindow>> calculators_;
+  void OpenMonitor();
   bool OnWidgetHit(window::WidgetWindow* window, double x, double y);
   void HandleWidgetAction(window::WidgetWindow* window, const std::string& action);
   // 功能：0.2.0 组件的宿主侧动作（打开路径/复制/媒体/取色/玻璃参数等）。
@@ -238,7 +255,7 @@ class App : public ManagementHost {
                       std::string* error);
   // 功能：同步桌面 AI 大卡片的原位输入宿主。仅 4x2/4x4 且组件可见时显示；
   // 其他尺寸/编辑模式/未配置状态隐藏。窗口销毁前调用 Detach。
-  void SyncAiChatInput(window::WidgetWindow* window, const config::Widget& widget);
+  void SyncAiChatInput(window::WidgetWindow* window, const config::Widget& widget, bool activate=false);
   void DetachAiChatInput(const std::string& widget_id);
   bool SendAiChatFromWidget(const std::string& widget_id, const std::string& text,
                             std::string* error);
@@ -291,17 +308,19 @@ class App : public ManagementHost {
   void RefreshCalendarViewsForNewDay();
   void OpenManagerWindow(int page);
   // 功能：在指定便签组件内部开始编辑；缺失内容走回收站/重新关联流程。
-  bool BeginInlineNote(const std::string& widget_id, std::string* error);
-  void CloseInlineNote(bool keep_draft);
-  bool InlineNoteActive() const { return inline_note_editor_ && inline_note_editor_->active(); }
   // 功能：统一的退出入口，先处理原位便签、管理中心和编辑器草稿。
+  void ImportProfile() override;
+  std::filesystem::path pending_profile_;
+  bool ExitForUpdate() override;
   void RequestExit();
   bool ConfirmDiscardOrSaveDrafts();
   bool RegisterEditHotkey(const std::string& text, std::string* error);
+  void LocalizeClock();
   void ApplyLocaleToUi();
   bool WidgetUsesLightTheme() const;
   config::Theme WidgetSceneTheme() const;
   bool widget_high_contrast_ = false;
+  std::string system_accent_;
   scene::Scene BuildSceneForWidget(const std::string& id,
                                    std::vector<widget::HitRegion>* hits = nullptr,
                                    int64_t* next_update_ms = nullptr);
@@ -327,6 +346,7 @@ class App : public ManagementHost {
   AppOptions options_;
   HINSTANCE instance_ = nullptr;
   HWND message_window_ = nullptr;
+  bool restart_requested_ = false;
   HANDLE instance_mutex_ = nullptr;
   bool com_initialized_ = false;
   bool running_ = false;
@@ -340,6 +360,7 @@ class App : public ManagementHost {
   bool hotkey_registered_ = false;
   UINT hotkey_modifiers_ = MOD_CONTROL | MOD_ALT | MOD_SHIFT;
   UINT hotkey_virtual_key_ = 'W';
+  bool duplicate_instance_ = false;
   int exit_code_ = 0;
   std::string version_ = "0.1.0";
   int64_t last_tick_wall_ms_ = 0;
@@ -362,8 +383,10 @@ class App : public ManagementHost {
 
   gfx::RenderDevice render_device_;
   gfx::WallpaperBackdrop wallpaper_;
+  uint64_t minimized_ticks_=0, minimized_presents_=0, previous_minimized_total_=0;
   desktop::DesktopLayer desktop_layer_;
   std::optional<bool> desktop_icons_visible_;
+  std::optional<bool> last_icons_;
   std::unique_ptr<plugin::Supervisor> supervisor_;
   std::unique_ptr<data::Service> data_service_;
   std::unique_ptr<data::WeatherProvider> weather_provider_;
@@ -375,8 +398,14 @@ class App : public ManagementHost {
   std::unique_ptr<runtime::PanelService> panel_service_;
   std::unique_ptr<ai::Service> ai_service_;
   ai::ChatView ai_view_;
-  std::map<std::string, std::unique_ptr<ChatWindow>> chat_windows_;
+  std::unique_ptr<ChatWindow> chat_window_;
   // 桌面 AI 大卡片的原生输入宿主；按 widget id 唯一，窗口销毁时先解除。
+  struct LocalJob {
+    std::string input,owner,target,engine;
+    std::future<std::string> answer;
+    std::jthread worker;
+  };
+  std::map<std::string,LocalJob> local_jobs_;
   std::map<std::string, std::unique_ptr<AiChatInput>> ai_chat_inputs_;
   std::unique_ptr<system::AudioService> audio_service_;
   std::unique_ptr<system::BrightnessService> brightness_service_;
@@ -394,7 +423,7 @@ class App : public ManagementHost {
   uint64_t ai_probe_started_ms_ = 0;
   class TodoPanel* todo_panel_ = nullptr;
   void OpenWorkspace(int page, const std::string& id = {});
-  void EditAgenda(const std::string& key, const std::string& date, bool task);
+  void EditAgenda(const std::string& key, const std::string& date, bool task, std::wstring seed = {});
   void TickWorkspace(int64_t now);
   void ImportSchedules();
   void AddNoteCard(const std::string& id);
@@ -406,11 +435,13 @@ class App : public ManagementHost {
   int64_t last_check_ = 0;
   std::set<std::string> delivered_;
   std::unique_ptr<CalendarWindow> calendar_window_;
+  std::unique_ptr<class CourseWindow> courses_;
   std::unique_ptr<TodoWindow> todo_window_;
   std::unique_ptr<NotesWindow> notes_window_;
   std::unique_ptr<ClockWindow> clock_window_;
-  std::unique_ptr<InlineNoteEditor> inline_note_editor_;
-  std::map<std::string, InlineNoteDraft> inline_drafts_;
+  std::unique_ptr<MonitorWindow> monitor_window_;
+  atlas::Panel maps_{true}, stocks_{false};
+  void OpenAtlas(bool map, std::string id, std::string code = {});
   // 仅用于没有桌面实例的游离便签；桌面便签默认在原组件内编辑。
   std::unique_ptr<NoteEditor> note_editor_;
   std::map<HMONITOR, HWND> active_by_monitor_;

@@ -1,3 +1,4 @@
+// 插件清单发现与校验。主要接口为 Load、Find。
 #pragma once
 
 #include <filesystem>
