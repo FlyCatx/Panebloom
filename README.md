@@ -42,3 +42,7 @@ PaneBloom（原 Desktop Widget）是 Windows 桌面组件与工作区工具。�
 - [构建指南](docs/BUILD.md) · [测试说明](docs/TESTING.md) · [源码导航](docs/SOURCE_MAP.md)
 - [架构与接口](docs/ARCHITECTURE_AND_CONTRACTS.md) · [插件 SDK](docs/PLUGIN_SDK.md)
 - [项目许可证](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)
+
+## 特别致谢
+
+[№じ 尐乄鈊~→☆] [zzzyy678] [木華子的猫猫]
